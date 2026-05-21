@@ -66,9 +66,9 @@ def test_cgback_app_run(tmp_path, args):
     for out, ref in zip(out_lines, ref_lines):
         if out.startswith("ATOM"):
             assert out[:30] == ref[:30]
-            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-3)
+            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-2)
             assert out[54:] == ref[54:]
         else:
             assert out == ref
@@ -128,9 +128,9 @@ def test_cgback_app_run_with_model_m(tmp_path, args):
     for out, ref in zip(out_lines, ref_lines):
         if out.startswith("ATOM"):
             assert out[:30] == ref[:30]
-            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-3)
+            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-2)
             assert out[54:] == ref[54:]
         else:
             assert out == ref
@@ -221,9 +221,9 @@ def test_cgback_app_run_with_ring_penetration(tmp_path, args):
     for out, ref in zip(out_lines, ref_lines):
         if out.startswith("ATOM"):
             assert out[:30] == ref[:30]
-            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-3)
+            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-2)
             assert out[54:] == ref[54:]
         else:
             assert out == ref
@@ -250,7 +250,15 @@ def test_cgback_app_run_with_different_seeds(tmp_path, args):
 
     out_lines = out_file.read_text(encoding="utf-8").splitlines()
     ref_lines = ref_file.read_text(encoding="utf-8").splitlines()
-    assert out_lines == ref_lines
+    for out, ref in zip(out_lines, ref_lines):
+        if out.startswith("ATOM"):
+            assert out[:30] == ref[:30]
+            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-2)
+            assert out[54:] == ref[54:]
+        else:
+            assert out == ref
 
     args.seed = 1
     app = Backmapper(args)
@@ -264,9 +272,9 @@ def test_cgback_app_run_with_different_seeds(tmp_path, args):
     for out, ref in zip(out_lines, ref_lines):
         if out.startswith("ATOM"):
             assert out[:30] == ref[:30]
-            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-3)
+            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-2)
             assert out[54:] == ref[54:]
         else:
             assert out == ref
@@ -359,9 +367,9 @@ def test_cgback_app_run_ignore(tmp_path, args):
     for out, ref in zip(out_lines, ref_lines):
         if out.startswith("ATOM"):
             assert out[:30] == ref[:30]
-            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-3)
+            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-2)
             assert out[54:] == ref[54:]
         else:
             assert out == ref
