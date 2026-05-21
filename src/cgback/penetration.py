@@ -1,7 +1,6 @@
 import sys
 import numpy as np
 import dataclasses
-import multiprocessing
 from numpy.typing import NDArray
 from scipy.spatial import KDTree
 from cgback.parser import RESIDUE_TYPE_DECODER, HEAVY_ATOM_TYPE_ENCODER, HYDROGEN_ATOM_TYPE_ENCODER, BACKBONE_ATOM_TYPE_ENCODER
@@ -330,13 +329,11 @@ def calculate_projections(ring_coordinates: NDArray, normal_vector: NDArray, cen
 
 
 def bond_inside_ring(intersection: NDArray, projections: NDArray) -> bool:
-    angles = []
-    for i in range(len(projections)):
-        v1 = projections[i - 1] - intersection
-        v2 = projections[i] - intersection
-        angle = np.arctan2(np.linalg.norm(np.cross(v1, v2)), np.dot(v1, v2))
-        angles.append(angle)
-    total_angle = np.sum(angles)
+    v1 = np.roll(projections, 1, axis=0) - intersection
+    v2 = projections - intersection
+    cross_norms = np.linalg.norm(np.cross(v1, v2), axis=1)
+    dot_products = np.sum(v1 * v2, axis=1)
+    total_angle = np.sum(np.arctan2(cross_norms, dot_products))
 
     return np.isclose(total_angle, 2 * np.pi, rtol=0.01)
 
@@ -351,11 +348,14 @@ def penetration_detected(ring_descriptor: RingDescriptor, bond: NDArray) -> bool
     return penetration
 
 
+RING_RESIDUE_NAMES = frozenset(RESIDUE_RING_GROUP)
+
+
 def find_residues_with_rings(system: System) -> list[int]:
     indexes = []
     for idx, residue_type in enumerate(system.residue_types):
         residue_name = RESIDUE_TYPE_DECODER[residue_type]
-        if residue_name in ["HIS", "PHE", "PRO", "TRP", "TYR"]:
+        if residue_name in RING_RESIDUE_NAMES:
             indexes.append(idx)
 
     return indexes
@@ -365,14 +365,9 @@ def build_ring_neighbor_list(system: System, indexes: list[int], cutoff: float =
     ca_ring = system.heavy_coordinates[indexes, BACKBONE_ATOM_TYPE_ENCODER["CA"]]
     ca_all = system.heavy_coordinates[:, BACKBONE_ATOM_TYPE_ENCODER["CA"]]
     tree = KDTree(ca_all)
-    max_neighbors = 0
-    all_neighbors = []
-    for idx, ca in zip(indexes, ca_ring):
-        neighbors = tree.query_ball_point(ca, r=cutoff)
-        neighbors = sorted(neighbors)
-        neighbors = [jdx for jdx in neighbors if jdx != idx]
-        all_neighbors.append(neighbors)
-        max_neighbors = max(max_neighbors, len(neighbors))
+    all_neighbors = tree.query_ball_point(ca_ring, r=cutoff)
+    all_neighbors = [sorted(jdx for jdx in neighbors if jdx != idx) for idx, neighbors in zip(indexes, all_neighbors)]
+    max_neighbors = max((len(neighbors) for neighbors in all_neighbors), default=0)
 
     neighbor_list = np.full((len(indexes), max_neighbors), -1, dtype=np.int32)
     for idx, neighbors in enumerate(all_neighbors):
@@ -439,9 +434,7 @@ def find_penetration(system: System, ring_descriptor: RingDescriptor, neighbor_l
     return ring_descriptor.descriptor_index, -1
 
 def find_penetrations(system: System, ring_descriptors: list[RingDescriptor], neighbor_list: NDArray) -> list[tuple[int,int]]:
-    with multiprocessing.Pool() as pool:
-       results = pool.starmap(find_penetration, [(system, ring_descriptor, neighbor_list) for ring_descriptor in ring_descriptors])
-
+    results = [find_penetration(system, ring_descriptor, neighbor_list) for ring_descriptor in ring_descriptors]
     penetrations = [result for result in results if result[1] != -1]
 
     return penetrations
