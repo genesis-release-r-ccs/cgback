@@ -145,6 +145,21 @@ cgback input.pdb
 
 The all-atom structure will be saved as out.pdb
 
+### Multiple-protein PDB inputs and TER records
+
+When backmapping a coarse-grained PDB file that contains more than one protein chain or protein molecule, include `TER` records between proteins. CGBack uses these records to determine where each protein starts and ends in PDB input. Without them, residues from neighboring proteins may be interpreted as a single continuous protein, which can lead to incorrect connectivity and refinement behavior.
+
+For example:
+
+```pdb
+ATOM      1  CA  MET A   1      ...
+ATOM      2  CA  ALA A   2      ...
+TER
+ATOM      3  CA  GLY B   1      ...
+ATOM      4  CA  LYS B   2      ...
+TER
+```
+
 ## 📚 Examples
 
 Basic backmapping:
@@ -272,6 +287,10 @@ cgback input.pdb # out.pdb with penetrations resolved and stereochemistry repair
 CGBack detects atoms that intrude an aromatic ring plane and re‑positions them to a clash‑free site.
 It also scans all chiral centers and regenerates one in the canonical form. Combine with -e
 (energy minimization) if you want a quick local relaxation.
+
+## Disclosure: AI-assisted performance improvements
+
+Parts of the structure-fixing performance work in version 1.1.0 were developed with assistance from an AI coding agent. The changes were reviewed and validated against the existing test suite, targeted equivalence tests, and fixture-based behavior comparisons to preserve correctness, reproducibility, and numerical stability.
 
 ## 🧬 Citation
 
