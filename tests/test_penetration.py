@@ -1,7 +1,8 @@
 import pytest
 import numpy as np
 from cgback.parser import system_from_pdb_path
-from cgback.penetration import find_residues_with_rings
+from pathlib import Path
+from cgback.penetration import find_residues_with_rings, build_ring_neighbor_list, initialize_ring_descriptors, find_penetration, find_penetrations
 
 
 @pytest.fixture
@@ -53,3 +54,18 @@ def test_find_residues_with_rings(system):
     indexes = find_residues_with_rings(system)
 
     assert np.array_equal(indexes, np.array([2, 4], dtype=np.uint64))
+
+
+def test_find_penetrations_matches_pairwise_find_penetration():
+    system = system_from_pdb_path(Path(__file__).parent / "data" / "aa_1a0s_with_penetration.pdb")
+    ring_indexes = find_residues_with_rings(system)
+    neighbor_list = build_ring_neighbor_list(system, ring_indexes)
+    ring_descriptors = initialize_ring_descriptors(system, ring_indexes)
+
+    expected = [
+        result
+        for ring_descriptor in ring_descriptors
+        if (result := find_penetration(system, ring_descriptor, neighbor_list))[1] != -1
+    ]
+
+    assert find_penetrations(system, ring_descriptors, neighbor_list) == expected == [(6, 9)]
