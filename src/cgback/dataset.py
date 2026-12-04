@@ -1,80 +1,99 @@
-from enum import Enum
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Optional
+from functools import lru_cache
+
 import numpy as np
 import torch
-from torch import Tensor
 from numpy.typing import NDArray
-from scipy.spatial import KDTree
-from itertools import permutations
-from cgback.parser import RESIDUE_TYPE_DECODER, RESIDUE_TYPE_321, System
+from scipy.spatial import cKDTree
+from torch import Tensor
 
-ATOM_NAME_DICT = {
-    "A": ["N", "CA", "C", "O", "OXT", "CB", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "R": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD", "NE", "CZ", "NH1", "NH2", "PAD", "PAD", "PAD"],
-    "N": ["N", "CA", "C", "O", "OXT", "CB", "CG", "OD1", "ND2", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "D": ["N", "CA", "C", "O", "OXT", "CB", "CG", "OD1", "OD2", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "C": ["N", "CA", "C", "O", "OXT", "CB", "SG", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "Q": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD", "OE1", "NE2", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "E": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD", "OE1", "OE2", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "G": ["N", "CA", "C", "O", "OXT", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "H": ["N", "CA", "C", "O", "OXT", "CB", "CG", "ND1", "CE1", "NE2", "CD2", "PAD", "PAD", "PAD", "PAD"],
-    "I": ["N", "CA", "C", "O", "OXT", "CB", "CG1", "CD1", "CG2", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "L": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD1", "CD2", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "K": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD", "CE", "NZ", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "M": ["N", "CA", "C", "O", "OXT", "CB", "CG", "SD", "CE", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "F": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD1", "CE1", "CZ", "CE2", "CD2", "PAD", "PAD", "PAD"],
-    "P": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "S": ["N", "CA", "C", "O", "OXT", "CB", "OG", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "T": ["N", "CA", "C", "O", "OXT", "CB", "OG1", "CG2", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-    "W": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD1", "NE1", "CE2", "CZ2", "CH2", "CZ3", "CE3", "CD2"],
-    "Y": ["N", "CA", "C", "O", "OXT", "CB", "CG", "CD1", "CE1", "CZ", "OH", "CE2", "CD2", "PAD", "PAD"],
-    "V": ["N", "CA", "C", "O", "OXT", "CB", "CG1", "CG2", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD", "PAD"],
-}
+from cgback.system import System
+from cgback.topology import (
+    ATOM_DECODER,
+    ATOM_ENCODER,
+    ATOM_NAME_DICT,
+    ATOM_NAME_LIST,
+    CONNECTIVITY_DECODER,
+    CONNECTIVITY_ENCODER,
+    RESIDUE_DECODER,
+    RESIDUE_ENCODER,
+    RESIDUE_NAME_LIST,
+    RESIDUE_ONE_TO_NUM_ATOMS,
+    RESIDUE_TYPE_321,
+    RESIDUE_TYPE_DECODER,
+    Connectivity,
+)
 
-RESIDUE_ONE_TO_NUM_ATOMS = {
-    "A": sum(atom != "PAD" for atom in ATOM_NAME_DICT["A"]),
-    "R": sum(atom != "PAD" for atom in ATOM_NAME_DICT["R"]),
-    "N": sum(atom != "PAD" for atom in ATOM_NAME_DICT["N"]),
-    "D": sum(atom != "PAD" for atom in ATOM_NAME_DICT["D"]),
-    "C": sum(atom != "PAD" for atom in ATOM_NAME_DICT["C"]),
-    "Q": sum(atom != "PAD" for atom in ATOM_NAME_DICT["Q"]),
-    "E": sum(atom != "PAD" for atom in ATOM_NAME_DICT["E"]),
-    "G": sum(atom != "PAD" for atom in ATOM_NAME_DICT["G"]),
-    "H": sum(atom != "PAD" for atom in ATOM_NAME_DICT["H"]),
-    "I": sum(atom != "PAD" for atom in ATOM_NAME_DICT["I"]),
-    "L": sum(atom != "PAD" for atom in ATOM_NAME_DICT["L"]),
-    "K": sum(atom != "PAD" for atom in ATOM_NAME_DICT["K"]),
-    "M": sum(atom != "PAD" for atom in ATOM_NAME_DICT["M"]),
-    "F": sum(atom != "PAD" for atom in ATOM_NAME_DICT["F"]),
-    "P": sum(atom != "PAD" for atom in ATOM_NAME_DICT["P"]),
-    "S": sum(atom != "PAD" for atom in ATOM_NAME_DICT["S"]),
-    "T": sum(atom != "PAD" for atom in ATOM_NAME_DICT["T"]),
-    "W": sum(atom != "PAD" for atom in ATOM_NAME_DICT["W"]),
-    "Y": sum(atom != "PAD" for atom in ATOM_NAME_DICT["Y"]),
-    "V": sum(atom != "PAD" for atom in ATOM_NAME_DICT["V"]),
-}
+__all__ = [
+    "ATOM_DECODER",
+    "ATOM_ENCODER",
+    "ATOM_NAME_DICT",
+    "ATOM_NAME_LIST",
+    "CONNECTIVITY_DECODER",
+    "CONNECTIVITY_ENCODER",
+    "Connectivity",
+    "RESIDUE_DECODER",
+    "RESIDUE_ENCODER",
+    "RESIDUE_NAME_LIST",
+    "RESIDUE_ONE_TO_NUM_ATOMS",
+    "RESIDUE_TYPE_321",
+    "RESIDUE_TYPE_DECODER",
+    "GraphDatasetItem",
+    "process_mask",
+    "build_dataset",
+    "ProteinDataset",
+]
+
+_NUM_ATOM_CLASSES = len(ATOM_ENCODER)
+_NUM_RESIDUE_CLASSES = len(RESIDUE_ENCODER)
+_NUM_CONNECTIVITY_CLASSES = len(CONNECTIVITY_ENCODER)
+_NUM_NODE_FEATURES = _NUM_ATOM_CLASSES + _NUM_RESIDUE_CLASSES + _NUM_CONNECTIVITY_CLASSES
+_RESIDUE_OFFSET = _NUM_ATOM_CLASSES
+_CONNECTIVITY_OFFSET = _NUM_ATOM_CLASSES + _NUM_RESIDUE_CLASSES
+_CA_ATOM_IDX = ATOM_ENCODER["CA"]
+
+_RESIDUE_TYPE_TO_ONE_LETTER: tuple[str, ...] = tuple(RESIDUE_TYPE_321[res3] for res3 in RESIDUE_TYPE_DECODER)
+_RESIDUE_TYPE_TO_DATASET_IDX: tuple[int, ...] = tuple(RESIDUE_ENCODER[res1] for res1 in _RESIDUE_TYPE_TO_ONE_LETTER)
+
+_RESIDUE_TARGET_SLOT_INDICES: tuple[NDArray[np.intp], ...] = tuple(
+    np.array(
+        [kdx for kdx, name in enumerate(ATOM_NAME_DICT[res1]) if name not in ("CA", "OXT", "PAD")],
+        dtype=np.intp,
+    )
+    for res1 in _RESIDUE_TYPE_TO_ONE_LETTER
+)
+_RESIDUE_TARGET_ATOM_INDICES: tuple[tuple[int, ...], ...] = tuple(
+    tuple(ATOM_ENCODER[name] for name in ATOM_NAME_DICT[res1] if name not in ("CA", "OXT", "PAD"))
+    for res1 in _RESIDUE_TYPE_TO_ONE_LETTER
+)
+_RESIDUE_NUM_TARGET_ATOMS: tuple[int, ...] = tuple(len(idxs) for idxs in _RESIDUE_TARGET_ATOM_INDICES)
 
 
-class Connectivity(Enum):
-    N_TERMINAL = 0
-    CENTRAL = 1
-    C_TERMINAL = 2
-    DISCONNECTED = 3
+def _build_residue_h_template(r_type: int) -> Tensor:
+    atom_idxs = _RESIDUE_TARGET_ATOM_INDICES[r_type]
+    template = torch.zeros((len(atom_idxs), _NUM_NODE_FEATURES), dtype=torch.float32)
+    if atom_idxs:
+        rows = torch.arange(len(atom_idxs), dtype=torch.int64)
+        template[rows, torch.tensor(atom_idxs, dtype=torch.int64)] = 1.0
+        template[:, _RESIDUE_OFFSET + _RESIDUE_TYPE_TO_DATASET_IDX[r_type]] = 1.0
+        template[:, _CONNECTIVITY_OFFSET + Connectivity.CENTRAL.value] = 1.0
+    return template
 
 
-ATOM_NAME_LIST = sorted(list(set.union(*[set(names) for names in ATOM_NAME_DICT.values()])))
-ATOM_NAME_LIST.remove("OXT")
-ATOM_NAME_LIST.remove("PAD")
-ATOM_ENCODER = {name: idx for idx, name in enumerate(ATOM_NAME_LIST)}
-ATOM_DECODER = {idx: name for idx, name in enumerate(ATOM_NAME_LIST)}
+_RESIDUE_H_TEMPLATE: tuple[Tensor, ...] = tuple(
+    _build_residue_h_template(r_type) for r_type in range(len(RESIDUE_TYPE_DECODER))
+)
 
-RESIDUE_NAME_LIST = sorted(list(ATOM_NAME_DICT.keys()))
-RESIDUE_ENCODER = {name: idx for idx, name in enumerate(RESIDUE_NAME_LIST)}
-RESIDUE_DECODER = {idx: name for idx, name in enumerate(RESIDUE_NAME_LIST)}
 
-CONNECTIVITY_ENCODER = {"n_terminal": 0, "central": 1, "c_terminal": 2, "disconnected": 3}
-CONNECTIVITY_DECODER = {0: "n_terminal", 1: "central", 2: "c_terminal", 3: "disconnected"}
+@lru_cache(maxsize=256)
+def _complete_graph_edges(num_nodes: int) -> Tensor:
+    if num_nodes < 2:
+        return torch.empty((2, 0), dtype=torch.int64)
+    nodes = torch.arange(num_nodes, dtype=torch.int64)
+    gi, gj = torch.meshgrid(nodes, nodes, indexing="ij")
+    mask = gi != gj
+    return torch.stack((gi[mask], gj[mask]), dim=0).contiguous()
 
 
 @dataclass
@@ -82,8 +101,8 @@ class GraphDatasetItem:
     hu: Tensor
     xw: Tensor
     e: Tensor
-    num_h: NDArray
-    num_u: NDArray
+    num_h: int | NDArray
+    num_u: int | NDArray
 
 
 def process_mask(mask: str) -> NDArray:
@@ -96,33 +115,50 @@ def process_mask(mask: str) -> NDArray:
     return new_mask
 
 
-def build_dataset(coordinates: list[NDArray], sequences: list[str], masks: list[str], cutoff: float, chains: Optional[list[NDArray]] = None) -> dict[str, NDArray]:
-    # Initialize chains
+def build_dataset(
+    coordinates: list[NDArray],
+    sequences: list[str],
+    masks: Sequence[str | NDArray] | None,
+    cutoff: float,
+    chains: list[NDArray] | None = None,
+) -> dict[str, NDArray]:
+    # Initialize chains and masks
     if chains is None:
-        chains = []
-        for seq in sequences:
-            chains.append(np.ones(len(seq), dtype=np.uint64))
+        chains = [np.ones(len(seq), dtype=np.uint64) for seq in sequences]
+    if masks is None:
+        masks = ["+" * len(seq) for seq in sequences]
 
-    # Count the number of graphs
+    # Count the number of graphs and find neighbors only for active residues
     total_h = 0
     total_u = 0
     total_g = 0
-    neighbor_lists = []
+    active_indices_list: list[NDArray[np.intp]] = []
+    neighbor_lists: list[list[list[int]] | NDArray] = []
     for crd, seq, msk in zip(coordinates, sequences, masks):
-        msk = process_mask(msk)
-        num_graphs = sum(msk)
+        proc_msk = process_mask(msk) if isinstance(msk, str) else np.asarray(msk, dtype=bool)
         crd_ca = crd[:, 1, :]
-        tree = KDTree(crd_ca)
-        neighbor_list = []
-        for ca in crd_ca:
-            neighbors = tree.query_ball_point(ca, r=cutoff)
-            neighbors = sorted(neighbors)
-            neighbor_list.append(neighbors)
-            total_u = total_u + len(neighbors)
+        valid_mask = np.isfinite(crd_ca).all(axis=1)
+        active_idx = np.flatnonzero(proc_msk & valid_mask)
+        active_indices_list.append(active_idx)
+        num_graphs = len(active_idx)
+        if num_graphs == 0:
+            neighbor_lists.append([])
+            continue
+
+        if valid_mask.all():
+            tree = cKDTree(crd_ca)
+            neighbor_list = tree.query_ball_point(crd_ca[active_idx], r=cutoff, return_sorted=True)
+        else:
+            valid_indices = np.flatnonzero(valid_mask)
+            tree = cKDTree(crd_ca[valid_mask])
+            raw_neighbors = tree.query_ball_point(crd_ca[active_idx], r=cutoff, return_sorted=True)
+            neighbor_list = [[int(valid_indices[j]) for j in nbrs] for nbrs in raw_neighbors]
         neighbor_lists.append(neighbor_list)
+        total_u += sum(len(neighbors) for neighbors in neighbor_list)
         # The total number is the sum of each graph minus CA and OXT
-        total_h = total_h + sum(np.array([RESIDUE_ONE_TO_NUM_ATOMS[res] for res in seq]) * msk) - 2 * num_graphs
-        total_g = total_g + num_graphs
+        num_atoms = np.array([RESIDUE_ONE_TO_NUM_ATOMS[res] for res in seq], dtype=np.intp)
+        total_h += int(num_atoms[active_idx].sum()) - 2 * num_graphs
+        total_g += num_graphs
 
     # Process data
     all_h = np.zeros((total_h, 3), dtype=np.uint8)
@@ -134,9 +170,10 @@ def build_dataset(coordinates: list[NDArray], sequences: list[str], masks: list[
     current_h = 0
     current_u = 0
     current_g = 0
-    for crd, seq, ngh, chn, msk in zip(coordinates, sequences, neighbor_lists, chains, masks):
-        if not msk: continue
-        for idx, neighbors in enumerate(ngh):
+    for crd, seq, active_idx, ngh, chn in zip(coordinates, sequences, active_indices_list, neighbor_lists, chains):
+        if len(active_idx) == 0:
+            continue
+        for idx, neighbors in zip(active_idx.tolist(), ngh):
             atm_f = []
             atm_x = []
             ctx_f = []
@@ -144,8 +181,10 @@ def build_dataset(coordinates: list[NDArray], sequences: list[str], masks: list[
             for jdx in neighbors:
                 if idx == jdx:
                     for kdx, name in enumerate(ATOM_NAME_DICT[seq[jdx]]):
-                        if name == "OXT": continue
-                        if name == "PAD": continue
+                        if name == "OXT":
+                            continue
+                        if name == "PAD":
+                            continue
                         a = ATOM_ENCODER[name]
                         r = RESIDUE_ENCODER[seq[jdx]]
                         c = Connectivity.CENTRAL.value
@@ -206,17 +245,68 @@ def build_dataset(coordinates: list[NDArray], sequences: list[str], masks: list[
 
 
 class ProteinDataset(torch.utils.data.Dataset):
-    def __init__(self, system: System, cutoff: float) -> None:
-        crd = np.random.randn(*system.heavy_coordinates.shape) + system.heavy_coordinates[:, 1:2, :]
-        crd[:, 1, :] = system.heavy_coordinates[:, 1, :]
-        seq = [residue_type for residue_type in system.residue_types]
-        seq = [RESIDUE_TYPE_DECODER[res] for res in seq]
-        seq = [RESIDUE_TYPE_321[res] for res in seq]
-        seq = "".join(seq)
-        msk = "+" * len(seq)
-        chn = system.chain_ids
+    def __init__(
+        self,
+        system: System,
+        cutoff: float,
+        indexes: Sequence[int] | NDArray | None = None,
+        noise: bool = True,
+        tree: cKDTree | None = None,
+    ) -> None:
+        self.system = system
+        self.cutoff = cutoff
+        self.noise = noise
 
-        self.data = build_dataset([crd], [seq], [msk], cutoff, chains=[chn])
+        num_residues = len(system)
+        if indexes is None:
+            self.indexes = np.arange(num_residues, dtype=np.intp)
+        else:
+            idx_arr = np.asarray(indexes, dtype=np.intp).reshape(-1)
+            if len(idx_arr) > 0:
+                idx_arr = np.where(idx_arr < 0, idx_arr + num_residues, idx_arr)
+                if np.any((idx_arr < 0) | (idx_arr >= num_residues)):
+                    raise IndexError(f"Residue index out of bounds for system of length {num_residues}")
+            self.indexes = idx_arr
+
+        if num_residues > 0:
+            self.ca_coords = np.ascontiguousarray(system.heavy_coordinates[:, 1, :], dtype=np.float32)
+        else:
+            self.ca_coords = np.empty((0, 3), dtype=np.float32)
+        self.chain_ids = system.chain_ids
+        self.residue_types = system.residue_types
+
+        if len(self.indexes) > 0:
+            target_ca = self.ca_coords[self.indexes]
+            if not np.isfinite(target_ca).all():
+                bad_mask = ~np.isfinite(target_ca).all(axis=1)
+                bad_idxs = self.indexes[bad_mask].tolist()
+                raise ValueError(
+                    f"Target residue(s) {bad_idxs} have missing or non-finite CA coordinates."
+                )
+
+            if tree is not None:
+                self.neighbor_lists = tree.query_ball_point(
+                    target_ca, r=cutoff, return_sorted=True
+                )
+            else:
+                valid_mask = np.isfinite(self.ca_coords).all(axis=1)
+                if valid_mask.all():
+                    ca_tree = cKDTree(self.ca_coords)
+                    self.neighbor_lists = ca_tree.query_ball_point(
+                        target_ca, r=cutoff, return_sorted=True
+                    )
+                else:
+                    valid_indices = np.flatnonzero(valid_mask)
+                    ca_tree = cKDTree(self.ca_coords[valid_mask])
+                    raw_neighbors = ca_tree.query_ball_point(
+                        target_ca, r=cutoff, return_sorted=True
+                    )
+                    self.neighbor_lists = [
+                        [int(valid_indices[j]) for j in nbrs] for nbrs in raw_neighbors
+                    ]
+        else:
+            self.neighbor_lists = []
+
         self.meta = {
             "atom_encoder": ATOM_ENCODER,
             "atom_decoder": ATOM_DECODER,
@@ -224,45 +314,52 @@ class ProteinDataset(torch.utils.data.Dataset):
             "residue_decoder": RESIDUE_DECODER,
             "connectivity_encoder": CONNECTIVITY_ENCODER,
             "connectivity_decoder": CONNECTIVITY_DECODER,
-            "num_node_features": len(ATOM_ENCODER) + len(RESIDUE_ENCODER) + len(CONNECTIVITY_ENCODER),
-            "num_graphs": len(self.data["h_offset"]) - 1,
+            "num_node_features": _NUM_NODE_FEATURES,
+            "num_graphs": len(self.indexes),
         }
 
-    def __len__(self):
-        return self.meta["num_graphs"]
+    def __len__(self) -> int:
+        return len(self.indexes)
 
-    def __getitem__(self, idx):
-        h_offset = self.data["h_offset"]
-        u_offset = self.data["u_offset"]
+    def __getitem__(self, item_idx: int) -> GraphDatasetItem:
+        idx = int(self.indexes[item_idx])
+        r_type = int(self.residue_types[idx])
+        neighbors = self.neighbor_lists[item_idx]
+        other_neighbors = [jdx for jdx in neighbors if jdx != idx]
 
-        h_lower = h_offset[idx]
-        h_upper = h_offset[idx + 1]
-        u_lower = u_offset[idx]
-        u_upper = u_offset[idx + 1]
+        num_h = _RESIDUE_NUM_TARGET_ATOMS[r_type]
+        num_u = 1 + len(other_neighbors)
+        num_nodes = num_h + num_u
 
-        h = torch.from_numpy(self.data["h"][h_lower:h_upper, :]).long()
-        x = torch.from_numpy(self.data["x"][h_lower:h_upper, :]).float()
-        u = torch.from_numpy(self.data["u"][u_lower:u_upper, :]).long()
-        w = torch.from_numpy(self.data["w"][u_lower:u_upper, :]).float()
-        e = torch.tensor(list(permutations(range(len(h) + len(u)), 2))).T
+        hu = torch.zeros((num_nodes, _NUM_NODE_FEATURES), dtype=torch.float32)
+        hu[:num_h].copy_(_RESIDUE_H_TEMPLATE[r_type])
+        hu[num_h:, _CA_ATOM_IDX] = 1.0
+        hu[num_h, _RESIDUE_OFFSET + _RESIDUE_TYPE_TO_DATASET_IDX[r_type]] = 1.0
+        hu[num_h, _CONNECTIVITY_OFFSET + Connectivity.CENTRAL.value] = 1.0
 
-        c = w[0]
-        x = x - c
-        w = w - c
+        if other_neighbors:
+            chn_idx = self.chain_ids[idx]
+            for row, jdx in enumerate(other_neighbors, start=num_h + 1):
+                j_res_idx = _RESIDUE_TYPE_TO_DATASET_IDX[int(self.residue_types[jdx])]
+                if idx == jdx + 1 and chn_idx == self.chain_ids[jdx]:
+                    c_val = Connectivity.N_TERMINAL.value
+                elif idx == jdx - 1 and chn_idx == self.chain_ids[jdx]:
+                    c_val = Connectivity.C_TERMINAL.value
+                else:
+                    c_val = Connectivity.DISCONNECTED.value
+                hu[row, _RESIDUE_OFFSET + j_res_idx] = 1.0
+                hu[row, _CONNECTIVITY_OFFSET + c_val] = 1.0
 
-        h_a = torch.nn.functional.one_hot(h[:, 0], num_classes=len(self.meta["atom_encoder"]))
-        h_r = torch.nn.functional.one_hot(h[:, 1], num_classes=len(self.meta["residue_encoder"]))
-        h_c = torch.nn.functional.one_hot(h[:, 2], num_classes=len(self.meta["connectivity_encoder"]))
-        h = torch.cat([h_a, h_r, h_c], dim=1)
+        ctx_indices = [idx, *other_neighbors]
+        center_ca = self.ca_coords[idx]
+        w = torch.from_numpy(self.ca_coords[ctx_indices] - center_ca)
+        if self.noise:
+            x = torch.randn((num_h, 3), dtype=torch.float32)
+        else:
+            slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
+            x = torch.from_numpy(self.system.heavy_coordinates[idx, slots, :].astype(np.float32) - center_ca)
+        xw = torch.cat((x, w), dim=0)
 
-        u_a = torch.nn.functional.one_hot(u[:, 0], num_classes=len(self.meta["atom_encoder"]))
-        u_r = torch.nn.functional.one_hot(u[:, 1], num_classes=len(self.meta["residue_encoder"]))
-        u_c = torch.nn.functional.one_hot(u[:, 2], num_classes=len(self.meta["connectivity_encoder"]))
-        u = torch.cat([u_a, u_r, u_c], dim=1)
-
-        hu = torch.cat([h, u], dim=0)
-        xw = torch.cat([x, w], dim=0)
-        num_h = np.array([len(h)])
-        num_u = np.array([len(u)])
+        e = _complete_graph_edges(num_nodes).clone()
 
         return GraphDatasetItem(hu, xw, e, num_h, num_u)

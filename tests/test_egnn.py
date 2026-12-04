@@ -1,13 +1,20 @@
 import pytest
 import torch
 
-from cgback.egnn import EGNN
+from cgback.egnn import EGNN, CompleteLocalFrameEGCL, CompleteLocalFrameEGNN
 
 
 @pytest.fixture
 def egnn_instance():
     """Fixture to initialize an EGNN instance for testing."""
     return EGNN(dim_features=5, num_layers=3)
+
+
+@pytest.fixture
+def clf_egnn_instance():
+    """Fixture to initialize a CompleteLocalFrameEGNN instance for testing."""
+    torch.manual_seed(42)
+    return CompleteLocalFrameEGNN(dim_features=8, num_layers=3)
 
 
 def test_egnn_initialization():
@@ -25,8 +32,6 @@ def test_egnn_forward_basic(egnn_instance):
     e = torch.randint(0, num_nodes, (2, num_edges))
 
     new_h, new_x = egnn_instance(h, x, e)
-
-    # Check output dimensions
     assert new_h.shape == h.shape
     assert new_x.shape == x.shape
 
@@ -41,8 +46,6 @@ def test_egnn_large_graph(egnn_instance):
     e = torch.randint(0, num_nodes, (2, num_edges))
 
     new_h, new_x = egnn_instance(h, x, e)
-
-    # Verify output dimensions
     assert new_h.shape == h.shape
     assert new_x.shape == x.shape
 
@@ -52,14 +55,11 @@ def test_egnn_with_large_inputs(egnn_instance):
     num_nodes = 4
     num_edges = 3
 
-    # Large values for coordinates and features
     h = torch.full((num_nodes, 5), 1e6, dtype=torch.float32)
     x = torch.full((num_nodes, 3), 1e6, dtype=torch.float32)
     e = torch.randint(0, num_nodes, (2, num_edges))
 
     new_h, new_x = egnn_instance(h, x, e)
-
-    # Ensure outputs are finite (not NaN or Inf)
     assert torch.isfinite(new_h).all()
     assert torch.isfinite(new_x).all()
 
@@ -69,14 +69,11 @@ def test_egnn_with_small_inputs(egnn_instance):
     num_nodes = 4
     num_edges = 3
 
-    # Small values for coordinates and features
     x = torch.full((num_nodes, 3), 1e-6, dtype=torch.float32)
     h = torch.full((num_nodes, 5), 1e-6, dtype=torch.float32)
     e = torch.randint(0, num_nodes, (2, num_edges))
 
     new_h, new_x = egnn_instance(h, x, e)
-
-    # Ensure outputs are finite (not NaN or Inf)
     assert torch.isfinite(new_h).all()
     assert torch.isfinite(new_x).all()
 
@@ -86,14 +83,11 @@ def test_egnn_with_zero_inputs(egnn_instance):
     num_nodes = 4
     num_edges = 3
 
-    # Zero values for coordinates and features
     h = torch.zeros((num_nodes, 5), dtype=torch.float32)
     x = torch.zeros((num_nodes, 3), dtype=torch.float32)
     e = torch.randint(0, num_nodes, (2, num_edges))
 
     new_h, new_x = egnn_instance(h, x, e)
-
-    # Ensure outputs are finite (not NaN or Inf)
     assert torch.isfinite(new_h).all()
     assert torch.isfinite(new_x).all()
 
@@ -103,14 +97,11 @@ def test_egnn_inf_check(egnn_instance):
     num_nodes = 4
     num_edges = 3
 
-    # Coordinates that result in zero distances for all edges
     h = torch.rand((num_nodes, 5), dtype=torch.float32)
     x = torch.zeros((num_nodes, 3), dtype=torch.float32)
     e = torch.randint(0, num_nodes, (2, num_edges))
 
     new_h, new_x = egnn_instance(h, x, e)
-
-    # Ensure outputs contain no infinities or NaNs
     assert torch.isfinite(new_h).all()
     assert torch.isfinite(new_x).all()
 
@@ -118,16 +109,11 @@ def test_egnn_inf_check(egnn_instance):
 def test_egnn_zero_distances_stability(egnn_instance):
     """Test numerical stability when coordinates of connected nodes are identical."""
     num_nodes = 4
-
-    # Identical coordinates (all distances zero)
     h = torch.rand((num_nodes, 5), dtype=torch.float32)
     x = torch.zeros((num_nodes, 3), dtype=torch.float32)
-    # Self-loops creating zero-edge distances
     e = torch.stack([torch.arange(num_nodes), torch.arange(num_nodes)])
 
     new_h, new_x = egnn_instance(h, x, e)
-
-    # Ensure outputs are finite (not NaN or Inf)
     assert torch.isfinite(new_h).all()
     assert torch.isfinite(new_x).all()
 
@@ -146,7 +132,6 @@ def test_egnn_translation_equivariance(egnn_instance):
     new_x1 = new_x1 + t
     new_h2, new_x2 = egnn_instance(h, x + t, e)
 
-    # Check output dimensions
     assert torch.allclose(new_h1, new_h2)
     assert torch.allclose(new_x1, new_x2)
 
@@ -160,13 +145,9 @@ def test_egnn_rotation_equivariance(egnn_instance):
     h = torch.rand(num_nodes, 5)
     e = torch.randint(0, num_nodes, (2, num_edges))
 
-    # Generate a random quaternion (q0, q1, q2, q3) with unit norm
     q = torch.randn(4)
     q /= q.norm()
-
     q0, q1, q2, q3 = q
-
-    # Construct the rotation matrix
     R = torch.tensor([
         [1 - 2 * (q2 ** 2 + q3 ** 2), 2 * (q1 * q2 - q0 * q3), 2 * (q1 * q3 + q0 * q2)],
         [2 * (q1 * q2 + q0 * q3), 1 - 2 * (q1 ** 2 + q3 ** 2), 2 * (q2 * q3 - q0 * q1)],
@@ -177,6 +158,85 @@ def test_egnn_rotation_equivariance(egnn_instance):
     new_x1 = torch.matmul(new_x1, R.T)
     new_h2, new_x2 = egnn_instance(h, torch.matmul(x, R.T), e)
 
-    # Check output dimensions
     assert torch.allclose(new_h1, new_h2)
     assert torch.allclose(new_x1, new_x2)
+
+
+def test_complete_local_frame_egnn_invalid_num_layers():
+    with pytest.raises(ValueError, match="num_layers must be greater than 0"):
+        CompleteLocalFrameEGNN(dim_features=8, num_layers=0)
+
+
+def test_complete_local_frame_egcl_variants():
+    h = torch.rand(5, 8)
+    x = torch.rand(5, 3)
+    e = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=torch.int64)
+
+    layer_no_eq = CompleteLocalFrameEGCL(dim_h=8, equivariant_update=False, invariant_update=True)
+    nh, nx = layer_no_eq(h, x, e)
+    assert torch.equal(nx, x)
+    assert nh.shape == h.shape
+
+    layer_no_inv = CompleteLocalFrameEGCL(dim_h=8, equivariant_update=True, invariant_update=False)
+    nh, nx = layer_no_inv(h, x, e)
+    assert torch.equal(nh, h)
+    assert nx.shape == x.shape
+
+
+def test_complete_local_frame_egnn_equivariance_and_zero_distance(clf_egnn_instance):
+    torch.manual_seed(7)
+    x = torch.randn(6, 3)
+    h = torch.randn(6, 8)
+    e = torch.tensor([[0, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 0]], dtype=torch.int64)
+
+    # Translation equivariance
+    t = torch.tensor([[5.0, -3.0, 2.5]])
+    nh1, nx1 = clf_egnn_instance(h, x, e)
+    nh2, nx2 = clf_egnn_instance(h, x + t, e)
+    assert torch.allclose(nh1, nh2, atol=1e-5)
+    assert torch.allclose(nx1 + t, nx2, atol=1e-5)
+
+    # Rotation equivariance (centered at origin so cross(xi, xj) rotates covariantly)
+    x_centered = x - x.mean(dim=0, keepdim=True)
+    q = torch.tensor([0.5, -0.5, 0.5, 0.5])
+    q0, q1, q2, q3 = q
+    rot = torch.tensor([
+        [1 - 2 * (q2 ** 2 + q3 ** 2), 2 * (q1 * q2 - q0 * q3), 2 * (q1 * q3 + q0 * q2)],
+        [2 * (q1 * q2 + q0 * q3), 1 - 2 * (q1 ** 2 + q3 ** 2), 2 * (q2 * q3 - q0 * q1)],
+        [2 * (q1 * q3 - q0 * q2), 2 * (q2 * q3 + q0 * q1), 1 - 2 * (q1 ** 2 + q2 ** 2)],
+    ])
+    nh_r1, nx_r1 = clf_egnn_instance(h, x_centered, e)
+    nh_r2, nx_r2 = clf_egnn_instance(h, x_centered @ rot.T, e)
+    assert torch.allclose(nh_r1, nh_r2, atol=1e-5)
+    assert torch.allclose(nx_r1 @ rot.T, nx_r2, atol=1e-5)
+
+    # Zero-distance stability
+    nh_z, nx_z = clf_egnn_instance(h, torch.zeros_like(x), e)
+    assert torch.isfinite(nh_z).all()
+    assert torch.isfinite(nx_z).all()
+
+
+def test_complete_local_frame_egnn_batch_mean_centering_behavior(clf_egnn_instance):
+    """Verify intentional batch-level mean centering (egnn.py:243) for checkpoint fidelity."""
+    torch.manual_seed(11)
+    # Two disconnected 3-node graphs in one batch
+    x1 = torch.randn(3, 3)
+    x2 = torch.randn(3, 3)
+    x_base = torch.cat([x1, x2], dim=0)
+    h = torch.randn(6, 8)
+    e = torch.tensor(
+        [[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5], [1, 2, 0, 2, 0, 1, 4, 5, 3, 5, 3, 4]],
+        dtype=torch.int64,
+    )
+
+    _, out_base = clf_egnn_instance(h, x_base, e)
+
+    # Shifting ONLY graph 2 shifts the batch-level mean m, changing graph 1's local frame u2
+    x_shifted_g2 = torch.cat([x1, x2 + torch.tensor([[10.0, 0.0, 0.0]])], dim=0)
+    _, out_shifted_g2 = clf_egnn_instance(h, x_shifted_g2, e)
+    assert not torch.allclose(out_base[:3], out_shifted_g2[:3], atol=1e-4)
+
+    # Shifting the ENTIRE batch preserves exact global translation equivariance
+    shift = torch.tensor([[10.0, -4.0, 7.0]])
+    _, out_shifted_all = clf_egnn_instance(h, x_base + shift, e)
+    assert torch.allclose(out_base + shift, out_shifted_all, atol=1e-5)

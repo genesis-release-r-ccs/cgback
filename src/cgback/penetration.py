@@ -1,278 +1,61 @@
-import sys
-import numpy as np
 import dataclasses
+from collections.abc import Sequence
+
+import numpy as np
 from numpy.typing import NDArray
 from scipy.spatial import KDTree
-from cgback.parser import RESIDUE_TYPE_DECODER, HEAVY_ATOM_TYPE_ENCODER, HYDROGEN_ATOM_TYPE_ENCODER, BACKBONE_ATOM_TYPE_ENCODER
+
 from cgback.system import System
+from cgback.topology import (
+    BACKBONE_ATOM_TYPE_ENCODER,
+    HEAVY_ATOM_TYPE_ENCODER,
+    HYDROGEN_ATOM_TYPE_ENCODER,
+    LOC_TYPE_ENCODER,
+    RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES,
+    RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES,
+    RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES,
+    RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES,
+    RESIDUE_RING_GROUP,
+    RESIDUE_TYPE_DECODER,
+    RING_RESIDUE_NAMES,
+)
 
-RESIDUE_RING_GROUP = {
-    "HIS": [np.array(sorted([HEAVY_ATOM_TYPE_ENCODER["HIS"]["CG"], HEAVY_ATOM_TYPE_ENCODER["HIS"]["ND1"], HEAVY_ATOM_TYPE_ENCODER["HIS"]["CE1"], HEAVY_ATOM_TYPE_ENCODER["HIS"]["NE2"], HEAVY_ATOM_TYPE_ENCODER["HIS"]["CD2"]]), dtype=np.uint64)],
-    "PHE": [np.array(sorted([HEAVY_ATOM_TYPE_ENCODER["PHE"]["CG"], HEAVY_ATOM_TYPE_ENCODER["PHE"]["CD1"], HEAVY_ATOM_TYPE_ENCODER["PHE"]["CE1"], HEAVY_ATOM_TYPE_ENCODER["PHE"]["CD2"], HEAVY_ATOM_TYPE_ENCODER["PHE"]["CE2"], HEAVY_ATOM_TYPE_ENCODER["PHE"]["CZ"]]), dtype=np.uint64)],
-    "PRO": [np.array(sorted([HEAVY_ATOM_TYPE_ENCODER["PRO"]["CA"], HEAVY_ATOM_TYPE_ENCODER["PRO"]["CB"], HEAVY_ATOM_TYPE_ENCODER["PRO"]["CG"], HEAVY_ATOM_TYPE_ENCODER["PRO"]["CD"], HEAVY_ATOM_TYPE_ENCODER["PRO"]["N"]]), dtype=np.uint64)],
-    "TRP": [np.array(sorted([HEAVY_ATOM_TYPE_ENCODER["TRP"]["CG"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["CD1"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["NE1"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["CE2"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["CD2"]]), dtype=np.uint64),
-            np.array(sorted([HEAVY_ATOM_TYPE_ENCODER["TRP"]["CD2"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["CE2"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["CE3"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["CZ2"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["CZ3"], HEAVY_ATOM_TYPE_ENCODER["TRP"]["CH2"]]), dtype=np.uint64)],
-    "TYR": [np.array(sorted([HEAVY_ATOM_TYPE_ENCODER["TYR"]["CG"], HEAVY_ATOM_TYPE_ENCODER["TYR"]["CD1"], HEAVY_ATOM_TYPE_ENCODER["TYR"]["CE1"], HEAVY_ATOM_TYPE_ENCODER["TYR"]["CD2"], HEAVY_ATOM_TYPE_ENCODER["TYR"]["CE2"], HEAVY_ATOM_TYPE_ENCODER["TYR"]["CZ"]]), dtype=np.uint64)],
-}
+__all__ = [
+    "BACKBONE_ATOM_TYPE_ENCODER",
+    "HEAVY_ATOM_TYPE_ENCODER",
+    "HYDROGEN_ATOM_TYPE_ENCODER",
+    "LOC_TYPE_ENCODER",
+    "RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES",
+    "RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES",
+    "RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES",
+    "RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES",
+    "RESIDUE_RING_GROUP",
+    "RESIDUE_TYPE_DECODER",
+    "RING_RESIDUE_NAMES",
+    "RingDescriptor",
+    "bond_inside_ring",
+    "bond_on_same_side",
+    "build_ring_neighbor_list",
+    "calculate_centroid",
+    "calculate_intersection",
+    "calculate_normal_vector",
+    "calculate_projections",
+    "calculate_ring_descriptor",
+    "find_penetration",
+    "find_penetrations",
+    "find_residues_with_rings",
+    "initialize_ring_descriptors",
+    "penetration_detected",
+    "update_penetrations",
+    "update_ring_descriptors",
+]
 
-RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES = {
-    "ALA": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["OXT", "C"],  # Heavy
-    ],
-    "ARG": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "NE"], ["NE", "CZ"], ["CZ", "NH1"], ["CZ", "NH2"], ["OXT", "C"],  # Heavy
-    ],
-    "ASN": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "OD1"], ["CG", "ND2"], ["OXT", "C"],  # Heavy
-    ],
-    "ASP": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "OD1"], ["CG", "OD2"], ["OXT", "C"],  # Heavy
-    ],
-    "CYS": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "SG"], ["OXT", "C"],  # Heavy
-    ],
-    "GLN": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "OE1"], ["CG", "NE2"], ["OXT", "C"],  # Heavy
-    ],
-    "GLU": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "OE1"], ["CG", "OE2"], ["OXT", "C"],  # Heavy
-    ],
-    "GLY": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["OXT", "C"],  # Heavy
-    ],
-    "HIS": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "ND1"], ["ND1", "CE1"], ["CE1", "NE2"], ["NE2", "CD2"], ["CD2", "CG"], ["OXT", "C"],  # Heavy
-    ],
-    "ILE": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG1"], ["CB", "CG2"], ["CG1", "CD1"], ["OXT", "C"],  # Heavy
-    ],
-    "LEU": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD1"], ["CG", "CD2"], ["OXT", "C"],  # Heavy
-    ],
-    "LYS": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "CE"], ["CE", "NZ"], ["OXT", "C"],  # Heavy
-    ],
-    "MET": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "SD"], ["SD", "CE"], ["OXT", "C"],
-    ],
-    "PHE": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD1"], ["CD1", "CE1"], ["CE1", "CZ"], ["CZ", "CE2"], ["CE2", "CD2"], ["CD2", "CG"], ["OXT", "C"],  # Heavy
-    ],
-    "PRO": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "N"], ["OXT", "C"],  # Heavy
-    ],
-    "SER": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "OG"], ["OXT", "C"],  # Heavy
-    ],
-    "THR": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "OG1"], ["CB", "CG2"], ["OXT", "C"],  # Heavy
-    ],
-    "TRP": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD2"], ["CD2", "CE3"], ["CE3", "CZ3"], ["CZ3", "CH2"], ["CH2", "CZ2"], ["CZ2", "CE2"], ["CE2", "CD2"], ["CE2", "NE1"], ["NE1", "CD1"], ["CD1", "CG"], ["OXT", "C"],  # Heavy
-    ],
-    "TYR": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD1"], ["CD1", "CE1"], ["CE1", "CZ"], ["CZ", "OH"], ["CZ", "CE2"], ["CE2", "CD2"], ["CD2", "CG"], ["OXT", "C"],
-    ],
-    "VAL": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG1"], ["CB", "CG2"], ["OXT", "C"],  # Heavy
-    ],
-}
-RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES = {
-    "ALA": [[HEAVY_ATOM_TYPE_ENCODER["ALA"][atom1], HEAVY_ATOM_TYPE_ENCODER["ALA"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["ALA"]],
-    "ARG": [[HEAVY_ATOM_TYPE_ENCODER["ARG"][atom1], HEAVY_ATOM_TYPE_ENCODER["ARG"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["ARG"]],
-    "ASN": [[HEAVY_ATOM_TYPE_ENCODER["ASN"][atom1], HEAVY_ATOM_TYPE_ENCODER["ASN"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["ASN"]],
-    "ASP": [[HEAVY_ATOM_TYPE_ENCODER["ASP"][atom1], HEAVY_ATOM_TYPE_ENCODER["ASP"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["ASP"]],
-    "CYS": [[HEAVY_ATOM_TYPE_ENCODER["CYS"][atom1], HEAVY_ATOM_TYPE_ENCODER["CYS"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["CYS"]],
-    "GLN": [[HEAVY_ATOM_TYPE_ENCODER["GLN"][atom1], HEAVY_ATOM_TYPE_ENCODER["GLN"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["GLN"]],
-    "GLU": [[HEAVY_ATOM_TYPE_ENCODER["GLU"][atom1], HEAVY_ATOM_TYPE_ENCODER["GLU"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["GLU"]],
-    "GLY": [[HEAVY_ATOM_TYPE_ENCODER["GLY"][atom1], HEAVY_ATOM_TYPE_ENCODER["GLY"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["GLY"]],
-    "HIS": [[HEAVY_ATOM_TYPE_ENCODER["HIS"][atom1], HEAVY_ATOM_TYPE_ENCODER["HIS"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["HIS"]],
-    "ILE": [[HEAVY_ATOM_TYPE_ENCODER["ILE"][atom1], HEAVY_ATOM_TYPE_ENCODER["ILE"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["ILE"]],
-    "LEU": [[HEAVY_ATOM_TYPE_ENCODER["LEU"][atom1], HEAVY_ATOM_TYPE_ENCODER["LEU"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["LEU"]],
-    "LYS": [[HEAVY_ATOM_TYPE_ENCODER["LYS"][atom1], HEAVY_ATOM_TYPE_ENCODER["LYS"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["LYS"]],
-    "MET": [[HEAVY_ATOM_TYPE_ENCODER["MET"][atom1], HEAVY_ATOM_TYPE_ENCODER["MET"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["MET"]],
-    "PHE": [[HEAVY_ATOM_TYPE_ENCODER["PHE"][atom1], HEAVY_ATOM_TYPE_ENCODER["PHE"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["PHE"]],
-    "PRO": [[HEAVY_ATOM_TYPE_ENCODER["PRO"][atom1], HEAVY_ATOM_TYPE_ENCODER["PRO"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["PRO"]],
-    "SER": [[HEAVY_ATOM_TYPE_ENCODER["SER"][atom1], HEAVY_ATOM_TYPE_ENCODER["SER"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["SER"]],
-    "THR": [[HEAVY_ATOM_TYPE_ENCODER["THR"][atom1], HEAVY_ATOM_TYPE_ENCODER["THR"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["THR"]],
-    "TRP": [[HEAVY_ATOM_TYPE_ENCODER["TRP"][atom1], HEAVY_ATOM_TYPE_ENCODER["TRP"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["TRP"]],
-    "TYR": [[HEAVY_ATOM_TYPE_ENCODER["TYR"][atom1], HEAVY_ATOM_TYPE_ENCODER["TYR"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["TYR"]],
-    "VAL": [[HEAVY_ATOM_TYPE_ENCODER["VAL"][atom1], HEAVY_ATOM_TYPE_ENCODER["VAL"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_NAMES["VAL"]],
-}
-
-RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES = {
-    "ALA": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB1"], ["CB", "HB2"], ["CB", "HB3"],  # CB
-    ],
-    "ARG": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CG", "HG2"], ["CG", "HG3"],  # CG
-        ["CD", "HD2"], ["CD", "HD3"],  # CD
-        ["NE", "HE"],  # NE
-        ["NH1", "HH11"], ["NH1", "HH12"],  # NH1
-        ["NH2", "HH21"], ["NH2", "HH22"],  # NH2
-    ],
-    "ASN": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["ND2", "HD21"], ["ND2", "HD22"],  # ND2
-    ],
-    "ASP": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-    ],
-    "CYS": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["SG", "HG"],  # SG
-    ],
-    "GLN": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CG", "HG2"], ["CG", "HG3"],  # CG
-        ["NE2", "HE21"], ["NE2", "HE22"],  # NE2
-    ],
-    "GLU": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CG", "HG2"], ["CG", "HG3"],  # CG
-    ],
-    "GLY": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA2"], ["CA", "HA3"],  # CA
-    ],
-    "HIS": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["ND1", "HD1"],  # ND1
-        ["CE1", "HE1"],  # CE1
-        ["CD2", "HD2"],  # CD2
-        ["NE2", "HE2"],  # NE2
-    ],
-    "ILE": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB"],  # CB
-        ["CG1", "HG12"], ["CG1", "HG13"],  # CG1
-        ["CD1", "HD11"], ["CD1", "HD12"], ["CD1", "HD13"],  # CD1
-        ["CG2", "HG21"], ["CG2", "HG22"], ["CG2", "HG23"],  # CG2
-    ],
-    "LEU": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CG", "HG"],  # CG
-        ["CD1", "HD11"], ["CD1", "HD12"], ["CD1", "HD13"],
-        ["CD2", "HD21"], ["CD2", "HD22"], ["CD2", "HD23"],
-    ],
-    "LYS": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CG", "HG2"], ["CG", "HG3"],  # CG
-        ["CD", "HD2"], ["CD", "HD3"],  # CD
-        ["CE", "HE2"], ["CE", "HE3"],  # CE
-        ["NZ", "HZ1"], ["NZ", "HZ2"], ["NZ", "HZ3"],  # NZ
-    ],
-    "MET": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CG", "HG2"], ["CG", "HG3"],  # CG
-        ["CE", "HE1"], ["CE", "HE2"], ["CE", "HE3"],  # CE
-    ],
-    "PHE": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CD1", "HD1"],  # CD1
-        ["CE1", "HE1"],  # CE1
-        ["CD2", "HD2"],  # CD2
-        ["CE2", "HE2"],  # CE2
-        ["CZ", "HZ"],  # CZ
-    ],
-    "PRO": [
-        ["N", "H1"], ["N", "H2"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CG", "HG2"], ["CG", "HG3"],  # CG
-        ["CD", "HD2"], ["CD", "HD3"],  # CD
-    ],
-    "SER": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["OG", "HG"],  # OG
-    ],
-    "THR": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB"],  # CB
-        ["OG1", "HG1"],  # OG1
-        ["CG2", "HG21"], ["CG2", "HG22"], ["CG2", "HG23"],  # CG2
-    ],
-    "TRP": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CD1", "HD1"],  # CD1
-        ["NE1", "HE1"],  # NE1
-        ["CZ2", "HZ2"],  # CZ2
-        ["CH2", "HH2"],  # CH2
-        ["CZ3", "HZ3"],  # CZ3
-        ["CE3", "HE3"],  # CE3
-    ],
-    "TYR": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB2"], ["CB", "HB3"],  # CB
-        ["CD1", "HD1"],  # CD1
-        ["CE1", "HE1"],  # CE1
-        ["CD2", "HD2"],  # CD2
-        ["CE2", "HE2"],  # CE2
-        ["OH", "HH"],  # OH
-    ],
-    "VAL": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],  # N
-        ["CA", "HA"],  # CA
-        ["CB", "HB"],  # CB
-        ["CG1", "HG11"], ["CG1", "HG12"], ["CG1", "HG13"],  # CG1
-        ["CG2", "HG21"], ["CG2", "HG22"], ["CG2", "HG23"],  # CG2
-    ],
-}
-
-RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES = {
-    "ALA": [[HEAVY_ATOM_TYPE_ENCODER["ALA"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["ALA"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["ALA"]],
-    "ARG": [[HEAVY_ATOM_TYPE_ENCODER["ARG"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["ARG"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["ARG"]],
-    "ASN": [[HEAVY_ATOM_TYPE_ENCODER["ASN"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["ASN"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["ASN"]],
-    "ASP": [[HEAVY_ATOM_TYPE_ENCODER["ASP"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["ASP"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["ASP"]],
-    "CYS": [[HEAVY_ATOM_TYPE_ENCODER["CYS"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["CYS"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["CYS"]],
-    "GLN": [[HEAVY_ATOM_TYPE_ENCODER["GLN"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["GLN"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["GLN"]],
-    "GLU": [[HEAVY_ATOM_TYPE_ENCODER["GLU"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["GLU"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["GLU"]],
-    "GLY": [[HEAVY_ATOM_TYPE_ENCODER["GLY"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["GLY"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["GLY"]],
-    "HIS": [[HEAVY_ATOM_TYPE_ENCODER["HIS"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["HIS"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["HIS"]],
-    "ILE": [[HEAVY_ATOM_TYPE_ENCODER["ILE"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["ILE"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["ILE"]],
-    "LEU": [[HEAVY_ATOM_TYPE_ENCODER["LEU"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["LEU"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["LEU"]],
-    "LYS": [[HEAVY_ATOM_TYPE_ENCODER["LYS"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["LYS"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["LYS"]],
-    "MET": [[HEAVY_ATOM_TYPE_ENCODER["MET"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["MET"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["MET"]],
-    "PHE": [[HEAVY_ATOM_TYPE_ENCODER["PHE"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["PHE"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["PHE"]],
-    "PRO": [[HEAVY_ATOM_TYPE_ENCODER["PRO"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["PRO"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["PRO"]],
-    "SER": [[HEAVY_ATOM_TYPE_ENCODER["SER"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["SER"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["SER"]],
-    "THR": [[HEAVY_ATOM_TYPE_ENCODER["THR"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["THR"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["THR"]],
-    "TRP": [[HEAVY_ATOM_TYPE_ENCODER["TRP"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["TRP"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["TRP"]],
-    "TYR": [[HEAVY_ATOM_TYPE_ENCODER["TYR"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["TYR"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["TYR"]],
-    "VAL": [[HEAVY_ATOM_TYPE_ENCODER["VAL"][atom1], HYDROGEN_ATOM_TYPE_ENCODER["VAL"][atom2]] for atom1, atom2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES["VAL"]],
-}
+_CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+_N_SLOT = BACKBONE_ATOM_TYPE_ENCODER["N"]
+_C_SLOT = BACKBONE_ATOM_TYPE_ENCODER["C"]
+_CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
+_NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
+_DENOM_EPS = 1e-12
 
 
 @dataclasses.dataclass
@@ -287,91 +70,118 @@ class RingDescriptor:
 
 
 def calculate_centroid(ring_coordinates: NDArray) -> NDArray:
-    centroid = np.mean(ring_coordinates, axis=0)
-
-    return centroid
+    return np.mean(ring_coordinates, axis=0)
 
 
 def calculate_normal_vector(ring_coordinates: NDArray, centroid: NDArray) -> NDArray:
-    H = (ring_coordinates - centroid).T @ (ring_coordinates - centroid)
+    if not (np.isfinite(ring_coordinates).all() and np.isfinite(centroid).all()):
+        return np.full(3, np.nan, dtype=ring_coordinates.dtype)
+    centered = ring_coordinates - centroid
+    h_mat = centered.T @ centered
     try:
-        eigenvalues, eigenvectors = np.linalg.eigh(H)
+        eigenvalues, eigenvectors = np.linalg.eigh(h_mat)
     except np.linalg.LinAlgError:
-        print("[ERROR] Could not compute eigenvalues and eigenvectors. Structure probably has missing atoms.")
-        sys.exit(0)
-    normal_vector = eigenvectors[:, np.argmin(eigenvalues)]
-
-    return normal_vector
+        return np.full(3, np.nan, dtype=ring_coordinates.dtype)
+    return eigenvectors[:, np.argmin(eigenvalues)]
 
 
 def bond_on_same_side(normal_vector: NDArray, centroid: NDArray, bond: NDArray) -> bool:
     distances = np.dot(bond - centroid, normal_vector)
-
-    return np.prod(distances) >= 0
+    return bool(np.prod(distances) >= 0)
 
 
 def calculate_intersection(normal_vector: NDArray, centroid: NDArray, bond: NDArray) -> NDArray:
-    p0, p1 = np.array(bond)
+    p0 = bond[0]
+    p1 = bond[1]
     d = p1 - p0
-    t = -np.dot(normal_vector, p0 - centroid) / np.dot(normal_vector, d)
-    intersection = p0 + t * d
+    denom = float(np.dot(normal_vector, d))
+    if not np.isfinite(denom) or abs(denom) <= _DENOM_EPS:
+        return np.full(3, np.nan, dtype=d.dtype)
+    t = -float(np.dot(normal_vector, p0 - centroid)) / denom
+    return p0 + t * d
 
-    return intersection
 
-
-def calculate_projections(ring_coordinates: NDArray, normal_vector: NDArray, centroid: NDArray) -> NDArray:
+def calculate_projections(
+    ring_coordinates: NDArray, normal_vector: NDArray, centroid: NDArray
+) -> NDArray:
+    if not (
+        np.isfinite(ring_coordinates).all()
+        and np.isfinite(normal_vector).all()
+        and np.isfinite(centroid).all()
+    ):
+        return np.full_like(ring_coordinates, np.nan)
     ring_vecs = ring_coordinates - centroid
     ring_dists = np.dot(ring_vecs, normal_vector)
-    ring_dists = np.outer(ring_dists, normal_vector)
-    projections = ring_coordinates - ring_dists
-
-    return projections
+    return ring_coordinates - np.outer(ring_dists, normal_vector)
 
 
 def bond_inside_ring(intersection: NDArray, projections: NDArray) -> bool:
+    if not (np.isfinite(intersection).all() and np.isfinite(projections).all()):
+        return False
     v1 = np.roll(projections, 1, axis=0) - intersection
     v2 = projections - intersection
     cross_norms = np.linalg.norm(np.cross(v1, v2), axis=1)
     dot_products = np.sum(v1 * v2, axis=1)
     total_angle = np.sum(np.arctan2(cross_norms, dot_products))
-
-    return np.isclose(total_angle, 2 * np.pi, rtol=0.01)
+    return bool(np.isclose(total_angle, 2 * np.pi, rtol=0.01))
 
 
 def penetration_detected(ring_descriptor: RingDescriptor, bond: NDArray) -> bool:
-    penetration = False
-    if not bond_on_same_side(ring_descriptor.normal_vector, ring_descriptor.centroid, bond):
-        intersection = calculate_intersection(ring_descriptor.normal_vector, ring_descriptor.centroid, bond)
-        if bond_inside_ring(intersection, ring_descriptor.projections):
-            penetration = True
-
-    return penetration
-
-
-RING_RESIDUE_NAMES = frozenset(RESIDUE_RING_GROUP)
+    if not (
+        np.isfinite(ring_descriptor.normal_vector).all()
+        and np.isfinite(ring_descriptor.centroid).all()
+        and np.isfinite(ring_descriptor.projections).all()
+        and np.isfinite(bond).all()
+    ):
+        return False
+    if bond_on_same_side(ring_descriptor.normal_vector, ring_descriptor.centroid, bond):
+        return False
+    intersection = calculate_intersection(
+        ring_descriptor.normal_vector, ring_descriptor.centroid, bond
+    )
+    if not np.isfinite(intersection).all():
+        return False
+    return bond_inside_ring(intersection, ring_descriptor.projections)
 
 
 def find_residues_with_rings(system: System) -> list[int]:
-    indexes = []
+    indexes: list[int] = []
     for idx, residue_type in enumerate(system.residue_types):
-        residue_name = RESIDUE_TYPE_DECODER[residue_type]
+        residue_name = RESIDUE_TYPE_DECODER[int(residue_type)]
         if residue_name in RING_RESIDUE_NAMES:
             indexes.append(idx)
-
     return indexes
 
 
-def build_ring_neighbor_list(system: System, indexes: list[int], cutoff: float = 10.0) -> NDArray:
-    ca_ring = system.heavy_coordinates[indexes, BACKBONE_ATOM_TYPE_ENCODER["CA"]]
-    ca_all = system.heavy_coordinates[:, BACKBONE_ATOM_TYPE_ENCODER["CA"]]
-    tree = KDTree(ca_all)
-    all_neighbors = tree.query_ball_point(ca_ring, r=cutoff)
-    all_neighbors = [sorted(jdx for jdx in neighbors if jdx != idx) for idx, neighbors in zip(indexes, all_neighbors)]
-    max_neighbors = max((len(neighbors) for neighbors in all_neighbors), default=0)
+def build_ring_neighbor_list(
+    system: System, indexes: list[int], cutoff: float = 10.0
+) -> NDArray:
+    if len(indexes) == 0:
+        return np.empty((0, 0), dtype=np.int32)
 
+    ca_all = system.heavy_coordinates[:, _CA_SLOT]
+    valid_mask = np.isfinite(ca_all).all(axis=1)
+    valid_indices = np.flatnonzero(valid_mask)
+    if len(valid_indices) == 0:
+        return np.empty((len(indexes), 0), dtype=np.int32)
+
+    tree = KDTree(ca_all[valid_mask])
+    valid_ring_positions = [pos for pos, idx in enumerate(indexes) if valid_mask[idx]]
+    all_neighbors: list[list[int]] = [[] for _ in indexes]
+    if valid_ring_positions:
+        query_coords = ca_all[[indexes[pos] for pos in valid_ring_positions]]
+        queried = tree.query_ball_point(query_coords, r=cutoff)
+        for pos, raw_nbrs in zip(valid_ring_positions, queried):
+            ring_res = indexes[pos]
+            all_neighbors[pos] = sorted(
+                int(valid_indices[j]) for j in raw_nbrs if int(valid_indices[j]) != ring_res
+            )
+
+    max_neighbors = max((len(nbrs) for nbrs in all_neighbors), default=0)
     neighbor_list = np.full((len(indexes), max_neighbors), -1, dtype=np.int32)
-    for idx, neighbors in enumerate(all_neighbors):
-        neighbor_list[idx, :len(neighbors)] = neighbors
+    for pos, nbrs in enumerate(all_neighbors):
+        if nbrs:
+            neighbor_list[pos, : len(nbrs)] = nbrs
 
     return neighbor_list
 
@@ -383,58 +193,263 @@ def calculate_ring_descriptor(ring_coordinates: NDArray) -> tuple[NDArray, NDArr
     return centroid, normal_vector, projections
 
 
-def initialize_ring_descriptors(system: System, ring_residue_indexes: list[int]) -> list[RingDescriptor]:
-    ring_descriptors = []
+def initialize_ring_descriptors(
+    system: System, ring_residue_indexes: list[int]
+) -> list[RingDescriptor]:
+    ring_descriptors: list[RingDescriptor] = []
     descriptor_index = 0
     for ring_index, residue_index in enumerate(ring_residue_indexes):
-        residue_name = RESIDUE_TYPE_DECODER[system.residue_types[residue_index]]
+        residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[residue_index])]
         ring_groups = RESIDUE_RING_GROUP[residue_name]
         for group_index, ring_group in enumerate(ring_groups):
-            centroid, normal_vector, projections = calculate_ring_descriptor(system.heavy_coordinates[residue_index, ring_group])
-            ring_descriptor = RingDescriptor(ring_index, group_index, residue_index, descriptor_index, centroid, normal_vector, projections)
-            ring_descriptors.append(ring_descriptor)
+            centroid, normal_vector, projections = calculate_ring_descriptor(
+                system.heavy_coordinates[residue_index, ring_group]
+            )
+            ring_descriptors.append(
+                RingDescriptor(
+                    ring_index,
+                    group_index,
+                    residue_index,
+                    descriptor_index,
+                    centroid,
+                    normal_vector,
+                    projections,
+                )
+            )
             descriptor_index += 1
 
     return ring_descriptors
 
 
-def update_ring_descriptors(system: System, ring_descriptors: list[RingDescriptor], fix_mask: NDArray) -> None:
-    for idx in range(len(ring_descriptors)):
-        group_index = ring_descriptors[idx].group_index
-        residue_index = ring_descriptors[idx].residue_index
-        if fix_mask[residue_index]:
-            residue_name = RESIDUE_TYPE_DECODER[system.residue_types[residue_index]]
-            ring_group = RESIDUE_RING_GROUP[residue_name][group_index]
-            centroid, normal_vector, projections = calculate_ring_descriptor(system.heavy_coordinates[residue_index, ring_group])
-            ring_descriptors[idx].centroid = centroid
-            ring_descriptors[idx].normal_vector = normal_vector
-            ring_descriptors[idx].projections = projections
+def update_ring_descriptors(
+    system: System,
+    ring_descriptors: list[RingDescriptor],
+    fix_mask: NDArray | None = None,
+    residue_indexes: Sequence[int] | NDArray | None = None,
+) -> None:
+    dirty_set = (
+        {int(i) for i in residue_indexes} if residue_indexes is not None else None
+    )
+    for rd in ring_descriptors:
+        residue_index = rd.residue_index
+        if dirty_set is not None:
+            if residue_index not in dirty_set:
+                continue
+        elif fix_mask is not None:
+            if not fix_mask[residue_index]:
+                continue
+
+        residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[residue_index])]
+        ring_group = RESIDUE_RING_GROUP[residue_name][rd.group_index]
+        centroid, normal_vector, projections = calculate_ring_descriptor(
+            system.heavy_coordinates[residue_index, ring_group]
+        )
+        rd.centroid = centroid
+        rd.normal_vector = normal_vector
+        rd.projections = projections
 
 
-def find_penetration(system: System, ring_descriptor: RingDescriptor, neighbor_list: NDArray) -> tuple[int,int]:
+def _has_peptide_bond(system: System, prev_idx: int, next_idx: int) -> bool:
+    return (
+        0 <= prev_idx
+        and next_idx < len(system)
+        and system.chain_ids[prev_idx] == system.chain_ids[next_idx]
+        and (int(system.loc_types[prev_idx]) & _CTER_FLAG) == 0
+        and (int(system.loc_types[next_idx]) & _NTER_FLAG) == 0
+    )
+
+
+def _bond_penetrates_plane(
+    normal_vector: NDArray,
+    centroid: NDArray,
+    projections: NDArray,
+    p0: NDArray,
+    p1: NDArray,
+    d0: float,
+    d1: float,
+) -> bool:
+    if not (
+        np.isfinite(d0)
+        and np.isfinite(d1)
+        and d0 * d1 < 0.0
+        and np.isfinite(p0).all()
+        and np.isfinite(p1).all()
+    ):
+        return False
+    d = p1 - p0
+    denom = float(np.dot(normal_vector, d))
+    if not np.isfinite(denom) or abs(denom) <= _DENOM_EPS:
+        return False
+    t = -float(np.dot(normal_vector, p0 - centroid)) / denom
+    intersection = p0 + t * d
+    if not np.isfinite(intersection).all():
+        return False
+    return bond_inside_ring(intersection, projections)
+
+
+def find_penetration(
+    system: System, ring_descriptor: RingDescriptor, neighbor_list: NDArray
+) -> tuple[int, int]:
+    normal_vector = ring_descriptor.normal_vector
+    centroid = ring_descriptor.centroid
+    projections = ring_descriptor.projections
+    if not (
+        np.isfinite(normal_vector).all()
+        and np.isfinite(centroid).all()
+        and np.isfinite(projections).all()
+    ):
+        return ring_descriptor.descriptor_index, -1
+
     neighbors = neighbor_list[ring_descriptor.ring_index]
-    for idx in neighbors:
-        if idx == -1: break
-        residue_name = RESIDUE_TYPE_DECODER[system.residue_types[idx]]
+    checked_peptide_starts: set[int] = set()
 
-        for bond in RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES[residue_name]:
-            bond = system.heavy_coordinates[idx, bond]
-            if np.isnan(bond).any(): continue
-            if penetration_detected(ring_descriptor, bond):
-                return ring_descriptor.descriptor_index, int(idx)
+    for raw_idx in neighbors:
+        if raw_idx == -1:
+            break
+        idx = int(raw_idx)
+        residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
+        heavy_coords = system.heavy_coordinates[idx]
+        h_coords = system.hydrogen_coordinates[idx]
 
-        for bond in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES[residue_name]:
-            atom1 = system.heavy_coordinates[idx, bond[0]]
-            atom2 = system.hydrogen_coordinates[idx, bond[1]]
-            bond = np.array([atom1, atom2])
-            if np.isnan(bond).any(): continue
-            if penetration_detected(ring_descriptor, bond):
-                return ring_descriptor.descriptor_index, int(idx)
+        d_heavy = (heavy_coords - centroid) @ normal_vector
+        for a1, a2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES[residue_name]:
+            if _bond_penetrates_plane(
+                normal_vector,
+                centroid,
+                projections,
+                heavy_coords[a1],
+                heavy_coords[a2],
+                float(d_heavy[a1]),
+                float(d_heavy[a2]),
+            ):
+                return ring_descriptor.descriptor_index, idx
+
+        d_hydro = (h_coords - centroid) @ normal_vector
+        for a1, a2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES[residue_name]:
+            if _bond_penetrates_plane(
+                normal_vector,
+                centroid,
+                projections,
+                heavy_coords[a1],
+                h_coords[a2],
+                float(d_heavy[a1]),
+                float(d_hydro[a2]),
+            ):
+                return ring_descriptor.descriptor_index, idx
+
+        # Backward peptide bond C[idx - 1] - N[idx]
+        if (idx - 1) not in checked_peptide_starts and _has_peptide_bond(
+            system, idx - 1, idx
+        ):
+            checked_peptide_starts.add(idx - 1)
+            c_prev = system.heavy_coordinates[idx - 1, _C_SLOT]
+            n_curr = heavy_coords[_N_SLOT]
+            d_c = float(np.dot(c_prev - centroid, normal_vector))
+            if _bond_penetrates_plane(
+                normal_vector,
+                centroid,
+                projections,
+                c_prev,
+                n_curr,
+                d_c,
+                float(d_heavy[_N_SLOT]),
+            ):
+                return ring_descriptor.descriptor_index, idx
+
+        # Forward peptide bond C[idx] - N[idx + 1]
+        if idx not in checked_peptide_starts and _has_peptide_bond(system, idx, idx + 1):
+            checked_peptide_starts.add(idx)
+            c_curr = heavy_coords[_C_SLOT]
+            n_next = system.heavy_coordinates[idx + 1, _N_SLOT]
+            d_n = float(np.dot(n_next - centroid, normal_vector))
+            if _bond_penetrates_plane(
+                normal_vector,
+                centroid,
+                projections,
+                c_curr,
+                n_next,
+                float(d_heavy[_C_SLOT]),
+                d_n,
+            ):
+                return ring_descriptor.descriptor_index, idx
 
     return ring_descriptor.descriptor_index, -1
 
-def find_penetrations(system: System, ring_descriptors: list[RingDescriptor], neighbor_list: NDArray) -> list[tuple[int,int]]:
-    results = [find_penetration(system, ring_descriptor, neighbor_list) for ring_descriptor in ring_descriptors]
-    penetrations = [result for result in results if result[1] != -1]
 
-    return penetrations
+def _affected_ring_descriptors(
+    system: System,
+    ring_descriptors: list[RingDescriptor],
+    neighbor_list: NDArray,
+    dirty_indexes: Sequence[int] | NDArray,
+) -> list[RingDescriptor]:
+    num_residues = len(system)
+    dirty_set = {int(i) for i in dirty_indexes if 0 <= int(i) < num_residues}
+    if not dirty_set:
+        return []
+
+    effective_dirty = (
+        dirty_set
+        | {i - 1 for i in dirty_set if i > 0}
+        | {i + 1 for i in dirty_set if i + 1 < num_residues}
+    )
+
+    affected: list[RingDescriptor] = []
+    for rd in ring_descriptors:
+        if rd.residue_index in dirty_set:
+            affected.append(rd)
+            continue
+        nbrs = neighbor_list[rd.ring_index]
+        for raw_idx in nbrs:
+            if raw_idx == -1:
+                break
+            if int(raw_idx) in effective_dirty:
+                affected.append(rd)
+                break
+    return affected
+
+
+def find_penetrations(
+    system: System,
+    ring_descriptors: list[RingDescriptor],
+    neighbor_list: NDArray,
+    residue_indexes: Sequence[int] | NDArray | None = None,
+) -> list[tuple[int, int]]:
+    if residue_indexes is None:
+        target_rds = ring_descriptors
+    else:
+        target_rds = _affected_ring_descriptors(
+            system, ring_descriptors, neighbor_list, residue_indexes
+        )
+        if not target_rds:
+            return []
+
+    results = [find_penetration(system, rd, neighbor_list) for rd in target_rds]
+    return [result for result in results if result[1] != -1]
+
+
+def update_penetrations(
+    system: System,
+    ring_descriptors: list[RingDescriptor],
+    neighbor_list: NDArray,
+    previous_penetrations: list[tuple[int, int]],
+    dirty_indexes: Sequence[int] | NDArray,
+) -> list[tuple[int, int]]:
+    num_residues = len(system)
+    dirty_set = {int(i) for i in dirty_indexes if 0 <= int(i) < num_residues}
+    if not dirty_set:
+        return list(previous_penetrations)
+
+    affected_rds = _affected_ring_descriptors(
+        system, ring_descriptors, neighbor_list, dirty_set
+    )
+    if not affected_rds:
+        return list(previous_penetrations)
+
+    affected_desc_indexes = {rd.descriptor_index for rd in affected_rds}
+    kept = [p for p in previous_penetrations if p[0] not in affected_desc_indexes]
+    rechecked = [
+        res
+        for rd in affected_rds
+        if (res := find_penetration(system, rd, neighbor_list))[1] != -1
+    ]
+    return sorted(kept + rechecked, key=lambda p: p[0])

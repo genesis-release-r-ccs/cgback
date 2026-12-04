@@ -1,0 +1,339 @@
+import numpy as np
+
+from cgback.hydrogen import (
+    calculate_cx2h1,
+    calculate_cx2h2,
+    calculate_cx3h1,
+    calculate_num_chiral_centers,
+    calculate_u12,
+    find_incorrect_chiral_centers,
+    update_hydrogen_coordinates,
+)
+from cgback.parser import (
+    BACKBONE_ATOM_TYPE_ENCODER,
+    HEAVY_ATOM_TYPE_ENCODER,
+    HYDROGEN_ATOM_TYPE_ENCODER,
+    LOC_TYPE_ENCODER,
+    RESIDUE_TYPE_ENCODER,
+)
+from cgback.system import System
+from cgback.topology import ELEMENT_XH_BOND_LENGTHS
+
+
+def _make_residue_system(res_names: list[str], loc_types: list[int] | None = None) -> System:
+    n = len(res_names)
+    heavy = np.full((n, 15, 3), np.nan, dtype=np.float32)
+    hydrogen = np.full((n, 16, 3), np.nan, dtype=np.float32)
+
+    for idx, res_name in enumerate(res_names):
+        base = np.array([idx * 10.0, 0.0, 0.0], dtype=np.float32)
+        enc = HEAVY_ATOM_TYPE_ENCODER[res_name]
+        heavy[idx, enc["N"]] = base + np.array([-1.45, 0.0, 0.0], dtype=np.float32)
+        heavy[idx, enc["CA"]] = base + np.array([0.0, 0.0, 0.0], dtype=np.float32)
+        heavy[idx, enc["C"]] = base + np.array([0.5, 1.4, 0.0], dtype=np.float32)
+        heavy[idx, enc["O"]] = base + np.array([1.7, 1.6, 0.0], dtype=np.float32)
+        if loc_types is not None and (loc_types[idx] & LOC_TYPE_ENCODER["CTER"]) != 0:
+            heavy[idx, enc["OXT"]] = base + np.array([-0.2, 2.4, 0.0], dtype=np.float32)
+
+        # Populate sidechain atoms in non-collinear 3D offsets
+        sc_idx = 0
+        for atom_name, slot in enc.items():
+            if atom_name in ("N", "CA", "C", "O", "OXT"):
+                continue
+            sc_idx += 1
+            heavy[idx, slot] = base + np.array(
+                [0.4 * sc_idx, -1.1 * ((sc_idx % 3) + 1), 0.9 * (((sc_idx + 1) % 2) * 2 - 1)],
+                dtype=np.float32,
+            )
+
+    return System(
+        chain_ids=np.zeros(n, dtype=np.uint32),
+        residue_types=np.array([RESIDUE_TYPE_ENCODER[r] for r in res_names], dtype=np.uint8),
+        loc_types=np.array(
+            loc_types if loc_types is not None else [LOC_TYPE_ENCODER["MIDDLE"]] * n,
+            dtype=np.uint8,
+        ),
+        heavy_coordinates=heavy,
+        hydrogen_coordinates=hydrogen,
+        heavy_mask=np.ones(n, dtype=bool),
+        hydrogen_mask=np.ones(n, dtype=bool),
+    )
+
+
+def test_element_accurate_xh_and_oxt_bond_lengths():
+    residues = ["ALA", "SER", "CYS", "TYR", "LYS", "GLY", "PRO", "TRP", "HIS", "ARG"]
+    locs = [LOC_TYPE_ENCODER["NTER"]] + [LOC_TYPE_ENCODER["MIDDLE"]] * (len(residues) - 2) + [
+        LOC_TYPE_ENCODER["CTER"]
+    ]
+    system = _make_residue_system(residues, locs)
+    update_hydrogen_coordinates(system)
+
+    # Check N-H (1.01), C-H (1.09), O-H (0.96), S-H (1.34), and C-OXT (1.24)
+    ala_h = HYDROGEN_ATOM_TYPE_ENCODER["ALA"]
+    ala_r = HEAVY_ATOM_TYPE_ENCODER["ALA"]
+    assert np.isclose(
+        np.linalg.norm(system.hydrogen_coordinates[0, ala_h["H1"]] - system.heavy_coordinates[0, ala_r["N"]]),
+        ELEMENT_XH_BOND_LENGTHS["N"],
+        atol=1e-5,
+    )
+    assert np.isclose(
+        np.linalg.norm(system.hydrogen_coordinates[0, ala_h["HA"]] - system.heavy_coordinates[0, ala_r["CA"]]),
+        ELEMENT_XH_BOND_LENGTHS["C"],
+        atol=1e-5,
+    )
+
+    ser_h = HYDROGEN_ATOM_TYPE_ENCODER["SER"]
+    ser_r = HEAVY_ATOM_TYPE_ENCODER["SER"]
+    assert np.isclose(
+        np.linalg.norm(system.hydrogen_coordinates[1, ser_h["HG"]] - system.heavy_coordinates[1, ser_r["OG"]]),
+        ELEMENT_XH_BOND_LENGTHS["O"],
+        atol=1e-5,
+    )
+
+    cys_h = HYDROGEN_ATOM_TYPE_ENCODER["CYS"]
+    cys_r = HEAVY_ATOM_TYPE_ENCODER["CYS"]
+    assert np.isclose(
+        np.linalg.norm(system.hydrogen_coordinates[2, cys_h["HG"]] - system.heavy_coordinates[2, cys_r["SG"]]),
+        ELEMENT_XH_BOND_LENGTHS["S"],
+        atol=1e-5,
+    )
+
+    tyr_h = HYDROGEN_ATOM_TYPE_ENCODER["TYR"]
+    tyr_r = HEAVY_ATOM_TYPE_ENCODER["TYR"]
+    assert np.isclose(
+        np.linalg.norm(system.hydrogen_coordinates[3, tyr_h["HH"]] - system.heavy_coordinates[3, tyr_r["OH"]]),
+        ELEMENT_XH_BOND_LENGTHS["O"],
+        atol=1e-5,
+    )
+
+    lys_h = HYDROGEN_ATOM_TYPE_ENCODER["LYS"]
+    lys_r = HEAVY_ATOM_TYPE_ENCODER["LYS"]
+    assert np.isclose(
+        np.linalg.norm(system.hydrogen_coordinates[4, lys_h["HZ1"]] - system.heavy_coordinates[4, lys_r["NZ"]]),
+        ELEMENT_XH_BOND_LENGTHS["N"],
+        atol=1e-5,
+    )
+
+    arg_r = HEAVY_ATOM_TYPE_ENCODER["ARG"]
+    assert np.isclose(
+        np.linalg.norm(system.heavy_coordinates[9, arg_r["OXT"]] - system.heavy_coordinates[9, arg_r["C"]]),
+        1.24,
+        atol=1e-5,
+    )
+
+
+def test_cx3h1_normalized_tetrahedral_and_zero_norm_guards():
+    r4 = np.zeros(3)
+    r1 = np.array([1.0, 0.0, 0.0])
+    r2 = np.array([0.0, 1.0, 0.0])
+    r3 = np.array([0.0, 0.0, 1.0])
+    h_unit = calculate_cx3h1(r1, r2, r3, r4, d=1.09)
+    # Scaling r1 by 100x must NOT distort the unit-vector tetrahedral direction
+    h_scaled = calculate_cx3h1(r1 * 100.0, r2, r3, r4, d=1.09)
+    assert np.allclose(h_unit, h_scaled, atol=1e-6)
+    assert np.isclose(np.linalg.norm(h_unit - r4), 1.09, atol=1e-6)
+
+    # Planar degenerate case (sum of unit vectors == 0)
+    p1 = np.array([1.0, 0.0, 0.0])
+    p2 = np.array([-0.5, np.sqrt(3) / 2.0, 0.0])
+    p3 = np.array([-0.5, -np.sqrt(3) / 2.0, 0.0])
+    h_planar = calculate_cx3h1(p1, p2, p3, r4, d=1.09)
+    assert np.isfinite(h_planar).all()
+    assert np.isclose(np.linalg.norm(h_planar - r4), 1.09, atol=1e-6)
+
+    # Zero-norm / collinear guards on cx2h2, cx2h1, u12
+    z = np.zeros(3)
+    assert np.isfinite(calculate_u12(z, z)).all()
+    h2a, h2b = calculate_cx2h2(z, np.array([1.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0]), d=1.01)
+    assert np.isfinite(h2a).all() and np.isfinite(h2b).all()
+    assert np.isclose(np.linalg.norm(h2a), 1.01, atol=1e-6)
+    assert np.isfinite(calculate_cx2h1(z, z, z, d=1.01)).all()
+
+
+def test_asn_and_gln_consistent_amide_hydrogens():
+    system = _make_residue_system(["ASN", "GLN"])
+    update_hydrogen_coordinates(system)
+
+    asn_r = HEAVY_ATOM_TYPE_ENCODER["ASN"]
+    asn_h = HYDROGEN_ATOM_TYPE_ENCODER["ASN"]
+    nd2 = system.heavy_coordinates[0, asn_r["ND2"]]
+    cg = system.heavy_coordinates[0, asn_r["CG"]]
+    cb = system.heavy_coordinates[0, asn_r["CB"]]
+    od1 = system.heavy_coordinates[0, asn_r["OD1"]]
+    assert np.allclose(
+        system.hydrogen_coordinates[0, asn_h["HD21"]] - nd2,
+        1.01 * calculate_u12(cb, cg),
+        atol=1e-5,
+    )
+    assert np.allclose(
+        system.hydrogen_coordinates[0, asn_h["HD22"]] - nd2,
+        1.01 * calculate_u12(od1, cg),
+        atol=1e-5,
+    )
+
+    gln_r = HEAVY_ATOM_TYPE_ENCODER["GLN"]
+    gln_h = HYDROGEN_ATOM_TYPE_ENCODER["GLN"]
+    ne2 = system.heavy_coordinates[1, gln_r["NE2"]]
+    cd = system.heavy_coordinates[1, gln_r["CD"]]
+    cg_q = system.heavy_coordinates[1, gln_r["CG"]]
+    oe1 = system.heavy_coordinates[1, gln_r["OE1"]]
+    assert np.allclose(
+        system.hydrogen_coordinates[1, gln_h["HE21"]] - ne2,
+        1.01 * calculate_u12(cg_q, cd),
+        atol=1e-5,
+    )
+    assert np.allclose(
+        system.hydrogen_coordinates[1, gln_h["HE22"]] - ne2,
+        1.01 * calculate_u12(oe1, cd),
+        atol=1e-5,
+    )
+
+
+def test_cys_disulfide_skips_hg_while_free_cys_places_hg():
+    system = _make_residue_system(["CYS", "CYS", "CYS"])
+    sg_slot = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+    hg_slot = HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]
+
+    # Make CYS 0 and CYS 1 form a disulfide bond (2.03 A apart); CYS 2 stays far away
+    system.heavy_coordinates[0, sg_slot] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    system.heavy_coordinates[1, sg_slot] = np.array([2.03, 0.0, 0.0], dtype=np.float32)
+    system.heavy_coordinates[2, sg_slot] = np.array([20.0, 0.0, 0.0], dtype=np.float32)
+
+    update_hydrogen_coordinates(system)
+    assert np.isnan(system.hydrogen_coordinates[0, hg_slot]).all()
+    assert np.isnan(system.hydrogen_coordinates[1, hg_slot]).all()
+    assert np.isfinite(system.hydrogen_coordinates[2, hg_slot]).all()
+
+
+def test_his_protonation_preservation_and_default():
+    system = _make_residue_system(["HIS", "HIS", "HIS"])
+    his_h = HYDROGEN_ATOM_TYPE_ENCODER["HIS"]
+    hd1, he2 = his_h["HD1"], his_h["HE2"]
+
+    # Res 0: HE2 only; Res 1: HD1 only; Res 2: neither -> defaults to HD1
+    system.hydrogen_coordinates[0, he2] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    system.hydrogen_coordinates[1, hd1] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+    update_hydrogen_coordinates(system)
+    assert np.isnan(system.hydrogen_coordinates[0, hd1]).all()
+    assert np.isfinite(system.hydrogen_coordinates[0, he2]).all()
+
+    assert np.isfinite(system.hydrogen_coordinates[1, hd1]).all()
+    assert np.isnan(system.hydrogen_coordinates[1, he2]).all()
+
+    assert np.isfinite(system.hydrogen_coordinates[2, hd1]).all()
+    assert np.isnan(system.hydrogen_coordinates[2, he2]).all()
+
+
+def test_incremental_update_hydrogen_coordinates_and_follower():
+    system = _make_residue_system(
+        ["ALA", "ALA", "PRO", "ALA"],
+        [
+            LOC_TYPE_ENCODER["NTER"],
+            LOC_TYPE_ENCODER["MIDDLE"],
+            LOC_TYPE_ENCODER["MIDDLE"],
+            LOC_TYPE_ENCODER["CTER"],
+        ],
+    )
+    update_hydrogen_coordinates(system)
+    orig_h = system.hydrogen_coordinates.copy()
+
+    # Move C of residue 0 -> updating residue 0 must update res 0 AND follower res 1's amide H,
+    # leaving res 2 and res 3 untouched
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    system.heavy_coordinates[0, c_slot] += np.array([0.0, 0.5, 0.5], dtype=np.float32)
+    update_hydrogen_coordinates(system, residue_indexes=[0])
+
+    ala_h = HYDROGEN_ATOM_TYPE_ENCODER["ALA"]["H"]
+    assert not np.allclose(system.hydrogen_coordinates[1, ala_h], orig_h[1, ala_h])
+    assert np.allclose(system.hydrogen_coordinates[2], orig_h[2], equal_nan=True)
+    assert np.allclose(system.hydrogen_coordinates[3], orig_h[3], equal_nan=True)
+
+    # Moving C of residue 1 before PRO (res 2) must NOT write H to PRO
+    system.heavy_coordinates[1, c_slot] += np.array([0.0, 0.5, 0.5], dtype=np.float32)
+    update_hydrogen_coordinates(system, residue_indexes=[1])
+    assert np.allclose(system.hydrogen_coordinates[2], orig_h[2], equal_nan=True)
+
+
+def test_chirality_checks_and_incremental():
+    system = _make_residue_system(["GLY", "ALA", "ILE", "THR"])
+    # GLY=0, ALA=1 (CA), ILE=2 (CA, CB), THR=3 (CA, CB) -> total 5 chiral centers
+    assert calculate_num_chiral_centers(system) == 5
+
+    # Construct valid L-form CA and valid ILE/THR CB geometry
+    for idx, res_name in enumerate(["GLY", "ALA", "ILE", "THR"]):
+        enc = HEAVY_ATOM_TYPE_ENCODER[res_name]
+        system.heavy_coordinates[idx, enc["N"]] = [1.45, 0.0, 0.0]
+        system.heavy_coordinates[idx, enc["CA"]] = [0.0, 0.0, 0.0]
+        system.heavy_coordinates[idx, enc["C"]] = [-0.5, 1.4, 0.0]
+        if "CB" in enc:
+            # dot(CB - CA, cross(N - CA, C - CA)) >= 0 for L-amino acid
+            # cross([1.45,0,0], [-0.5,1.4,0]) = [0, 0, +2.03] -> z > 0 is valid
+            system.heavy_coordinates[idx, enc["CB"]] = [0.0, 0.0, 1.5]
+
+    ile = HEAVY_ATOM_TYPE_ENCODER["ILE"]
+    # ILE CB: dot(CG2 - CB, cross(CA - CB, CG1 - CB)) >= 0
+    # CA-CB = [0,0,-1.5]; CG1-CB = [1.5,0,0] -> cross = [0,-2.25,0] -> CG2-CB=[0,-1.5,0] gives > 0
+    system.heavy_coordinates[2, ile["CG1"]] = [1.5, 0.0, 1.5]
+    system.heavy_coordinates[2, ile["CG2"]] = [0.0, -1.5, 1.5]
+
+    thr = HEAVY_ATOM_TYPE_ENCODER["THR"]
+    # THR CB: dot(CG2 - CB, cross(OG1 - CB, CA - CB)) < 0
+    # OG1-CB = [1.5,0,0], CA-CB = [0,0,-1.5] -> cross = [0, +2.25, 0] -> CG2-CB=[0,-1.5,0] gives < 0
+    system.heavy_coordinates[3, thr["OG1"]] = [1.5, 0.0, 1.5]
+    system.heavy_coordinates[3, thr["CG2"]] = [0.0, -1.5, 1.5]
+
+    assert find_incorrect_chiral_centers(system) == ([], 0)
+
+    # Flip ALA CB -> D-form error; flip ILE CG2 -> ILE CB error; flip THR CG2 -> THR CB error
+    system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["ALA"]["CB"]] = [0.0, 0.0, -1.5]
+    system.heavy_coordinates[2, ile["CG2"]] = [0.0, 1.5, 1.5]
+    system.heavy_coordinates[3, thr["CG2"]] = [0.0, 1.5, 1.5]
+
+    bad, count = find_incorrect_chiral_centers(system)
+    assert count == 3
+    assert bad == [(1, "CA"), (2, "CB"), (3, "CB")]
+    assert find_incorrect_chiral_centers(system, residue_indexes=[2]) == ([(2, "CB")], 1)
+
+
+def test_cter_preserves_unmasked_finite_oxt_and_places_when_missing_or_masked():
+    gly_o = HEAVY_ATOM_TYPE_ENCODER["GLY"]["OXT"]
+    gly_c = HEAVY_ATOM_TYPE_ENCODER["GLY"]["C"]
+    gly_h = HYDROGEN_ATOM_TYPE_ENCODER["GLY"]
+
+    # Case 1: heavy_mask=False, hydrogen_mask=True, finite custom OXT -> OXT preserved, H placed
+    sys_keep = _make_residue_system(["GLY"], [LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"]])
+    custom_oxt = np.array([0.0, 3.0, 0.0], dtype=np.float32)
+    sys_keep.heavy_coordinates[0, gly_o] = custom_oxt
+    sys_keep.heavy_mask[0] = False
+    sys_keep.hydrogen_mask[0] = True
+    update_hydrogen_coordinates(sys_keep)
+    assert np.allclose(sys_keep.heavy_coordinates[0, gly_o], custom_oxt, atol=1e-6)
+    assert np.isfinite(sys_keep.hydrogen_coordinates[0, gly_h["HA2"]]).all()
+    assert np.isfinite(sys_keep.hydrogen_coordinates[0, gly_h["H1"]]).all()
+
+    # Case 2: heavy_mask=False, hydrogen_mask=True, OXT=NaN -> OXT placed at 1.24 A from C
+    sys_nan = _make_residue_system(["GLY"], [LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"]])
+    sys_nan.heavy_coordinates[0, gly_o] = np.nan
+    sys_nan.heavy_mask[0] = False
+    sys_nan.hydrogen_mask[0] = True
+    update_hydrogen_coordinates(sys_nan)
+    assert np.isfinite(sys_nan.heavy_coordinates[0, gly_o]).all()
+    assert np.isclose(
+        np.linalg.norm(sys_nan.heavy_coordinates[0, gly_o] - sys_nan.heavy_coordinates[0, gly_c]),
+        1.24,
+        atol=1e-5,
+    )
+
+    # Case 3: heavy_mask=True, hydrogen_mask=True, finite custom OXT -> OXT recomputed at 1.24 A
+    sys_masked = _make_residue_system(["GLY"], [LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"]])
+    sys_masked.heavy_coordinates[0, gly_o] = custom_oxt
+    sys_masked.heavy_mask[0] = True
+    sys_masked.hydrogen_mask[0] = True
+    update_hydrogen_coordinates(sys_masked)
+    assert not np.allclose(sys_masked.heavy_coordinates[0, gly_o], custom_oxt, atol=1e-3)
+    assert np.isclose(
+        np.linalg.norm(sys_masked.heavy_coordinates[0, gly_o] - sys_masked.heavy_coordinates[0, gly_c]),
+        1.24,
+        atol=1e-5,
+    )

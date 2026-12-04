@@ -47,17 +47,20 @@ class BaseScheduler(ABC, Module):
         t_idx = t - 1
         alpha = self._alphas[t_idx].view(-1, 1)
         alpha_bar = self._alpha_bars[t_idx].view(-1, 1)
-        alpha_bar_prev = self._alpha_bars[t_idx - 1].view(-1, 1)
-
-        zero_mask = (t == 1).expand(noise_sampling.shape[0])
-        noise_sampling[zero_mask] = 0
+        is_first_step = (t_idx == 0).view(-1, 1)
+        alpha_bar_prev = torch.where(
+            is_first_step,
+            torch.ones_like(alpha_bar),
+            self._alpha_bars[(t_idx - 1).clamp(min=0)].view(-1, 1),
+        )
 
         mu = (x - ((1 - alpha) / torch.sqrt(1 - alpha_bar)) * noise_inference) / torch.sqrt(alpha)
         std = torch.sqrt((1 - alpha) * (1 - alpha_bar_prev) / (1 - alpha_bar))
+        stochastic = torch.where(is_first_step, torch.zeros_like(mu), noise_sampling * std)
         if mask is not None:
-            x_denoised = (1 - mask) * x + mask * (mu + noise_sampling * std)
+            x_denoised = (1 - mask) * x + mask * (mu + stochastic)
         else:
-            x_denoised = mu + noise_sampling * std
+            x_denoised = mu + stochastic
 
         return x_denoised
 

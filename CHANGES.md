@@ -1,5 +1,34 @@
 # Changes
 
+## 1.2.0 - 2026-12-04
+
+Changes since version 1.1.1:
+
+### Breaking changes
+
+- Removed `DDIM` and the `--diffuser` CLI flag; diffusion now uses a single `Diffuser` implementation.
+
+### Features
+
+- Added a public Python API (`cgback.load`, `cgback.backmap`, `cgback.write`, reusable `Backmapper`, and typed exceptions).
+- Preserved original chain IDs, residue numbering, insertion codes, `CRYST1`, and `HETATM` records across PDB/mmCIF I/O, treating `HETATM` atoms as clash obstacles by default.
+- Improved PDB/mmCIF parsing for real-world structures (mmCIF `ATOM` filtering, altlocs, insertion codes, first-`MODEL` parsing with warnings, chain-break detection, and common residue aliases).
+- Unified residue/atom/bond topology with automatic disulfide (`CYX`) detection and improved hydrogen placement geometry.
+- Built OpenMM `Topology` directly in memory for energy minimization, removing the temporary mmCIF file round-trip.
+
+### Performance
+
+- Removed `multiprocessing.Pool` overhead from PDB/mmCIF parsing.
+- Added incremental dirty-set updates in structure fixing and avoided redundant model reloads.
+- Optimized graph construction, neighbor queries, and static feature projections during diffusion.
+
+### Fixes and packaging
+
+- Fixed silent correctness issues in structure-fixing resampling, adjacent-residue clash masking, `GLN`/`GLU` and peptide-bond ring penetration checks, scheduler `t == 1` handling, dataset masking, and CLI error exit codes.
+- Placed `-k` intermediate suffixes before the file extension and fixed mmCIF occupancy (`1.0`) and PDB formatting.
+- Slimmed packaged `S`/`M`/`L` checkpoints (~24.9 MB to ~6.2 MB), removed unused `steps-010` and `MANIFEST.in`, and loaded weights with `weights_only=True`.
+- Expanded unit/E2E tests with physical-invariant checks, regenerated golden fixtures, and added `ruff` and cross-platform GitHub Actions CI.
+
 ## 1.1.0 - 2026-05-22
 
 Changes since version 1.0.3:

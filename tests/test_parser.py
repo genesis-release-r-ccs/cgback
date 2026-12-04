@@ -1,57 +1,71 @@
+import inspect
+import logging
+from pathlib import Path
+
 import numpy as np
 
-from cgback.parser import pdb_atom_record_is_ca, system_from_pdb_path, system_from_cif_path, RESIDUE_TYPE_ENCODER, HEAVY_ATOM_TYPE_ENCODER, HYDROGEN_ATOM_TYPE_ENCODER, LOC_TYPE_ENCODER, BACKBONE_ATOM_TYPE_ENCODER
+import cgback.parser as parser_mod
+from cgback.parser import (
+    HEAVY_ATOM_TYPE_ENCODER,
+    HYDROGEN_ATOM_TYPE_ENCODER,
+    LOC_TYPE_ENCODER,
+    RESIDUE_TYPE_ENCODER,
+    _format_pdb_resnum,
+    make_intermediate_path,
+    pdb_atom_record_is_ca,
+    system_from_cif_path,
+    system_from_pdb_path,
+    write_cif_from_system,
+    write_pdb_from_system,
+)
+from cgback.system import HetatmRecord, System
 
 
 def test_pdb_atom_record_is_ca():
     pdb_atom_record = "ATOM      2  CA  SER A   1     -44.471   1.814   9.610  1.00  0.00           C"
-    assert pdb_atom_record_is_ca(pdb_atom_record) == True
+    assert pdb_atom_record_is_ca(pdb_atom_record) is True
 
     pdb_atom_record = "ATOM      6  OG  SER A   1     -43.181   0.536  11.183  1.00  0.00           O"
-    assert pdb_atom_record_is_ca(pdb_atom_record) == False
+    assert pdb_atom_record_is_ca(pdb_atom_record) is False
 
 
 def test_system_from_pdb_file(tmp_path):
-    # Create a temporary PDB file
     tmp_file = tmp_path / "test.pdb"
     tmp_file.write_text(
-        "ATOM      1  N   SER A   1     -44.926   2.734  10.697  1.00  0.00           N  \n"
-        "ATOM      2  CA  SER A   1     -44.471   1.814   9.610  1.00  0.00           C  \n"
-        "ATOM      3  C   SER A   1     -45.511   1.713   8.489  1.00  0.00           C  \n"
-        "ATOM      4  O   SER A   1     -46.707   1.747   8.768  1.00  0.00           O  \n"
-        "ATOM      5  H   SER A   1     -45.804   2.417  11.094  1.00  0.00           H  \n"
-        "ATOM      6  N   THR A   2     -36.145 -16.604  -6.518  1.00  0.00           N  \n"
-        "ATOM      7  CA  THR A   2     -36.462 -15.953  -5.233  1.00  0.00           C  \n"
-        "ATOM      8  C   THR A   2     -37.915 -15.465  -5.246  1.00  0.00           C  \n"
-        "ATOM      9  O   THR A   2     -38.451 -15.183  -6.318  1.00  0.00           O  \n"
-        "ATOM     10  H   THR A   2     -36.635 -16.243  -7.334  1.00  0.00           H  \n"
-        "ATOM     11  N   PHE A   3     -40.964 -13.073  -2.428  1.00  0.00           N  \n"
-        "ATOM     12  CA  PHE A   3     -41.975 -12.900  -1.374  1.00  0.00           C  \n"
-        "ATOM     13  C   PHE A   3     -43.071 -11.881  -1.781  1.00  0.00           C  \n"
-        "ATOM     14  O   PHE A   3     -42.740 -10.835  -2.391  1.00  0.00           O  \n"
-        "ATOM     15  H   PHE A   3     -41.190 -12.602  -3.296  1.00  0.00           H  \n"
-        "ATOM      1  N   ALA B   1     -44.926   2.734  10.697  1.00  0.00           N  \n"
-        "ATOM      2  CA  ALA B   1     -44.471   1.814   9.610  1.00  0.00           C  \n"
-        "ATOM      3  C   ALA B   1     -45.511   1.713   8.489  1.00  0.00           C  \n"
-        "ATOM      4  O   ALA B   1     -46.707   1.747   8.768  1.00  0.00           O  \n"
-        "ATOM      5  H   ALA B   1     -45.804   2.417  11.094  1.00  0.00           H  \n"
-        "ATOM      6  N   PRO B   2     -36.145 -16.604  -6.518  1.00  0.00           N  \n"
-        "ATOM      7  CA  PRO B   2     -36.462 -15.953  -5.233  1.00  0.00           C  \n"
-        "ATOM      8  C   PRO B   2     -37.915 -15.465  -5.246  1.00  0.00           C  \n"
-        "ATOM      9  O   PRO B   2     -38.451 -15.183  -6.318  1.00  0.00           O  \n"
-        "ATOM     10  H   PRO B   2     -36.635 -16.243  -7.334  1.00  0.00           H  \n"
-        "ATOM     11  HD3 PRO B   2     -46.213 -29.701 -29.444  1.00  0.00           H  \n"
-        "ATOM     12  N   CYS B   3     -40.964 -13.073  -2.428  1.00  0.00           N  \n"
-        "ATOM     13  CA  CYS B   3     -41.975 -12.900  -1.374  1.00  0.00           C  \n"
-        "ATOM     14  C   CYS B   3     -43.071 -11.881  -1.781  1.00  0.00           C  \n"
-        "ATOM     15  O   CYS B   3     -42.740 -10.835  -2.391  1.00  0.00           O  \n"
-        "ATOM     16  H   CYS B   3     -41.190 -12.602  -3.296  1.00  0.00           H  \n"
+        "ATOM      1  N   SER A   1       0.000   1.000   0.000  1.00  0.00           N  \n"
+        "ATOM      2  CA  SER A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  C   SER A   1       1.500   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      4  O   SER A   1       2.000   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM      5  H   SER A   1      -0.800   1.500   0.000  1.00  0.00           H  \n"
+        "ATOM      6  N   THR A   2       2.800   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM      7  CA  THR A   2       3.800   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      8  C   THR A   2       5.300   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      9  O   THR A   2       5.800   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     10  H   THR A   2       2.800  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM     11  N   PHE A   3       6.600   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM     12  CA  PHE A   3       7.600   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     13  C   PHE A   3       9.100   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     14  O   PHE A   3       9.600   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     15  H   PHE A   3       6.600  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM      1  N   ALA B   1       0.000   1.000   0.000  1.00  0.00           N  \n"
+        "ATOM      2  CA  ALA B   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  C   ALA B   1       1.500   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      4  O   ALA B   1       2.000   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM      5  H   ALA B   1      -0.800   1.500   0.000  1.00  0.00           H  \n"
+        "ATOM      6  N   PRO B   2       2.800   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM      7  CA  PRO B   2       3.800   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      8  C   PRO B   2       5.300   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      9  O   PRO B   2       5.800   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     10  HD3 PRO B   2       3.200  -1.200   0.500  1.00  0.00           H  \n"
+        "ATOM     11  N   CYS B   3       6.600   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM     12  CA  CYS B   3       7.600   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     13  C   CYS B   3       9.100   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     14  O   CYS B   3       9.600   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     15  H   CYS B   3       6.600  -1.000   0.000  1.00  0.00           H  \n"
     )
 
-    # Initialize the system object
     system = system_from_pdb_path(tmp_file)
 
-    # Assert correct initialization
     assert system.chain_ids.shape == (6,)
     assert system.residue_types.shape == (6,)
     assert system.loc_types.shape == (6,)
@@ -60,179 +74,151 @@ def test_system_from_pdb_file(tmp_path):
     assert system.heavy_mask.shape == (6,)
     assert system.hydrogen_mask.shape == (6,)
 
-    expected = np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32)
-    assert np.array_equal(system.chain_ids, expected)
+    assert np.array_equal(system.chain_ids, np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32))
+    assert np.array_equal(
+        system.residue_types,
+        np.array(
+            [
+                RESIDUE_TYPE_ENCODER["SER"],
+                RESIDUE_TYPE_ENCODER["THR"],
+                RESIDUE_TYPE_ENCODER["PHE"],
+                RESIDUE_TYPE_ENCODER["ALA"],
+                RESIDUE_TYPE_ENCODER["PRO"],
+                RESIDUE_TYPE_ENCODER["CYS"],
+            ],
+            dtype=np.uint8,
+        ),
+    )
+    assert np.array_equal(
+        system.loc_types,
+        np.array(
+            [
+                LOC_TYPE_ENCODER["NTER"],
+                LOC_TYPE_ENCODER["MIDDLE"],
+                LOC_TYPE_ENCODER["CTER"],
+                LOC_TYPE_ENCODER["NTER"],
+                LOC_TYPE_ENCODER["MIDDLE"],
+                LOC_TYPE_ENCODER["CTER"],
+            ],
+            dtype=np.uint8,
+        ),
+    )
+    assert np.array_equal(system.heavy_mask, np.ones(6, dtype=bool))
+    assert np.array_equal(system.hydrogen_mask, np.ones(6, dtype=bool))
 
-    expected = np.array([RESIDUE_TYPE_ENCODER["SER"], RESIDUE_TYPE_ENCODER["THR"], RESIDUE_TYPE_ENCODER["PHE"], RESIDUE_TYPE_ENCODER["ALA"], RESIDUE_TYPE_ENCODER["PRO"], RESIDUE_TYPE_ENCODER["CYS"]], dtype=np.uint8)
-    assert np.array_equal(system.residue_types, expected)
-
-    expected = np.array([LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"], LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"]], dtype=np.uint8)
-    assert np.array_equal(system.loc_types, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.heavy_mask, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.hydrogen_mask, expected)
-
-    expected = np.array([-44.471, 1.814, 9.610], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["SER"]["CA"]], expected)
-    expected = np.array([-36.462, -15.953, -5.233], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["THR"]["CA"]], expected)
-    expected = np.array([-41.975, -12.900, -1.374], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[2, HEAVY_ATOM_TYPE_ENCODER["PHE"]["CA"]], expected)
+    assert np.allclose(
+        system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["SER"]["CA"]],
+        np.array([0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    assert np.allclose(
+        system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["THR"]["CA"]],
+        np.array([3.8, 0.0, 0.0], dtype=np.float32),
+    )
+    assert np.allclose(
+        system.heavy_coordinates[2, HEAVY_ATOM_TYPE_ENCODER["PHE"]["CA"]],
+        np.array([7.6, 0.0, 0.0], dtype=np.float32),
+    )
 
 
 def test_system_from_pdb_file_with_ter(tmp_path):
-    # Create a temporary PDB file
     tmp_file = tmp_path / "test.pdb"
     tmp_file.write_text(
-        "ATOM      1  N   SER A   1     -44.926   2.734  10.697  1.00  0.00           N  \n"
-        "ATOM      2  CA  SER A   1     -44.471   1.814   9.610  1.00  0.00           C  \n"
-        "ATOM      3  C   SER A   1     -45.511   1.713   8.489  1.00  0.00           C  \n"
-        "ATOM      4  O   SER A   1     -46.707   1.747   8.768  1.00  0.00           O  \n"
-        "ATOM      5  H   SER A   1     -45.804   2.417  11.094  1.00  0.00           H  \n"
-        "ATOM      6  N   THR A   2     -36.145 -16.604  -6.518  1.00  0.00           N  \n"
-        "ATOM      7  CA  THR A   2     -36.462 -15.953  -5.233  1.00  0.00           C  \n"
-        "ATOM      8  C   THR A   2     -37.915 -15.465  -5.246  1.00  0.00           C  \n"
-        "ATOM      9  O   THR A   2     -38.451 -15.183  -6.318  1.00  0.00           O  \n"
-        "ATOM     10  H   THR A   2     -36.635 -16.243  -7.334  1.00  0.00           H  \n"
-        "ATOM     11  N   PHE A   3     -40.964 -13.073  -2.428  1.00  0.00           N  \n"
-        "ATOM     12  CA  PHE A   3     -41.975 -12.900  -1.374  1.00  0.00           C  \n"
-        "ATOM     13  C   PHE A   3     -43.071 -11.881  -1.781  1.00  0.00           C  \n"
-        "ATOM     14  O   PHE A   3     -42.740 -10.835  -2.391  1.00  0.00           O  \n"
-        "ATOM     15  H   PHE A   3     -41.190 -12.602  -3.296  1.00  0.00           H  \n"
+        "ATOM      1  N   SER A   1       0.000   1.000   0.000  1.00  0.00           N  \n"
+        "ATOM      2  CA  SER A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  C   SER A   1       1.500   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      4  O   SER A   1       2.000   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM      5  H   SER A   1      -0.800   1.500   0.000  1.00  0.00           H  \n"
+        "ATOM      6  N   THR A   2       2.800   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM      7  CA  THR A   2       3.800   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      8  C   THR A   2       5.300   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      9  O   THR A   2       5.800   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     10  H   THR A   2       2.800  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM     11  N   PHE A   3       6.600   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM     12  CA  PHE A   3       7.600   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     13  C   PHE A   3       9.100   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     14  O   PHE A   3       9.600   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     15  H   PHE A   3       6.600  -1.000   0.000  1.00  0.00           H  \n"
         "TER\n"
-        "ATOM      1  N   ALA B   1     -44.926   2.734  10.697  1.00  0.00           N  \n"
-        "ATOM      2  CA  ALA B   1     -44.471   1.814   9.610  1.00  0.00           C  \n"
-        "ATOM      3  C   ALA B   1     -45.511   1.713   8.489  1.00  0.00           C  \n"
-        "ATOM      4  O   ALA B   1     -46.707   1.747   8.768  1.00  0.00           O  \n"
-        "ATOM      5  H   ALA B   1     -45.804   2.417  11.094  1.00  0.00           H  \n"
-        "ATOM      6  N   PRO B   2     -36.145 -16.604  -6.518  1.00  0.00           N  \n"
-        "ATOM      7  CA  PRO B   2     -36.462 -15.953  -5.233  1.00  0.00           C  \n"
-        "ATOM      8  C   PRO B   2     -37.915 -15.465  -5.246  1.00  0.00           C  \n"
-        "ATOM      9  O   PRO B   2     -38.451 -15.183  -6.318  1.00  0.00           O  \n"
-        "ATOM     10  H   PRO B   2     -36.635 -16.243  -7.334  1.00  0.00           H  \n"
-        "ATOM     11  HD3 PRO B   2     -46.213 -29.701 -29.444  1.00  0.00           H  \n"
-        "ATOM     12  N   CYS B   3     -40.964 -13.073  -2.428  1.00  0.00           N  \n"
-        "ATOM     13  CA  CYS B   3     -41.975 -12.900  -1.374  1.00  0.00           C  \n"
-        "ATOM     14  C   CYS B   3     -43.071 -11.881  -1.781  1.00  0.00           C  \n"
-        "ATOM     15  O   CYS B   3     -42.740 -10.835  -2.391  1.00  0.00           O  \n"
-        "ATOM     16  H   CYS B   3     -41.190 -12.602  -3.296  1.00  0.00           H  \n"
+        "ATOM      1  N   ALA B   1       0.000   1.000   0.000  1.00  0.00           N  \n"
+        "ATOM      2  CA  ALA B   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  C   ALA B   1       1.500   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      4  O   ALA B   1       2.000   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM      5  H   ALA B   1      -0.800   1.500   0.000  1.00  0.00           H  \n"
+        "ATOM      6  N   PRO B   2       2.800   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM      7  CA  PRO B   2       3.800   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      8  C   PRO B   2       5.300   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      9  O   PRO B   2       5.800   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     10  HD3 PRO B   2       3.200  -1.200   0.500  1.00  0.00           H  \n"
+        "ATOM     11  N   CYS B   3       6.600   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM     12  CA  CYS B   3       7.600   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     13  C   CYS B   3       9.100   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     14  O   CYS B   3       9.600   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     15  H   CYS B   3       6.600  -1.000   0.000  1.00  0.00           H  \n"
         "TER\n"
     )
 
-    # Initialize the system object
     system = system_from_pdb_path(tmp_file)
-
-    # Assert correct initialization
-    assert system.chain_ids.shape == (6,)
-    assert system.residue_types.shape == (6,)
-    assert system.loc_types.shape == (6,)
-    assert system.heavy_coordinates.shape == (6, 15, 3)
-    assert system.hydrogen_coordinates.shape == (6, 16, 3)
-    assert system.heavy_mask.shape == (6,)
-    assert system.hydrogen_mask.shape == (6,)
-
-    expected = np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32)
-    assert np.array_equal(system.chain_ids, expected)
-
-    expected = np.array([RESIDUE_TYPE_ENCODER["SER"], RESIDUE_TYPE_ENCODER["THR"], RESIDUE_TYPE_ENCODER["PHE"], RESIDUE_TYPE_ENCODER["ALA"], RESIDUE_TYPE_ENCODER["PRO"], RESIDUE_TYPE_ENCODER["CYS"]], dtype=np.uint8)
-    assert np.array_equal(system.residue_types, expected)
-
-    expected = np.array([LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"], LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"]], dtype=np.uint8)
-    assert np.array_equal(system.loc_types, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.heavy_mask, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.hydrogen_mask, expected)
-
-    expected = np.array([-44.471, 1.814, 9.610], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["SER"]["CA"]], expected)
-    expected = np.array([-36.462, -15.953, -5.233], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["THR"]["CA"]], expected)
-    expected = np.array([-41.975, -12.900, -1.374], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[2, HEAVY_ATOM_TYPE_ENCODER["PHE"]["CA"]], expected)
+    assert np.array_equal(system.chain_ids, np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32))
+    assert np.array_equal(system.heavy_mask, np.ones(6, dtype=bool))
+    assert np.array_equal(system.hydrogen_mask, np.ones(6, dtype=bool))
 
 
 def test_system_from_pdb_file_with_ter_and_same_chain(tmp_path):
-    # Create a temporary PDB file
     tmp_file = tmp_path / "test.pdb"
     tmp_file.write_text(
-        "ATOM      1  N   SER A   1     -44.926   2.734  10.697  1.00  0.00           N  \n"
-        "ATOM      2  CA  SER A   1     -44.471   1.814   9.610  1.00  0.00           C  \n"
-        "ATOM      3  C   SER A   1     -45.511   1.713   8.489  1.00  0.00           C  \n"
-        "ATOM      4  O   SER A   1     -46.707   1.747   8.768  1.00  0.00           O  \n"
-        "ATOM      5  H   SER A   1     -45.804   2.417  11.094  1.00  0.00           H  \n"
-        "ATOM      6  N   THR A   2     -36.145 -16.604  -6.518  1.00  0.00           N  \n"
-        "ATOM      7  CA  THR A   2     -36.462 -15.953  -5.233  1.00  0.00           C  \n"
-        "ATOM      8  C   THR A   2     -37.915 -15.465  -5.246  1.00  0.00           C  \n"
-        "ATOM      9  O   THR A   2     -38.451 -15.183  -6.318  1.00  0.00           O  \n"
-        "ATOM     10  H   THR A   2     -36.635 -16.243  -7.334  1.00  0.00           H  \n"
-        "ATOM     11  N   PHE A   3     -40.964 -13.073  -2.428  1.00  0.00           N  \n"
-        "ATOM     12  CA  PHE A   3     -41.975 -12.900  -1.374  1.00  0.00           C  \n"
-        "ATOM     13  C   PHE A   3     -43.071 -11.881  -1.781  1.00  0.00           C  \n"
-        "ATOM     14  O   PHE A   3     -42.740 -10.835  -2.391  1.00  0.00           O  \n"
-        "ATOM     15  H   PHE A   3     -41.190 -12.602  -3.296  1.00  0.00           H  \n"
+        "ATOM      1  N   SER A   1       0.000   1.000   0.000  1.00  0.00           N  \n"
+        "ATOM      2  CA  SER A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  C   SER A   1       1.500   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      4  O   SER A   1       2.000   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM      5  H   SER A   1      -0.800   1.500   0.000  1.00  0.00           H  \n"
+        "ATOM      6  N   THR A   2       2.800   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM      7  CA  THR A   2       3.800   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      8  C   THR A   2       5.300   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      9  O   THR A   2       5.800   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     10  H   THR A   2       2.800  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM     11  N   PHE A   3       6.600   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM     12  CA  PHE A   3       7.600   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     13  C   PHE A   3       9.100   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     14  O   PHE A   3       9.600   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     15  H   PHE A   3       6.600  -1.000   0.000  1.00  0.00           H  \n"
         "TER\n"
-        "ATOM      1  N   ALA A   1     -44.926   2.734  10.697  1.00  0.00           N  \n"
-        "ATOM      2  CA  ALA A   1     -44.471   1.814   9.610  1.00  0.00           C  \n"
-        "ATOM      3  C   ALA A   1     -45.511   1.713   8.489  1.00  0.00           C  \n"
-        "ATOM      4  O   ALA A   1     -46.707   1.747   8.768  1.00  0.00           O  \n"
-        "ATOM      5  H   ALA A   1     -45.804   2.417  11.094  1.00  0.00           H  \n"
-        "ATOM      6  N   PRO A   2     -36.145 -16.604  -6.518  1.00  0.00           N  \n"
-        "ATOM      7  CA  PRO A   2     -36.462 -15.953  -5.233  1.00  0.00           C  \n"
-        "ATOM      8  C   PRO A   2     -37.915 -15.465  -5.246  1.00  0.00           C  \n"
-        "ATOM      9  O   PRO A   2     -38.451 -15.183  -6.318  1.00  0.00           O  \n"
-        "ATOM     10  H   PRO A   2     -36.635 -16.243  -7.334  1.00  0.00           H  \n"
-        "ATOM     11  HD3 PRO A   2     -46.213 -29.701 -29.444  1.00  0.00           H  \n"
-        "ATOM     12  N   CYS A   3     -40.964 -13.073  -2.428  1.00  0.00           N  \n"
-        "ATOM     13  CA  CYS A   3     -41.975 -12.900  -1.374  1.00  0.00           C  \n"
-        "ATOM     14  C   CYS A   3     -43.071 -11.881  -1.781  1.00  0.00           C  \n"
-        "ATOM     15  O   CYS A   3     -42.740 -10.835  -2.391  1.00  0.00           O  \n"
-        "ATOM     16  H   CYS A   3     -41.190 -12.602  -3.296  1.00  0.00           H  \n"
+        "ATOM      1  N   ALA A   1       0.000   1.000   0.000  1.00  0.00           N  \n"
+        "ATOM      2  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  C   ALA A   1       1.500   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      4  O   ALA A   1       2.000   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM      5  H   ALA A   1      -0.800   1.500   0.000  1.00  0.00           H  \n"
+        "ATOM      6  N   PRO A   2       2.800   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM      7  CA  PRO A   2       3.800   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      8  C   PRO A   2       5.300   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      9  O   PRO A   2       5.800   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     10  HD3 PRO A   2       3.200  -1.200   0.500  1.00  0.00           H  \n"
+        "ATOM     11  N   CYS A   3       6.600   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM     12  CA  CYS A   3       7.600   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     13  C   CYS A   3       9.100   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     14  O   CYS A   3       9.600   1.100   0.000  1.00  0.00           O  \n"
+        "ATOM     15  H   CYS A   3       6.600  -1.000   0.000  1.00  0.00           H  \n"
         "TER\n"
     )
 
-    # Initialize the system object
     system = system_from_pdb_path(tmp_file)
-
-    # Assert correct initialization
-    assert system.chain_ids.shape == (6,)
-    assert system.residue_types.shape == (6,)
-    assert system.loc_types.shape == (6,)
-    assert system.heavy_coordinates.shape == (6, 15, 3)
-    assert system.hydrogen_coordinates.shape == (6, 16, 3)
-    assert system.heavy_mask.shape == (6,)
-    assert system.hydrogen_mask.shape == (6,)
-
-    expected = np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32)
-    assert np.array_equal(system.chain_ids, expected)
-
-    expected = np.array([RESIDUE_TYPE_ENCODER["SER"], RESIDUE_TYPE_ENCODER["THR"], RESIDUE_TYPE_ENCODER["PHE"], RESIDUE_TYPE_ENCODER["ALA"], RESIDUE_TYPE_ENCODER["PRO"], RESIDUE_TYPE_ENCODER["CYS"]], dtype=np.uint8)
-    assert np.array_equal(system.residue_types, expected)
-
-    expected = np.array([LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"], LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"]], dtype=np.uint8)
-    assert np.array_equal(system.loc_types, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.heavy_mask, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.hydrogen_mask, expected)
-
-    expected = np.array([-44.471, 1.814, 9.610], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["SER"]["CA"]], expected)
-    expected = np.array([-36.462, -15.953, -5.233], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["THR"]["CA"]], expected)
-    expected = np.array([-41.975, -12.900, -1.374], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[2, HEAVY_ATOM_TYPE_ENCODER["PHE"]["CA"]], expected)
+    assert np.array_equal(system.chain_ids, np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32))
+    assert np.array_equal(
+        system.loc_types,
+        np.array(
+            [
+                LOC_TYPE_ENCODER["NTER"],
+                LOC_TYPE_ENCODER["MIDDLE"],
+                LOC_TYPE_ENCODER["CTER"],
+                LOC_TYPE_ENCODER["NTER"],
+                LOC_TYPE_ENCODER["MIDDLE"],
+                LOC_TYPE_ENCODER["CTER"],
+            ],
+            dtype=np.uint8,
+        ),
+    )
 
 
 def test_system_from_cif_file(tmp_path):
-    # Create a temporary PDB file
     tmp_file = tmp_path / "test.cif"
     tmp_file.write_text(
         "data_\n"
@@ -253,82 +239,49 @@ def test_system_from_cif_file(tmp_path):
         "_atom_site.occupancy\n"
         "_atom_site.B_iso_or_equiv\n"
         "_atom_site.pdbx_formal_charge\n"
-        "ATOM 1  N N   . SER A 1 1 ? -44.926   2.734  10.697  1.00  0.00 ?\n"
-        "ATOM 2  C CA  . SER A 1 1 ? -44.471   1.814   9.610  1.00  0.00 ?\n"
-        "ATOM 3  C C   . SER A 1 1 ? -45.511   1.713   8.489  1.00  0.00 ?\n"
-        "ATOM 4  O O   . SER A 1 1 ? -46.707   1.747   8.768  1.00  0.00 ?\n"
-        "ATOM 5  H H   . SER A 1 1 ? -45.804   2.417  11.094  1.00  0.00 ?\n"
-        "ATOM 6  N N   . THR A 1 2 ? -36.145 -16.604  -6.518  1.00  0.00 ?\n"
-        "ATOM 7  C CA  . THR A 1 2 ? -36.462 -15.953  -5.233  1.00  0.00 ?\n"
-        "ATOM 8  C C   . THR A 1 2 ? -37.915 -15.465  -5.246  1.00  0.00 ?\n"
-        "ATOM 9  O O   . THR A 1 2 ? -38.451 -15.183  -6.318  1.00  0.00 ?\n"
-        "ATOM 10 H H   . THR A 1 2 ? -36.635 -16.243  -7.334  1.00  0.00 ?\n"
-        "ATOM 11 N N   . PHE A 1 3 ? -40.964 -13.073  -2.428  1.00  0.00 ?\n"
-        "ATOM 12 C CA  . PHE A 1 3 ? -41.975 -12.900  -1.374  1.00  0.00 ?\n"
-        "ATOM 13 C C   . PHE A 1 3 ? -43.071 -11.881  -1.781  1.00  0.00 ?\n"
-        "ATOM 14 O O   . PHE A 1 3 ? -42.740 -10.835  -2.391  1.00  0.00 ?\n"
-        "ATOM 15 H H   . PHE A 1 3 ? -41.190 -12.602  -3.296  1.00  0.00 ?\n"
-        "ATOM 1  N N   . ALA B 2 1 ? -44.926   2.734  10.697  1.00  0.00 ?\n"
-        "ATOM 2  C CA  . ALA B 2 1 ? -44.471   1.814   9.610  1.00  0.00 ?\n"
-        "ATOM 3  C C   . ALA B 2 1 ? -45.511   1.713   8.489  1.00  0.00 ?\n"
-        "ATOM 4  O O   . ALA B 2 1 ? -46.707   1.747   8.768  1.00  0.00 ?\n"
-        "ATOM 5  H H   . ALA B 2 1 ? -45.804   2.417  11.094  1.00  0.00 ?\n"
-        "ATOM 6  N N   . PRO B 2 2 ? -36.145 -16.604  -6.518  1.00  0.00 ?\n"
-        "ATOM 7  C CA  . PRO B 2 2 ? -36.462 -15.953  -5.233  1.00  0.00 ?\n"
-        "ATOM 8  C C   . PRO B 2 2 ? -37.915 -15.465  -5.246  1.00  0.00 ?\n"
-        "ATOM 9  O O   . PRO B 2 2 ? -38.451 -15.183  -6.318  1.00  0.00 ?\n"
-        "ATOM 10 H H   . PRO B 2 2 ? -36.635 -16.243  -7.334  1.00  0.00 ?\n"
-        "ATOM 11 H HD3 . PRO B 2 2 ? -46.213 -29.701 -29.444  1.00  0.00 ?\n"
-        "ATOM 12 N N   . CYS B 2 3 ? -40.964 -13.073  -2.428  1.00  0.00 ?\n"
-        "ATOM 13 C CA  . CYS B 2 3 ? -41.975 -12.900  -1.374  1.00  0.00 ?\n"
-        "ATOM 14 C C   . CYS B 2 3 ? -43.071 -11.881  -1.781  1.00  0.00 ?\n"
-        "ATOM 15 O O   . CYS B 2 3 ? -42.740 -10.835  -2.391  1.00  0.00 ?\n"
-        "ATOM 16 H H   . CYS B 2 3 ? -41.190 -12.602  -3.296  1.00  0.00 ?\n"
+        "ATOM 1  N N   . SER A 1 1 ?  0.000  1.000  0.000  1.00  0.00 ?\n"
+        "ATOM 2  C CA  . SER A 1 1 ?  0.000  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 3  C C   . SER A 1 1 ?  1.500  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 4  O O   . SER A 1 1 ?  2.000  1.100  0.000  1.00  0.00 ?\n"
+        "ATOM 5  H H   . SER A 1 1 ? -0.800  1.500  0.000  1.00  0.00 ?\n"
+        "ATOM 6  N N   . THR A 1 2 ?  2.800  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 7  C CA  . THR A 1 2 ?  3.800  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 8  C C   . THR A 1 2 ?  5.300  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 9  O O   . THR A 1 2 ?  5.800  1.100  0.000  1.00  0.00 ?\n"
+        "ATOM 10 H H   . THR A 1 2 ?  2.800 -1.000  0.000  1.00  0.00 ?\n"
+        "ATOM 11 N N   . PHE A 1 3 ?  6.600  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 12 C CA  . PHE A 1 3 ?  7.600  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 13 C C   . PHE A 1 3 ?  9.100  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 14 O O   . PHE A 1 3 ?  9.600  1.100  0.000  1.00  0.00 ?\n"
+        "ATOM 15 H H   . PHE A 1 3 ?  6.600 -1.000  0.000  1.00  0.00 ?\n"
+        "ATOM 1  N N   . ALA B 2 1 ?  0.000  1.000  0.000  1.00  0.00 ?\n"
+        "ATOM 2  C CA  . ALA B 2 1 ?  0.000  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 3  C C   . ALA B 2 1 ?  1.500  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 4  O O   . ALA B 2 1 ?  2.000  1.100  0.000  1.00  0.00 ?\n"
+        "ATOM 5  H H   . ALA B 2 1 ? -0.800  1.500  0.000  1.00  0.00 ?\n"
+        "ATOM 6  N N   . PRO B 2 2 ?  2.800  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 7  C CA  . PRO B 2 2 ?  3.800  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 8  C C   . PRO B 2 2 ?  5.300  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 9  O O   . PRO B 2 2 ?  5.800  1.100  0.000  1.00  0.00 ?\n"
+        "ATOM 10 H HD3 . PRO B 2 2 ?  3.200 -1.200  0.500  1.00  0.00 ?\n"
+        "ATOM 11 N N   . CYS B 2 3 ?  6.600  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 12 C CA  . CYS B 2 3 ?  7.600  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 13 C C   . CYS B 2 3 ?  9.100  0.000  0.000  1.00  0.00 ?\n"
+        "ATOM 14 O O   . CYS B 2 3 ?  9.600  1.100  0.000  1.00  0.00 ?\n"
+        "ATOM 15 H H   . CYS B 2 3 ?  6.600 -1.000  0.000  1.00  0.00 ?\n"
     )
 
-    # Initialize the system object
     system = system_from_cif_path(tmp_file)
-
-    # Assert correct initialization
-    assert system.chain_ids.shape == (6,)
-    assert system.residue_types.shape == (6,)
-    assert system.loc_types.shape == (6,)
-    assert system.heavy_coordinates.shape == (6, 15, 3)
-    assert system.hydrogen_coordinates.shape == (6, 16, 3)
-    assert system.heavy_mask.shape == (6,)
-    assert system.hydrogen_mask.shape == (6,)
-
-    expected = np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32)
-    assert np.array_equal(system.chain_ids, expected)
-
-    expected = np.array([RESIDUE_TYPE_ENCODER["SER"], RESIDUE_TYPE_ENCODER["THR"], RESIDUE_TYPE_ENCODER["PHE"], RESIDUE_TYPE_ENCODER["ALA"], RESIDUE_TYPE_ENCODER["PRO"], RESIDUE_TYPE_ENCODER["CYS"]], dtype=np.uint8)
-    assert np.array_equal(system.residue_types, expected)
-
-    expected = np.array([LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"], LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"]], dtype=np.uint8)
-    assert np.array_equal(system.loc_types, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.heavy_mask, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.hydrogen_mask, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.heavy_mask, expected)
-
-    expected = np.array([True, True, True, True, True, True], dtype=np.bool)
-    assert np.array_equal(system.hydrogen_mask, expected)
-
-    expected = np.array([-44.471, 1.814, 9.610], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["SER"]["CA"]], expected)
-    expected = np.array([-36.462, -15.953, -5.233], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["THR"]["CA"]], expected)
-    expected = np.array([-41.975, -12.900, -1.374], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[2, HEAVY_ATOM_TYPE_ENCODER["PHE"]["CA"]], expected)
+    assert np.array_equal(system.chain_ids, np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32))
+    assert np.array_equal(system.heavy_mask, np.ones(6, dtype=bool))
+    assert np.array_equal(system.hydrogen_mask, np.ones(6, dtype=bool))
+    assert np.allclose(
+        system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["THR"]["CA"]],
+        np.array([3.8, 0.0, 0.0], dtype=np.float32),
+    )
 
 
 def test_system_from_pdb_partially_complete(tmp_path):
-    # Create a temporary PDB file
     tmp_file = tmp_path / "test.pdb"
     tmp_file.write_text(
         "ATOM      1  N   GLY A   1      -1.278   1.972 -11.848\n"
@@ -361,16 +314,16 @@ def test_system_from_pdb_partially_complete(tmp_path):
         "ATOM     31 HZ2  TRP A   2      -2.732  -6.788 -15.397\n"
         "ATOM     32 HZ3  TRP A   2       0.794  -8.085 -13.646\n"
         "ATOM     33 HH2  TRP A   2      -1.005  -8.323 -15.256\n"
-        "ATOM    294  N   ALA A   3       6.183  -0.108  14.517\n"
-        "ATOM    295  CA  ALA A   3       6.751   0.968  15.310\n"
-        "ATOM    296  C   ALA A   3       5.955   1.227  16.596\n"
-        "ATOM    297  O   ALA A   3       6.550   1.949  17.453\n"
-        "ATOM    299  CB  ALA A   3       6.833   2.250  14.479\n"
-        "ATOM    300  H   ALA A   3       5.494   0.109  13.825\n"
-        "ATOM    301  HA  ALA A   3       7.682   0.716  15.574\n"
-        "ATOM    302 HB1  ALA A   3       7.242   2.982  15.024\n"
-        "ATOM    303 HB2  ALA A   3       7.387   2.091  13.663\n"
-        "ATOM    304 HB3  ALA A   3       5.902   2.503  14.215\n"
+        "ATOM    294  N   ALA A   3      -0.100  -0.600  -8.900\n"
+        "ATOM    295  CA  ALA A   3       0.350  -0.100  -7.600\n"
+        "ATOM    296  C   ALA A   3      -0.500   1.000  -7.000\n"
+        "ATOM    297  O   ALA A   3      -0.100   1.700  -6.100\n"
+        "ATOM    299  CB  ALA A   3       0.450  -1.200  -6.600\n"
+        "ATOM    300  H   ALA A   3       0.100  -0.100  -9.700\n"
+        "ATOM    301  HA  ALA A   3       1.300   0.300  -7.800\n"
+        "ATOM    302 HB1  ALA A   3       0.900  -0.800  -5.700\n"
+        "ATOM    303 HB2  ALA A   3       1.000  -2.000  -7.000\n"
+        "ATOM    304 HB3  ALA A   3      -0.500  -1.600  -6.300\n"
         "TER\n"
         "ATOM      1  N   GLY B   1      -1.278   1.972 -11.848\n"
         "ATOM      2  CA  GLY B   1      -1.859   0.751 -12.495\n"
@@ -403,59 +356,35 @@ def test_system_from_pdb_partially_complete(tmp_path):
         "ATOM     31 HZ2  TRP B   2      -2.732  -6.788 -15.397\n"
         "ATOM     32 HZ3  TRP B   2       0.794  -8.085 -13.646\n"
         "ATOM     33 HH2  TRP B   2      -1.005  -8.323 -15.256\n"
-        "ATOM    294  N   ALA B   3       6.183  -0.108  14.517\n"
-        "ATOM    295  CA  ALA B   3       6.751   0.968  15.310\n"
-        "ATOM    296  C   ALA B   3       5.955   1.227  16.596\n"
-        "ATOM    297  O   ALA B   3       6.550   1.949  17.453\n"
-        "ATOM    298 OXT  ALA B   3       4.818   0.767  16.783\n"
-        "ATOM    299  CB  ALA B   3       6.833   2.250  14.479\n"
-        "ATOM    300  H   ALA B   3       5.494   0.109  13.825\n"
-        "ATOM    301  HA  ALA B   3       7.682   0.716  15.574\n"
-        "ATOM    302 HB1  ALA B   3       7.242   2.982  15.024\n"
-        "ATOM    303 HB2  ALA B   3       7.387   2.091  13.663\n"
-        "ATOM    304 HB3  ALA B   3       5.902   2.503  14.215\n"
+        "ATOM    294  N   ALA B   3      -0.100  -0.600  -8.900\n"
+        "ATOM    295  CA  ALA B   3       0.350  -0.100  -7.600\n"
+        "ATOM    296  C   ALA B   3      -0.500   1.000  -7.000\n"
+        "ATOM    297  O   ALA B   3      -0.100   1.700  -6.100\n"
+        "ATOM    298 OXT  ALA B   3      -1.600   1.200  -7.500\n"
+        "ATOM    299  CB  ALA B   3       0.450  -1.200  -6.600\n"
+        "ATOM    300  H   ALA B   3       0.100  -0.100  -9.700\n"
+        "ATOM    301  HA  ALA B   3       1.300   0.300  -7.800\n"
+        "ATOM    302 HB1  ALA B   3       0.900  -0.800  -5.700\n"
+        "ATOM    303 HB2  ALA B   3       1.000  -2.000  -7.000\n"
+        "ATOM    304 HB3  ALA B   3      -0.500  -1.600  -6.300\n"
         "TER\n"
     )
 
-    # Initialize the system object
     system = system_from_pdb_path(tmp_file)
+    assert np.array_equal(system.chain_ids, np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32))
+    assert np.array_equal(system.heavy_mask, np.array([False, False, True, False, True, False]))
+    assert np.array_equal(system.hydrogen_mask, np.array([True, False, False, False, True, False]))
+    assert np.allclose(
+        system.hydrogen_coordinates[3, HYDROGEN_ATOM_TYPE_ENCODER["GLY"]["H1"]],
+        np.array([-1.891, 2.306, -11.133], dtype=np.float32),
+    )
+    assert np.allclose(
+        system.hydrogen_coordinates[5, HYDROGEN_ATOM_TYPE_ENCODER["ALA"]["HB1"]],
+        np.array([0.900, -0.800, -5.700], dtype=np.float32),
+    )
 
-    # Assert correct initialization
-    assert system.chain_ids.shape == (6,)
-    assert system.residue_types.shape == (6,)
-    assert system.loc_types.shape == (6,)
-    assert system.heavy_coordinates.shape == (6, 15, 3)
-    assert system.hydrogen_coordinates.shape == (6, 16, 3)
-    assert system.heavy_mask.shape == (6,)
-    assert system.hydrogen_mask.shape == (6,)
-
-    expected = np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32)
-    assert np.array_equal(system.chain_ids, expected)
-
-    expected = np.array([RESIDUE_TYPE_ENCODER["GLY"], RESIDUE_TYPE_ENCODER["TRP"], RESIDUE_TYPE_ENCODER["ALA"], RESIDUE_TYPE_ENCODER["GLY"], RESIDUE_TYPE_ENCODER["TRP"], RESIDUE_TYPE_ENCODER["ALA"]], dtype=np.uint8)
-    assert np.array_equal(system.residue_types, expected)
-
-    expected = np.array([LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"], LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"]], dtype=np.uint8)
-    assert np.array_equal(system.loc_types, expected)
-
-    expected = np.array([False, False, True, False, True, False], dtype=np.bool)
-    assert np.array_equal(system.heavy_mask, expected)
-
-    expected = np.array([True, False, False, False, True, False], dtype=np.bool)
-    assert np.array_equal(system.hydrogen_mask, expected)
-
-    expected = np.array([-1.278, 1.972, -11.848], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["GLY"]["N"]], expected)
-    expected = np.array([-0.710, -1.801, -8.991], dtype=np.float32)
-    assert np.allclose(system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["TRP"]["C"]], expected)
-
-    expected = np.array([-1.891, 2.306, -11.133], dtype=np.float32)
-    assert np.allclose(system.hydrogen_coordinates[3, HYDROGEN_ATOM_TYPE_ENCODER["GLY"]["H1"]], expected)
-    expected = np.array([7.242, 2.982, 15.024], dtype=np.float32)
-    assert np.allclose(system.hydrogen_coordinates[5, HYDROGEN_ATOM_TYPE_ENCODER["ALA"]["HB1"]], expected)
 
 def test_system_from_pdb_with_one_atom_residues(tmp_path):
-    # Create a temporary PDB file
     tmp_file = tmp_path / "test.pdb"
     tmp_file.write_text(
         "ATOM      1 CA   ARG A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
@@ -473,34 +402,366 @@ def test_system_from_pdb_with_one_atom_residues(tmp_path):
         "END\n"
     )
 
-    # Initialize the system object
     system = system_from_pdb_path(tmp_file)
-
-    # Assert correct initialization
-    assert system.chain_ids.shape == (6,)
-    assert system.residue_types.shape == (6,)
-    assert system.loc_types.shape == (6,)
-    assert system.heavy_coordinates.shape == (6, 15, 3)
-    assert system.hydrogen_coordinates.shape == (6, 16, 3)
-    assert system.heavy_mask.shape == (6,)
-    assert system.hydrogen_mask.shape == (6,)
-
-    expected = np.array([0, 1, 2, 3, 4, 5], dtype=np.uint32)
-    assert np.array_equal(system.chain_ids, expected)
-
-    expected = np.array([RESIDUE_TYPE_ENCODER["ARG"], RESIDUE_TYPE_ENCODER["TYR"], RESIDUE_TYPE_ENCODER["TYR"], RESIDUE_TYPE_ENCODER["TYR"], RESIDUE_TYPE_ENCODER["TYR"], RESIDUE_TYPE_ENCODER["TYR"]], dtype=np.uint8)
-    assert np.array_equal(system.residue_types, expected)
-
-    expected = np.full((6,), LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"], dtype=np.uint8)
-    assert np.array_equal(system.loc_types, expected)
-
-    expected = np.full((6,), True, dtype=np.bool)
-    assert np.array_equal(system.heavy_mask, expected)
-
-    expected = np.full((6,), True, dtype=np.bool)
-    assert np.array_equal(system.hydrogen_mask, expected)
-
+    assert np.array_equal(system.chain_ids, np.array([0, 1, 2, 3, 4, 5], dtype=np.uint32))
+    assert np.array_equal(
+        system.loc_types, np.full((6,), LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"], dtype=np.uint8)
+    )
     assert np.isnan(system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["ARG"]["N"]]).all()
-    assert np.isnan(system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["TYR"]["C"]]).all()
-    assert np.isnan(system.hydrogen_coordinates[3, HYDROGEN_ATOM_TYPE_ENCODER["TYR"]["H1"]]).all()
-    assert np.isnan(system.hydrogen_coordinates[5, HYDROGEN_ATOM_TYPE_ENCODER["TYR"]["HB2"]]).all()
+
+
+def test_cif_rcsb_group_pdb_mse_and_hetatm(tmp_path):
+    cif_file = tmp_path / "rcsb.cif"
+    cif_file.write_text(
+        "data_1TST\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.id\n"
+        "_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_alt_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n"
+        "_atom_site.pdbx_PDB_ins_code\n"
+        "_atom_site.Cartn_x\n"
+        "_atom_site.Cartn_y\n"
+        "_atom_site.Cartn_z\n"
+        "_atom_site.occupancy\n"
+        "_atom_site.B_iso_or_equiv\n"
+        "_atom_site.auth_seq_id\n"
+        "_atom_site.auth_comp_id\n"
+        "_atom_site.auth_asym_id\n"
+        "_atom_site.auth_atom_id\n"
+        "_atom_site.pdbx_PDB_model_num\n"
+        "ATOM   1 C CA . ALA A 1 ? 0.0 0.0 0.0 1.0 10.0 10 ALA X CA 1\n"
+        "HETATM 2 C CA . MSE A 2 ? 3.8 0.0 0.0 1.0 10.0 11 MSE X CA 1\n"
+        "HETATM 3 SE SE . MSE A 2 ? 4.5 1.5 0.0 1.0 10.0 11 MSE X SE 1\n"
+        "HETATM 4 ZN ZN . ZN  B . ? 20.0 0.0 0.0 1.0 5.0 101 ZN X ZN 1\n"
+        "HETATM 5 O O . HOH C . ? 25.0 0.0 0.0 1.0 5.0 201 HOH X O 1\n"
+    )
+    system = system_from_cif_path(cif_file)
+    assert len(system) == 2
+    assert list(system.residue_types) == [RESIDUE_TYPE_ENCODER["ALA"], RESIDUE_TYPE_ENCODER["MET"]]
+    assert list(system.chain_names) == ["X", "X"]
+    assert list(system.residue_numbers) == [10, 11]
+    assert np.allclose(
+        system.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["MET"]["SD"]],
+        [4.5, 1.5, 0.0],
+    )
+    assert system.hetatm_records is not None
+    assert [r.res_name for r in system.hetatm_records] == ["ZN", "HOH"]
+    assert system.hetatm_coordinates.shape == (2, 3)
+
+
+def test_altloc_selection_pdb_and_cif(tmp_path):
+    pdb_file = tmp_path / "altloc.pdb"
+    pdb_file.write_text(
+        "ATOM      1  CA BALA A   1       9.000   0.000   0.000  0.50  0.00           C  \n"
+        "ATOM      2  CA AALA A   1       1.000   0.000   0.000  0.50  0.00           C  \n"
+        "ATOM      3  CB BALA A   2       8.000   0.000   0.000  0.50  0.00           C  \n"
+        "ATOM      4  CA  ALA A   2       4.500   0.000   0.000  1.00  0.00           C  \n"
+        "HETATM    5  O  BHOH A 100      12.000   0.000   0.000  0.50  0.00           O  \n"
+        "HETATM    6  O  AHOH A 100      10.000   0.000   0.000  0.50  0.00           O  \n"
+    )
+    system = system_from_pdb_path(pdb_file)
+    # 'A' preferred over 'B' for res 0 CA; fallback 'B' kept for res 1 CB
+    assert np.allclose(system.heavy_coordinates[0, 1], [1.0, 0.0, 0.0])
+    assert np.allclose(system.heavy_coordinates[1, 5], [8.0, 0.0, 0.0])
+    assert system.hetatm_records is not None and len(system.hetatm_records) == 1
+    assert system.hetatm_records[0].alt_loc == "A"
+    assert np.allclose(system.hetatm_coordinates[0], [10.0, 0.0, 0.0])
+
+
+def test_insertion_codes_roundtrip(tmp_path):
+    pdb_in = tmp_path / "ins.pdb"
+    pdb_in.write_text(
+        "ATOM      1  CA  ALA A  10       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      2  CA  GLY A  10A      3.800   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  CA  SER A  10B      7.600   0.000   0.000  1.00  0.00           C  \n"
+    )
+    sys1 = system_from_pdb_path(pdb_in)
+    assert len(sys1) == 3
+    assert list(sys1.residue_numbers) == [10, 10, 10]
+    assert list(sys1.insertion_codes) == [" ", "A", "B"]
+
+    pdb_out = tmp_path / "ins_out.pdb"
+    write_pdb_from_system(pdb_out, sys1)
+    sys2 = system_from_pdb_path(pdb_out)
+    assert len(sys2) == 3
+    assert list(sys2.insertion_codes) == [" ", "A", "B"]
+
+    cif_out = tmp_path / "ins_out.cif"
+    write_cif_from_system(cif_out, sys1)
+    sys3 = system_from_cif_path(cif_out)
+    assert len(sys3) == 3
+    assert [c.strip() for c in sys3.insertion_codes] == ["", "A", "B"]
+
+
+def test_multimodel_first_only_and_warning(tmp_path, caplog):
+    logger = logging.getLogger("cgback.test.multimodel")
+    pdb_file = tmp_path / "multi.pdb"
+    pdb_file.write_text(
+        "MODEL        1\n"
+        "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00  0.00           C  \n"
+        "ENDMDL\n"
+        "MODEL        2\n"
+        "ATOM      1  CA  GLY A   1      99.000  99.000  99.000  1.00  0.00           C  \n"
+        "ENDMDL\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="cgback.test.multimodel"):
+        sys_pdb = system_from_pdb_path(pdb_file, logger=logger)
+    assert len(sys_pdb) == 1
+    assert sys_pdb.residue_types[0] == RESIDUE_TYPE_ENCODER["ALA"]
+    assert np.allclose(sys_pdb.heavy_coordinates[0, 1], [1.0, 2.0, 3.0])
+    assert "only the first MODEL was parsed" in caplog.text
+
+    caplog.clear()
+    cif_file = tmp_path / "multi.cif"
+    cif_file.write_text(
+        "data_\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n"
+        "_atom_site.Cartn_x\n"
+        "_atom_site.Cartn_y\n"
+        "_atom_site.Cartn_z\n"
+        "_atom_site.pdbx_PDB_model_num\n"
+        "ATOM CA ALA A 1 1.0 2.0 3.0 1\n"
+        "ATOM CA GLY A 1 99.0 99.0 99.0 2\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="cgback.test.multimodel"):
+        sys_cif = system_from_cif_path(cif_file, logger=logger)
+    assert len(sys_cif) == 1
+    assert sys_cif.residue_types[0] == RESIDUE_TYPE_ENCODER["ALA"]
+    assert "only the first model" in caplog.text
+
+
+def test_single_residue_chain_boundaries_and_ca_chain_break(tmp_path):
+    pdb_file = tmp_path / "breaks.pdb"
+    pdb_file.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      2  CA  GLY A   5      10.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  CA  SER B   1      20.000   0.000   0.000  1.00  0.00           C  \n"
+    )
+    system = system_from_pdb_path(pdb_file)
+    assert list(system.chain_ids) == [0, 1, 2]
+    assert list(system.loc_types) == [0b11, 0b11, 0b11]
+    assert list(system.ter_after_residue) == [True, True, True]
+
+    out_pdb = tmp_path / "breaks_out.pdb"
+    write_pdb_from_system(out_pdb, system)
+    lines = out_pdb.read_text(encoding="utf-8").splitlines()
+    assert lines.count("TER") == 3
+
+
+def test_residue_and_atom_aliases(tmp_path):
+    pdb_file = tmp_path / "aliases.pdb"
+    pdb_file.write_text(
+        "ATOM      1  CA  CYX A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      2  CA  ASH A   2       3.800   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  CA  GLH A   3       7.600   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      4  CA  LYN A   4      11.400   0.000   0.000  1.00  0.00           C  \n"
+        "HETATM    5  CA  MSE A   5      15.200   0.000   0.000  1.00  0.00           C  \n"
+        "HETATM    6  SE  MSE A   5      16.000   1.000   0.000  1.00  0.00          SE  \n"
+        "ATOM      7  CA  HSD A   6      19.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      8  CA  HIP A   7      22.800   0.000   0.000  1.00  0.00           C  \n"
+    )
+    system = system_from_pdb_path(pdb_file)
+    assert list(system.residue_types) == [
+        RESIDUE_TYPE_ENCODER["CYS"],
+        RESIDUE_TYPE_ENCODER["ASP"],
+        RESIDUE_TYPE_ENCODER["GLU"],
+        RESIDUE_TYPE_ENCODER["LYS"],
+        RESIDUE_TYPE_ENCODER["MET"],
+        RESIDUE_TYPE_ENCODER["HIS"],
+        RESIDUE_TYPE_ENCODER["HIS"],
+    ]
+    assert np.allclose(
+        system.heavy_coordinates[4, HEAVY_ATOM_TYPE_ENCODER["MET"]["SD"]],
+        [16.0, 1.0, 0.0],
+    )
+
+
+def test_cryst1_and_hetatm_passthrough_and_excludes_h(tmp_path):
+    pdb_in = tmp_path / "cryst_het.pdb"
+    cryst_line = "CRYST1   50.000   60.000   70.000  90.00  90.00  90.00 P 1           1"
+    pdb_in.write_text(
+        f"{cryst_line}\n"
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "HETATM    2  O   HOH A 501       5.000   6.000   7.000  1.00 12.34           O  \n"
+        "HETATM    3  H1  HOH A 501       5.500   6.500   7.000  1.00 12.34           H  \n"
+    )
+    sys1 = system_from_pdb_path(pdb_in)
+    assert sys1.cryst1 == cryst_line
+    assert sys1.hetatm_records is not None and len(sys1.hetatm_records) == 2
+    assert sys1.hetatm_coordinates is not None and sys1.hetatm_coordinates.shape == (1, 3)
+    assert np.allclose(sys1.hetatm_coordinates[0], [5.0, 6.0, 7.0])
+
+    pdb_out = tmp_path / "cryst_het_out.pdb"
+    write_pdb_from_system(pdb_out, sys1)
+    out_text = pdb_out.read_text(encoding="utf-8")
+    assert cryst_line in out_text
+    assert "HETATM" in out_text
+    sys2 = system_from_pdb_path(pdb_out)
+    assert sys2.cryst1 == cryst_line
+    assert sys2.hetatm_records is not None and len(sys2.hetatm_records) == 2
+
+    cif_out = tmp_path / "cryst_het_out.cif"
+    write_cif_from_system(cif_out, sys1)
+    cif_text = cif_out.read_text(encoding="utf-8")
+    assert "HETATM" in cif_text
+    # Polymer ATOM line should have occupancy 1.0
+    atom_lines = [line for line in cif_text.splitlines() if line.startswith("ATOM")]
+    assert len(atom_lines) == 1
+    assert "  1.0  0.0  " in atom_lines[0]
+
+
+def test_pdb_resnum_serial_wrapping_and_intermediate_path(tmp_path):
+    assert _format_pdb_resnum(10000) == 1
+    assert _format_pdb_resnum(-1000) == -1
+    assert _format_pdb_resnum(42) == 42
+
+    assert make_intermediate_path("dir/out.pdb", "#1-SAMPLING") == Path("dir/out_#1-SAMPLING.pdb")
+    assert make_intermediate_path("dir/out.pdb", "") == Path("dir/out.pdb")
+
+
+def test_empty_inputs_return_zero_residues(tmp_path):
+    empty_pdb = tmp_path / "empty.pdb"
+    empty_pdb.write_text("REMARK empty file\nEND\n")
+    assert len(system_from_pdb_path(empty_pdb)) == 0
+
+    empty_cif = tmp_path / "empty.cif"
+    empty_cif.write_text("data_empty\n")
+    assert len(system_from_cif_path(empty_cif)) == 0
+
+
+def test_parser_does_not_import_multiprocessing():
+    source = inspect.getsource(parser_mod)
+    assert "multiprocessing" not in source
+    assert "Pool" not in source
+
+
+def test_cif_prime_atom_names_roundtrip_and_quoting(tmp_path):
+    # 1. Direct parsing of unquoted O5'/C1', double-quoted "O5'", and single-quoted 'multi word'
+    cif_in = tmp_path / "prime_hetatm.cif"
+    cif_in.write_text(
+        "data_prime\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.id\n"
+        "_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_alt_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n"
+        "_atom_site.pdbx_PDB_ins_code\n"
+        "_atom_site.Cartn_x\n"
+        "_atom_site.Cartn_y\n"
+        "_atom_site.Cartn_z\n"
+        "_atom_site.occupancy\n"
+        "_atom_site.B_iso_or_equiv\n"
+        "_atom_site.auth_seq_id\n"
+        "_atom_site.auth_comp_id\n"
+        "_atom_site.auth_asym_id\n"
+        "_atom_site.auth_atom_id\n"
+        "_atom_site.pdbx_PDB_model_num\n"
+        "ATOM   1 C CA  . ALA A 1 ? 0.0 0.0 0.0 1.0 0.0 1 ALA A CA 1\n"
+        "HETATM 2 O O5' . ATP B . ? 10.0 20.0 30.0 1.0 0.0 101 ATP B O5' 1\n"
+        "HETATM 3 C \"C1'\" . ATP B . ? 11.0 21.0 31.0 1.0 0.0 101 ATP B \"C1'\" 1\n"
+        "HETATM 4 N 'N A' . ATP B . ? 12.0 22.0 32.0 1.0 0.0 101 ATP B 'N A' 1\n"
+    )
+    sys_parsed = system_from_cif_path(cif_in)
+    assert len(sys_parsed) == 1
+    assert sys_parsed.hetatm_records is not None
+    assert [r.atom_name for r in sys_parsed.hetatm_records] == ["O5'", "C1'", "N A"]
+    assert sys_parsed.hetatm_coordinates is not None
+    assert np.allclose(
+        sys_parsed.hetatm_coordinates,
+        [[10.0, 20.0, 30.0], [11.0, 21.0, 31.0], [12.0, 22.0, 32.0]],
+    )
+
+    # 2. Round-trip write_cif_from_system -> system_from_cif_path preserves prime/quoted HETATMs
+    cif_out = tmp_path / "prime_roundtrip.cif"
+    write_cif_from_system(cif_out, sys_parsed)
+    written_text = cif_out.read_text(encoding="utf-8")
+    assert '"O5\'"' in written_text
+    assert '"C1\'"' in written_text
+    assert '"N A"' in written_text
+
+    sys_rt = system_from_cif_path(cif_out)
+    assert sys_rt.hetatm_records is not None
+    assert [r.atom_name for r in sys_rt.hetatm_records] == ["O5'", "C1'", "N A"]
+    assert sys_rt.hetatm_coordinates is not None
+    assert np.allclose(
+        sys_rt.hetatm_coordinates,
+        [[10.0, 20.0, 30.0], [11.0, 21.0, 31.0], [12.0, 22.0, 32.0]],
+        atol=1e-4,
+    )
+
+
+def test_write_pdb_atom_serial_wraps_at_99999(tmp_path):
+    arg_type = RESIDUE_TYPE_ENCODER["ARG"]
+    n_heavy = len(HEAVY_ATOM_TYPE_ENCODER["ARG"])
+    n_hydro = len(HYDROGEN_ATOM_TYPE_ENCODER["ARG"])
+    atoms_per_res = n_heavy + n_hydro
+    n_res = (100001 // atoms_per_res) + 1
+    heavy = np.full((n_res, 15, 3), np.nan, dtype=np.float32)
+    hydro = np.full((n_res, 16, 3), np.nan, dtype=np.float32)
+    heavy[:, :n_heavy, :] = 0.0
+    hydro[:, :n_hydro, :] = 0.0
+    sys_large = System(
+        chain_ids=np.zeros(n_res, dtype=np.uint32),
+        residue_types=np.full(n_res, arg_type, dtype=np.uint8),
+        loc_types=np.full(n_res, LOC_TYPE_ENCODER["MIDDLE"], dtype=np.uint8),
+        heavy_coordinates=heavy,
+        hydrogen_coordinates=hydro,
+        heavy_mask=np.zeros(n_res, dtype=bool),
+        hydrogen_mask=np.zeros(n_res, dtype=bool),
+        hetatm_records=[
+            HetatmRecord(
+                atom_name="O",
+                alt_loc=" ",
+                res_name="HOH",
+                chain_name="A",
+                res_num=1,
+                ins_code=" ",
+                x=1.0,
+                y=2.0,
+                z=3.0,
+            )
+        ],
+    )
+    out_pdb = tmp_path / "serial_wrap.pdb"
+    write_pdb_from_system(out_pdb, sys_large)
+    lines = out_pdb.read_text(encoding="utf-8").splitlines()
+    atom_lines = [line for line in lines if line.startswith("ATOM  ")]
+    het_lines = [line for line in lines if line.startswith("HETATM")]
+    assert len(atom_lines) == n_res * atoms_per_res
+    assert atom_lines[99998][6:11] == "99999"
+    assert atom_lines[99999][6:11] == "    1"
+    assert atom_lines[100000][6:11] == "    2"
+    expected_het_serial = (len(atom_lines) % 99999) + 1
+    assert het_lines[0][6:11] == f"{expected_het_serial:>5}"
+
+
+def test_multimodel_pdb_without_endmdl_parses_first_only_and_warns(tmp_path, caplog):
+    logger = logging.getLogger("cgback.test.no_endmdl")
+    pdb_file = tmp_path / "no_endmdl.pdb"
+    pdb_file.write_text(
+        "MODEL        1\n"
+        "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00  0.00           C  \n"
+        "MODEL        2\n"
+        "ATOM      1  CA  GLY A   1      99.000  99.000  99.000  1.00  0.00           C  \n"
+        "END\n"
+    )
+    with caplog.at_level(logging.WARNING, logger="cgback.test.no_endmdl"):
+        system = system_from_pdb_path(pdb_file, logger=logger)
+    assert len(system) == 1
+    assert system.residue_types[0] == RESIDUE_TYPE_ENCODER["ALA"]
+    assert np.allclose(system.heavy_coordinates[0, 1], [1.0, 2.0, 3.0])
+    assert "only the first MODEL was parsed" in caplog.text

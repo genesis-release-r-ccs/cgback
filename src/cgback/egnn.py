@@ -41,8 +41,7 @@ class InvariantUpdateLayer(Module):
         msg: Tensor = self.message_layer(hi, hj, d2)
 
         # Step 3: aggregate the message
-        idx = ei.unsqueeze(-1).expand(msg.shape)
-        agg = torch.scatter_add(torch.zeros_like(h), 0, idx, msg)
+        agg = torch.zeros_like(h).index_add_(0, ei, msg)
 
         # Step 4: apply last sequential layer
         new_h = torch.cat((h, agg), dim=-1)
@@ -74,8 +73,7 @@ class EquivariantUpdateLayer(Module):
         msg = dx * self.phi(msg)
 
         # Step 3: aggregate the message
-        idx = ei.unsqueeze(-1).expand(msg.shape)
-        agg = torch.scatter_add(torch.zeros_like(x), 0, idx, msg)
+        agg = torch.zeros_like(x).index_add_(0, ei, msg)
 
         # Step 4: add residual connection
         new_x = x + agg
@@ -126,7 +124,8 @@ class EGCL(Module):
 class EGNN(Module):
     def __init__(self, dim_features: int, num_layers: int) -> None:
         super().__init__()
-        if num_layers < 1: raise ValueError("num_layers must be greater than 0")
+        if num_layers < 1:
+            raise ValueError("num_layers must be greater than 0")
         layers = [EGCL(dim_features) for _ in range(num_layers - 1)]
         layers.append(EGCL(dim_features, invariant_update=False))
         self.layers = ModuleList(layers)
@@ -169,8 +168,7 @@ class CompleteLocalFrameEquivariantUpdateLayer(Module):
         msg = u1 * self.phi_u1(msg) + u2 * self.phi_u2(msg) + u3 * self.phi_u3(msg)
 
         # Step 3: aggregate the message
-        idx = ei.unsqueeze(-1).expand(msg.shape)
-        agg = torch.scatter_add(torch.zeros_like(x), 0, idx, msg)
+        agg = torch.zeros_like(x).index_add_(0, ei, msg)
 
         # Step 4: add residual connection
         new_x = x + agg
@@ -223,15 +221,27 @@ class CompleteLocalFrameEGCL(Module):
 
 
 class CompleteLocalFrameEGNN(Module):
+    """Equivariant GNN using per-edge complete local frames (u1, u2, u3).
+
+    Coordinates are intentionally centered by the batch-level mean
+    ``m = torch.mean(x, dim=0, keepdim=True)`` in :meth:`forward` rather than
+    per-graph means. Because ``u2 = cross(xi, xj)`` in
+    ``CompleteLocalFrameEGCL`` depends on centered positions, changing this to
+    per-graph centering would break 100% weight fidelity with the trained
+    CGBack ``S``/``M``/``L`` checkpoints.
+    """
+
     def __init__(self, dim_features: int, num_layers: int) -> None:
         super().__init__()
-        if num_layers < 1: raise ValueError("num_layers must be greater than 0")
+        if num_layers < 1:
+            raise ValueError("num_layers must be greater than 0")
         layers = [CompleteLocalFrameEGCL(dim_features) for _ in range(num_layers - 1)]
         layers.append(CompleteLocalFrameEGCL(dim_features, invariant_update=False))
         self.layers = ModuleList(layers)
 
     def forward(self, h: Tensor, x: Tensor, e: Tensor) -> tuple[Tensor, Tensor]:
-        # Remove center
+        # Remove batch-level center (intentionally kept for 100% checkpoint fidelity;
+        # do NOT replace with per-graph centering without retraining weights)
         m = torch.mean(x, dim=0, keepdim=True)
         c = x - m
         # Forward pass

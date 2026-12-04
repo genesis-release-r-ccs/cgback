@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.10
+        run: uv python install 3.10
+
+      - name: Install dependencies
+        run: uv sync --dev
+
+      - name: Lint with ruff
+        run: uvx ruff check src/ tests/
+
+      - name: Run pytest
+        run: uv run pytest
+
+      - name: Build wheel and sdist
+        run: uv build
+
+      - name: Verify packaged checkpoints and clean wheel contents
+        run: |
+          uv run python -c "
+          import glob, tarfile, zipfile
+          expected = {
+              'protein-carbon-alpha-cutoff-008-steps-020-layers-002-hidden-128.pt',
+              'protein-carbon-alpha-cutoff-008-steps-020-layers-003-hidden-128.pt',
+              'protein-carbon-alpha-cutoff-008-steps-020-layers-004-hidden-128.pt',
+          }
+          wheels = glob.glob('dist/*.whl')
+          sdists = glob.glob('dist/*.tar.gz')
+          assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          wheel_ckpts = {n.rsplit('/', 1)[-1] for n in names if '/checkpoints/' in n and n.endswith('.pt')}
+          assert wheel_ckpts == expected, wheel_ckpts
+          assert not any('.agents/' in n or n.startswith('tests/') for n in names), names
+          with tarfile.open(sdists[0], 'r:gz') as tf:
+              tnames = tf.getnames()
+          sdist_ckpts = {n.rsplit('/', 1)[-1] for n in tnames if '/checkpoints/' in n and n.endswith('.pt')}
+          assert sdist_ckpts == expected, sdist_ckpts
+          "

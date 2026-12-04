@@ -1,13 +1,31 @@
-import pytest
-import numpy as np
-from cgback.parser import system_from_pdb_path
 from pathlib import Path
-from cgback.penetration import find_residues_with_rings, build_ring_neighbor_list, initialize_ring_descriptors, find_penetration, find_penetrations
+
+import numpy as np
+import pytest
+
+from cgback.parser import (
+    BACKBONE_ATOM_TYPE_ENCODER,
+    HEAVY_ATOM_TYPE_ENCODER,
+    LOC_TYPE_ENCODER,
+    RESIDUE_TYPE_ENCODER,
+    system_from_pdb_path,
+)
+from cgback.penetration import (
+    RESIDUE_RING_GROUP,
+    bond_inside_ring,
+    build_ring_neighbor_list,
+    find_penetration,
+    find_penetrations,
+    find_residues_with_rings,
+    initialize_ring_descriptors,
+    update_penetrations,
+    update_ring_descriptors,
+)
+from cgback.system import System
 
 
 @pytest.fixture
 def system(tmp_path):
-    # Create a temporary PDB file
     tmp_file = tmp_path / "test.pdb"
     tmp_file.write_text(
         "ATOM      1  N   SER A   1       0.000   0.000   0.000  1.00  0.00           N  \n"
@@ -34,25 +52,18 @@ def system(tmp_path):
         "ATOM      7  CA  PRO B   2       0.000   0.000   0.000  1.00  0.00           C  \n"
         "ATOM      8  C   PRO B   2       0.000   0.000   0.000  1.00  0.00           C  \n"
         "ATOM      9  O   PRO B   2       0.000   0.000   0.000  1.00  0.00           O  \n"
-        "ATOM     10  H   PRO B   2       0.000   0.000   0.000  1.00  0.00           H  \n"
-        "ATOM     11  HD3 PRO B   2       0.000   0.000   0.000  1.00  0.00           H  \n"
-        "ATOM     12  N   CYS B   3       0.000   0.000   0.000  1.00  0.00           N  \n"
-        "ATOM     13  CA  CYS B   3       0.000   0.000   0.000  1.00  0.00           C  \n"
-        "ATOM     14  C   CYS B   3       0.000   0.000   0.000  1.00  0.00           C  \n"
-        "ATOM     15  O   CYS B   3       0.000   0.000   0.000  1.00  0.00           O  \n"
-        "ATOM     16  H   CYS B   3       0.000   0.000   0.000  1.00  0.00           H  \n"
+        "ATOM     10  HD3 PRO B   2       0.000   0.000   0.000  1.00  0.00           H  \n"
+        "ATOM     11  N   CYS B   3       0.000   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM     12  CA  CYS B   3       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     13  C   CYS B   3       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM     14  O   CYS B   3       0.000   0.000   0.000  1.00  0.00           O  \n"
+        "ATOM     15  H   CYS B   3       0.000   0.000   0.000  1.00  0.00           H  \n"
     )
-
-    # Initialize the system object
-    system = system_from_pdb_path(tmp_file)
-
-    return system
+    return system_from_pdb_path(tmp_file)
 
 
 def test_find_residues_with_rings(system):
-    # Find residues with rings
     indexes = find_residues_with_rings(system)
-
     assert np.array_equal(indexes, np.array([2, 4], dtype=np.uint64))
 
 
@@ -69,3 +80,235 @@ def test_find_penetrations_matches_pairwise_find_penetration():
     ]
 
     assert find_penetrations(system, ring_descriptors, neighbor_list) == expected == [(6, 9)]
+
+
+def _make_phe_ring_coords(center=(0.0, 0.0, 0.0), radius=1.4):
+    cx, cy, cz = center
+    angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+    return np.array(
+        [[cx + radius * np.cos(a), cy + radius * np.sin(a), cz] for a in angles],
+        dtype=np.float32,
+    )
+
+
+def _blank_system(res_names: list[str], chain_ids: list[int] | None = None) -> System:
+    n = len(res_names)
+    return System(
+        chain_ids=np.array(chain_ids if chain_ids is not None else [0] * n, dtype=np.uint32),
+        residue_types=np.array([RESIDUE_TYPE_ENCODER[r] for r in res_names], dtype=np.uint8),
+        loc_types=np.full(n, LOC_TYPE_ENCODER["MIDDLE"], dtype=np.uint8),
+        heavy_coordinates=np.full((n, 15, 3), np.nan, dtype=np.float32),
+        hydrogen_coordinates=np.full((n, 16, 3), np.nan, dtype=np.float32),
+        heavy_mask=np.zeros(n, dtype=bool),
+        hydrogen_mask=np.zeros(n, dtype=bool),
+    )
+
+
+@pytest.mark.parametrize(("res_name", "atom_b"), [("GLN", "NE2"), ("GLU", "OE2")])
+def test_gln_and_glu_sidechain_bond_penetration(res_name, atom_b):
+    system = _blank_system(["PHE", res_name])
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    system.heavy_coordinates[:, ca] = [[0.0, 0.0, 0.0], [3.8, 0.0, 0.0]]
+
+    ring_atoms = ["CG", "CD1", "CE1", "CZ", "CE2", "CD2"]
+    ring_coords = _make_phe_ring_coords()
+    for name, coord in zip(ring_atoms, ring_coords):
+        system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
+
+    enc = HEAVY_ATOM_TYPE_ENCODER[res_name]
+    system.heavy_coordinates[1, enc["CD"]] = [0.0, 0.0, -1.0]
+    system.heavy_coordinates[1, enc[atom_b]] = [0.0, 0.0, 1.0]
+
+    ring_idxs = find_residues_with_rings(system)
+    nl = build_ring_neighbor_list(system, ring_idxs)
+    rds = initialize_ring_descriptors(system, ring_idxs)
+
+    assert find_penetration(system, rds[0], nl) == (0, 1)
+    assert find_penetrations(system, rds, nl) == [(0, 1)]
+
+
+def test_inter_residue_peptide_bond_penetration_and_chain_guards():
+    # Res 0: PHE ring at origin; Res 1..2: ALA-ALA whose C[1]-N[2] pierces the ring
+    system = _blank_system(["PHE", "ALA", "ALA"], chain_ids=[0, 1, 1])
+    system.loc_types[:] = [
+        LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"],
+        LOC_TYPE_ENCODER["NTER"],
+        LOC_TYPE_ENCODER["CTER"],
+    ]
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
+    system.heavy_coordinates[:, ca] = [[0.0, 0.0, 0.0], [3.5, 0.0, 0.0], [7.0, 0.0, 0.0]]
+
+    for name, coord in zip(["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords()):
+        system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
+
+    system.heavy_coordinates[1, c_slot] = [0.0, 0.0, -1.0]
+    system.heavy_coordinates[2, n_slot] = [0.0, 0.0, 1.0]
+
+    ring_idxs = find_residues_with_rings(system)
+    nl = build_ring_neighbor_list(system, ring_idxs)
+    rds = initialize_ring_descriptors(system, ring_idxs)
+    pens = find_penetrations(system, rds, nl)
+    assert len(pens) == 1 and pens[0][0] == 0 and pens[0][1] in (1, 2)
+
+    # Across a chain break (different chain_ids) -> NO peptide bond penetration
+    system.chain_ids[2] = 2
+    assert find_penetrations(system, rds, nl) == []
+
+    # Same chain_id but CTER on res 1 -> NO peptide bond penetration
+    system.chain_ids[2] = 1
+    system.loc_types[1] = LOC_TYPE_ENCODER["CTER"]
+    assert find_penetrations(system, rds, nl) == []
+
+
+def test_explicit_cyclic_ring_vertex_order_not_sorted():
+    # TRP 6-ring: CE2(9), CZ2(10), CH2(11), CZ3(12), CE3(13), CD2(14) — wait:
+    # PHE CG(6), CD1(7), CE1(8), CZ(9), CE2(10), CD2(11) — CD2(11) is adjacent to CG(6),
+    # whereas sorted would put CE2(10) between CZ(9) and CD2(11) OK, EXCEPT look at PRO or HIS:
+    # Actually test non-monotone vertex indices: e.g. TRP 5-ring is [6, 7, 8, 9, 14] and
+    # PRO is [0, 1, 5, 6, 7], and check hexagon vertex order in bond_inside_ring:
+    # If vertices are placed in cyclic polygon order (0, 2, 4, 1, 3, 5 indices scrambled),
+    # sorted index order creates a self-intersecting bowtie whose total angle != 2*pi!
+    assert RESIDUE_RING_GROUP["PHE"][0].tolist() == [6, 7, 8, 9, 10, 11]
+    # TYR has OH at slot 10, so ring is CG(6)-CD1(7)-CE1(8)-CZ(9)-CE2(11)-CD2(12)
+    assert RESIDUE_RING_GROUP["TYR"][0].tolist() == [6, 7, 8, 9, 11, 12]
+    assert RESIDUE_RING_GROUP["HIS"][0].tolist() == [6, 7, 8, 9, 10]
+    assert RESIDUE_RING_GROUP["PRO"][0].tolist() == [0, 1, 5, 6, 7]
+    assert [g.tolist() for g in RESIDUE_RING_GROUP["TRP"]] == [
+        [6, 7, 8, 9, 14],
+        [9, 10, 11, 12, 13, 14],
+    ]
+
+    # Pentagon in cyclic order vs scrambled order
+    angles = np.linspace(0.0, 2.0 * np.pi, 5, endpoint=False)
+    pentagon = np.stack([np.cos(angles), np.sin(angles), np.zeros(5)], axis=1)
+    assert bond_inside_ring(np.zeros(3), pentagon) is True
+    # Star/non-cyclic permutation [0, 2, 4, 1, 3] has winding 4*pi != 2*pi
+    assert bond_inside_ring(np.zeros(3), pentagon[[0, 2, 4, 1, 3]]) is False
+
+
+def test_incremental_find_penetrations_and_update_penetrations():
+    system = _blank_system(["PHE", "ALA", "ALA"])
+    system.loc_types[:] = [
+        LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"],
+        LOC_TYPE_ENCODER["NTER"],
+        LOC_TYPE_ENCODER["CTER"],
+    ]
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
+    system.heavy_coordinates[:, ca] = [[0.0, 0.0, 0.0], [3.5, 0.0, 0.0], [7.0, 0.0, 0.0]]
+    for name, coord in zip(["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords()):
+        system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
+
+    # Initially no penetration
+    ring_idxs = find_residues_with_rings(system)
+    nl = build_ring_neighbor_list(system, ring_idxs)
+    rds = initialize_ring_descriptors(system, ring_idxs)
+    pens0 = find_penetrations(system, rds, nl)
+    assert pens0 == []
+
+    # Move C[1] and N[2] so peptide bond C[1]-N[2] pierces PHE[0]
+    system.heavy_coordinates[1, c_slot] = [0.0, 0.0, -1.0]
+    system.heavy_coordinates[2, n_slot] = [0.0, 0.0, 1.0]
+    # Moving residue 2 affects ring 0 via neighbor 1/2
+    assert find_penetrations(system, rds, nl, residue_indexes=[2]) == find_penetrations(system, rds, nl)
+    pens1 = update_penetrations(system, rds, nl, pens0, [2])
+    assert pens1 == find_penetrations(system, rds, nl)
+    assert len(pens1) == 1
+
+    # Move PHE[0] ring away -> penetration clears via update_ring_descriptors + update_penetrations
+    for name, coord in zip(
+        ["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords(center=(0.0, 10.0, 0.0))
+    ):
+        system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
+    update_ring_descriptors(system, rds, residue_indexes=[0])
+    pens2 = update_penetrations(system, rds, nl, pens1, [0])
+    assert pens2 == find_penetrations(system, rds, nl) == []
+
+
+def test_trp_two_ring_incremental_update_penetrations():
+    # Res 0: TRP with 2 RingDescriptors (descriptor 0 = 5-ring, descriptor 1 = 6-ring)
+    # Res 1 & Res 2: ALA residues whose C-O bonds can pierce 5-ring or 6-ring
+    system = _blank_system(["TRP", "ALA", "ALA"], chain_ids=[0, 1, 2])
+    system.loc_types[:] = LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"]
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    o_slot = BACKBONE_ATOM_TYPE_ENCODER["O"]
+    system.heavy_coordinates[:, ca] = [[0.0, 0.0, 0.0], [1.0, 0.0, 2.0], [3.5, 0.0, 2.0]]
+
+    trp = HEAVY_ATOM_TYPE_ENCODER["TRP"]
+    # Planar fused indole in z=0: 5-ring centered near (0, 0, 0), 6-ring centered near (2.2, 0, 0)
+    trp_coords = {
+        "CG": [-0.8, 0.7, 0.0],
+        "CD1": [-1.2, -0.6, 0.0],
+        "NE1": [0.0, -1.3, 0.0],
+        "CE2": [1.0, -0.5, 0.0],
+        "CD2": [0.6, 0.8, 0.0],
+        "CZ2": [2.4, -1.0, 0.0],
+        "CH2": [3.4, 0.0, 0.0],
+        "CZ3": [3.0, 1.3, 0.0],
+        "CE3": [1.7, 1.6, 0.0],
+    }
+    for name, coord in trp_coords.items():
+        system.heavy_coordinates[0, trp[name]] = coord
+
+    ring_idxs = find_residues_with_rings(system)
+    nl = build_ring_neighbor_list(system, ring_idxs)
+    rds = initialize_ring_descriptors(system, ring_idxs)
+    assert len(rds) == 2
+    assert (rds[0].ring_index, rds[0].descriptor_index) == (0, 0)
+    assert (rds[1].ring_index, rds[1].descriptor_index) == (0, 1)
+
+    # Both ALA[1] (into 5-ring) and ALA[2] (into 6-ring) pierce TRP
+    system.heavy_coordinates[1, c_slot] = [0.0, 0.0, -1.0]
+    system.heavy_coordinates[1, o_slot] = [0.0, 0.0, 1.0]
+    system.heavy_coordinates[2, c_slot] = [2.2, 0.2, -1.0]
+    system.heavy_coordinates[2, o_slot] = [2.2, 0.2, 1.0]
+    pens_both = find_penetrations(system, rds, nl)
+    assert pens_both == [(0, 1), (1, 2)]
+
+    # Clear only ALA[1] (5-ring) -> incremental update keeps (1, 2) on 6-ring
+    system.heavy_coordinates[1, c_slot] = [0.0, 0.0, 2.0]
+    system.heavy_coordinates[1, o_slot] = [0.0, 0.0, 3.2]
+    pens_six_only = update_penetrations(system, rds, nl, pens_both, [1])
+    assert pens_six_only == find_penetrations(system, rds, nl) == [(1, 2)]
+
+    # Move TRP ring away -> updating TRP descriptors clears remaining 6-ring penetration
+    for name, coord in trp_coords.items():
+        system.heavy_coordinates[0, trp[name]] = [coord[0], coord[1] + 8.0, coord[2]]
+    update_ring_descriptors(system, rds, residue_indexes=[0])
+    pens_cleared = update_penetrations(system, rds, nl, pens_six_only, [0])
+    assert pens_cleared == find_penetrations(system, rds, nl) == []
+
+
+def test_pro_ring_vs_preceding_peptide_bond():
+    # Res 0: ALA, Res 1: PRO on same chain -> check C[0]-N[1] against PRO ring [N, CA, CB, CG, CD]
+    system = _blank_system(["ALA", "PRO"], chain_ids=[0, 0])
+    system.loc_types[:] = [LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["CTER"]]
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    pro = HEAVY_ATOM_TYPE_ENCODER["PRO"]
+
+    system.heavy_coordinates[0, ca] = [-3.0, 0.0, 0.0]
+    system.heavy_coordinates[1, ca] = [0.0, 0.0, 0.0]
+
+    # Slightly puckered PRO pentagon in xy-plane with N[1] at (-1.2, 0.0, +0.15)
+    system.heavy_coordinates[1, pro["N"]] = [-1.2, 0.0, 0.15]
+    system.heavy_coordinates[1, pro["CA"]] = [0.0, 0.0, 0.0]
+    system.heavy_coordinates[1, pro["CB"]] = [0.6, 1.3, 0.0]
+    system.heavy_coordinates[1, pro["CG"]] = [-0.5, 2.1, -0.1]
+    system.heavy_coordinates[1, pro["CD"]] = [-1.6, 1.3, 0.0]
+
+    ring_idxs = find_residues_with_rings(system)
+    nl = build_ring_neighbor_list(system, ring_idxs)
+    rds = initialize_ring_descriptors(system, ring_idxs)
+
+    # Normal external C[0] outside the ring -> no false penetration with PRO ring
+    system.heavy_coordinates[0, c_slot] = [-2.4, -0.6, -0.4]
+    assert find_penetrations(system, rds, nl) == []
+
+    # Invalid folded C[0] placed on opposite side across the interior of PRO ring -> detected
+    system.heavy_coordinates[0, c_slot] = [0.0, 1.1, -1.2]
+    assert find_penetrations(system, rds, nl) == [(0, 0)]
