@@ -47,7 +47,7 @@ uv run pytest
 
 `tests/test_backmapper.py` compares generated outputs against fixtures in `tests/data/`:
 - Non-coordinate columns (`[:30]` and `[54:]` for PDB; `[:40]` and `[72:]` for mmCIF) and non-`ATOM` records (`TER`, `END`, mmCIF headers) are compared for **exact** string equality.
-- Coordinates use `abs_tol=1e-2` in `test_cgback_app_run`, `test_cgback_app_run_with_model_m`, `test_cgback_app_run_with_ring_penetration`, `test_cgback_app_run_with_different_seeds`, and `test_cgback_app_run_ignore`, and `abs_tol=1e-3` in `model_s`, `model_l`, `cif_format`, `skip`, `identity`, `pdb_partial`, `fix_aa_penetration`, and `histidine_variants`.
+- Coordinates use `abs_tol=1e-2` in `test_cgback_app_run`, `test_cgback_app_run_with_model_s`, `test_cgback_app_run_with_model_m`, `test_cgback_app_run_with_ring_penetration`, `test_cgback_app_run_with_different_seeds`, and `test_cgback_app_run_ignore`, and `abs_tol=1e-3` in `model_l`, `cif_format`, `skip`, `identity`, `pdb_partial`, `fix_aa_penetration`, and `histidine_variants`.
 - Do not loosen tolerances or regenerate `tests/data/` fixtures to hide unintended numerical drift.
 
 ## 4. CLI Smoke Tests

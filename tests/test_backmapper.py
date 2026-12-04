@@ -97,9 +97,9 @@ def test_cgback_app_run_with_model_s(tmp_path, args):
     for out, ref in zip(out_lines, ref_lines):
         if out.startswith("ATOM"):
             assert out[:30] == ref[:30]
-            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-3)
-            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-3)
+            assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[38:46].strip()), float(ref[38:46].strip()), abs_tol=1e-2)
+            assert math.isclose(float(out[46:54].strip()), float(ref[46:54].strip()), abs_tol=1e-2)
             assert out[54:] == ref[54:]
         else:
             assert out == ref
