@@ -1,128 +1,112 @@
 # AGENTS.md
 
-Guidance for AI coding agents working on CGBack.
+Repository guidance for AI coding agents working on **CGBack**.
 
-## Project overview
+## Project Overview
 
-CGBack is a Python package and CLI for backmapping coarse-grained protein structures into all-atom models with a diffusion-based generative model. It also includes structure repair helpers for hydrogen placement, clash/penetration fixing, chirality checks, and optional OpenMM energy minimization.
+CGBack (`cgback`) is a Python package and CLI that backmaps coarse-grained protein structures (C-alpha traces or partially complete structures) into all-atom models using a diffusion-based equivariant graph neural network (`CompleteLocalFrameEGNN`). It also performs idealized hydrogen/OXT placement, iterative structure refinement (ring penetrations, chirality, steric clashes), and optional OpenMM energy minimization.
 
-Package metadata lives in `pyproject.toml`:
-- Package name: `cgback`
-- Python: `>=3.10.0` (`.python-version` is `3.10`)
-- Runtime deps: `numpy`, `scipy`, `torch`, `rich`
-- Optional deps: `openmm`, `openmm-cuda12`
-- CLI entry point: `cgback = cgback.backmapper_app:main`
-- Build backend: Hatchling
+Authoritative package metadata lives in `pyproject.toml`:
+- **Package**: `cgback` (CLI entry point: `cgback = cgback.backmapper_app:main`)
+- **Python**: `>=3.10.0` (`.python-version` is `3.10`)
+- **Build backend**: Hatchling (`hatchling.build`) with checkpoint package data declared in `MANIFEST.in`
+- **Runtime dependencies**: `numpy>=2.1.0`, `scipy>=1.15.0`, `torch>=2.5.0`, `rich>=13.9.4`
+- **Optional extras**: `openmm` (`openmm>=8.2.0`) and `openmm-cuda12` (`openmm[cuda12]>=8.2.0`) — mutually exclusive in `[tool.uv] conflicts`
+- **Dev dependencies**: PEP 735 `[dependency-groups] dev` (`pytest>=8.3.5`)
 
-## Repository layout
+## Architecture & Pipeline
 
-- `src/cgback/backmapper_app.py` — argparse CLI entry point.
-- `src/cgback/backmapper.py` — main `Backmapper` orchestration pipeline.
-- `src/cgback/diffuser.py` — DDPM/DDIM diffusion models.
-- `src/cgback/egnn.py` — EGNN and complete-local-frame model layers.
-- `src/cgback/schedulers.py` — diffusion noise schedulers.
-- `src/cgback/dataset.py`, `dataloader.py` — graph/protein dataset construction and collation.
-- `src/cgback/parser.py` — PDB/mmCIF parsing and writing.
-- `src/cgback/hydrogen.py` — hydrogen placement and chirality utilities.
-- `src/cgback/clash.py`, `penetration.py` — structural artifact detection/fixing helpers.
-- `src/cgback/minimization.py` — optional OpenMM energy minimization.
-- `src/cgback/system.py` — core molecular system container and subsystem helpers.
-- `src/cgback/checkpoints/*.pt` — packaged model checkpoints; keep these included in releases.
-- `tests/` — pytest suite and golden structure files under `tests/data/`.
+`Backmapper.run()` in `src/cgback/backmapper.py` orchestrates six sequential stages:
 
-## Environment setup
+1. **System setup** (`parser.py`, `system.py`): Parses `.pdb` or `.cif` into a `System` dataclass (`chain_ids`, `residue_types`, `loc_types`, `heavy_coordinates (N, 15, 3)`, `hydrogen_coordinates (N, 16, 3)`, `heavy_mask`, `hydrogen_mask`). Normalizes CHARMM/AMBER residue and atom aliases (`HSD/HSE/HSP/HID/HIE/HIP -> HIS`, `OT1/OT2`, `HN -> H`, etc.) and marks missing heavy/hydrogen atoms via masks. `--ignore-existing` wipes all non-CA coordinates and marks all residues for regeneration.
+2. **Dataset & sampling** (`dataset.py`, `dataloader.py`, `diffuser.py`, `egnn.py`, `schedulers.py`): Builds per-residue local graphs around `CA` neighbors within `cutoff` (`8.0 Å` for standard models), encodes 60-dim one-hot node features (`36` heavy atom types + `20` residues + `4` connectivity states), and runs `DDPM` or `DDIM` reverse diffusion with `CosineScheduler` and `CompleteLocalFrameEGNN` to reconstruct heavy atoms relative to each residue's `CA`.
+3. **Hydrogen & OXT placement** (`hydrogen.py`): Deterministically places idealized hydrogens and C-terminal `OXT` (`1.24 Å`) for masked residues, preserving existing histidine `HD1`/`HE2` protonation when present (defaulting to `HD1`).
+4. **Iterative structure fixing** (`penetration.py`, `hydrogen.py`, `clash.py`, `backmapper.py`): Loads `--fix-structure-model` and loops up to `--fix-structure-max-iterations` detecting:
+   - aromatic/proline ring penetrations (`penetration.py`, `10.0 Å` CA KDTree),
+   - chirality errors (`hydrogen.py`: `CA` L-form for non-`GLY`, `CB(S)` for `ILE`, `CB(R)` for `THR`),
+   - steric clashes (`clash.py`, `20.0 Å` CA KDTree, `1.2 Å` cutoff, vectorized in-process NumPy).
+   Affected residues are selectively resampled via `subsystem_from_indexes` / `update_system_from_subsystem`, hydrogens refreshed, and ring descriptors updated in place.
+5. **Energy minimization** (`minimization.py`, optional): When `-e` is enabled and OpenMM is installed (and `--skip-add-hydrogen` is not set), writes a temporary mmCIF, runs AMBER99SB-ILDN + AMBER99 OBC minimization (`CutoffNonPeriodic`), keeping `CA` and unmasked atoms fixed unless `--energy-minimization-ignore-existing` is passed.
+6. **Output writing** (`parser.py`): Writes fixed-width `.pdb` or `.cif` output (and intermediate `#1-*`, `#2-*`, `#3-*` files when `-k` is set).
 
-Use `uv` when available; this repository has `uv.lock` and `pylock.toml`.
+## Repository Layout
+
+- `src/cgback/backmapper_app.py` — `argparse` CLI entry point (including hidden `--debug` and `--custom-model-*` flags).
+- `src/cgback/backmapper.py` — `Backmapper` orchestration, RNG seeding, model loading (`S`, `M`, `L`, `C`), and profiling.
+- `src/cgback/system.py` — `System` dataclass and subsystem slicing/update helpers.
+- `src/cgback/parser.py` — PDB/mmCIF readers & fixed-width writers, residue/atom/location encoders, alt-name maps.
+- `src/cgback/dataset.py`, `src/cgback/dataloader.py` — local graph construction (`ProteinDataset`) and batch collation (`collate_fn`).
+- `src/cgback/diffuser.py` — `BaseDiffuser`, `DDPM`, and `DDIM`.
+- `src/cgback/egnn.py` — `EGCL`/`EGNN` and `CompleteLocalFrameEGCL`/`CompleteLocalFrameEGNN`.
+- `src/cgback/schedulers.py` — `BaseScheduler`, `LinearScheduler`, and `CosineScheduler`.
+- `src/cgback/hydrogen.py` — geometric hydrogen/OXT placement and chirality verification.
+- `src/cgback/clash.py` — KDTree neighbor search, scalar `find_clash` reference, and batch-vectorized `find_clashes`.
+- `src/cgback/penetration.py` — ring/bond topology tables, `RingDescriptor`, `find_penetration` reference, and `find_penetrations`.
+- `src/cgback/minimization.py` — optional OpenMM minimization integration.
+- `src/cgback/checkpoints/*.pt` — packaged model weights (`S`: 2L/20T, `M`: 3L/20T, `L`: 4L/20T, plus 3L/10T custom checkpoint).
+- `tests/` — pytest suite (`test_backmapper.py`, `test_clash.py`, `test_dataset.py`, `test_diffuser.py`, `test_egcl.py`, `test_egnn.py`, `test_parser.py`, `test_penetration.py`, `test_schedulers.py`) and golden fixtures in `tests/data/`.
+- `.agents/` — scoped workspace rules (`.agents/rules/`) and domain-specific runbook skills (`.agents/skills/`).
+- `CHANGES.md`, `MANIFEST.in`, `pyproject.toml`, `uv.lock`, `pylock.toml` — release notes, packaging, and lockfiles.
+
+## Environment Setup & Common Commands
+
+Prefer `uv` (repo tracks both `uv.lock` and `pylock.toml`):
 
 ```bash
 uv sync --dev
+# Optional OpenMM support (choose at most one; they conflict):
+uv sync --dev --extra openmm
+uv sync --dev --extra openmm-cuda12
 ```
 
-If `uv` is not available, use a normal Python 3.10+ virtual environment and install editable dev dependencies:
+Without `uv`, install editable with PEP 735 dependency groups (note `--group dev`, not `.[dev]`):
 
 ```bash
 python3.10 -m venv .venv
 source .venv/bin/activate
-pip install -e '.[dev]'
+pip install -e . --group dev
 ```
 
-Optional OpenMM support is not required for the default test suite unless you are changing minimization behavior:
+Common verification commands:
 
 ```bash
-uv sync --dev --extra openmm
-# or, for CUDA 12 OpenMM builds:
-uv sync --dev --extra openmm-cuda12
-```
-
-## Common commands
-
-Run the full test suite:
-
-```bash
+# Run full test suite (CPU-only, no OpenMM required)
 uv run pytest
-```
 
-Run a focused test file or test:
-
-```bash
+# Run a single module or test case
 uv run pytest tests/test_parser.py
 uv run pytest tests/test_backmapper.py::test_cgback_app_run
-```
 
-Collect tests without running them:
-
-```bash
+# Collect tests without executing
 uv run pytest --collect-only -q
-```
 
-Run the CLI from the working tree:
-
-```bash
-uv run cgback tests/data/cg_2lcn.pdb -o /tmp/out.pdb
+# CLI smoke test (always write outputs to /tmp)
 uv run cgback tests/data/cg_2lcn.pdb -o /tmp/out.pdb -m S -d cpu -v
-```
 
-Build/package check:
-
-```bash
+# Build sdist and wheel
 uv build
 ```
 
-## Testing notes
+## Core Invariants & Engineering Conventions
 
-- The suite currently collects 61 pytest tests.
-- Many tests compare generated PDB/mmCIF coordinates against golden files with tight tolerances (`abs_tol=1e-3`). Preserve deterministic behavior unless deliberately updating goldens.
-- `Backmapper` tests load packaged `.pt` checkpoints from `src/cgback/checkpoints/`; do not move or rename checkpoints without updating model-loading code and package data.
-- Tests are CPU-friendly by default. Do not require CUDA/MPS/OpenMM for ordinary changes.
-- Prefer adding focused unit tests for parser, scheduler, EGNN, diffusion, or structure-fixing changes. For output-format changes, update/add golden files under `tests/data/` intentionally.
+- **Determinism & golden tolerances**: `Backmapper.setup_rng_seed` seeds `random`, `numpy`, `torch`, and `torch.cuda`. Golden tests in `tests/test_backmapper.py` check exact header/column formatting and compare coordinates with `abs_tol=1e-2` (for several full-pipeline runs) or `abs_tol=1e-3`. Preserve deterministic execution order and RNG consumption unless intentionally updating goldens.
+- **Cross-module atom-index sync**: `BACKBONE_ATOM_TYPE_ENCODER` and `HEAVY_ATOM_TYPE_ENCODER` (`parser.py`) must remain synchronized with `ATOM_NAME_DICT` (`dataset.py`), `Backmapper.coordinates_from_batches` (`backmapper.py`), `hydrogen.py`, `clash.py`, `penetration.py`, and `minimization.py`.
+- **Fixed-width PDB/mmCIF formats**: Small column/spacing changes in `parser.py` break golden tests, downstream molecular tools, and OpenMM's `PDBxFile` loader in `minimization.py`. In PDB inputs with multiple proteins, `TER` records delimit separate chains even when chain letters repeat.
+- **In-process structure fixing**: `clash.py` and `penetration.py` deliberately run in-process without `multiprocessing.Pool` to avoid startup/serialization overhead and maintain determinism. Keep vectorized/aggregate paths (`find_clashes`, `find_penetrations`) strictly equivalent to their scalar reference paths (`find_clash`, `find_penetration`).
+- **Checkpoint & CLI compatibility**: Do not change `CompleteLocalFrameEGNN` / `BaseDiffuser` parameter names/shapes or checkpoint filenames without maintaining weight compatibility and packaging (`MANIFEST.in`). Preserve public CLI flags and defaults in `backmapper_app.py` unless explicitly tasked to change them.
+- **Optional OpenMM boundary**: `cgback.backmapper` must continue to import and run cleanly without `openmm` installed.
+- **Minimal, local style**: Match existing code style; no formatter/linter is configured in `pyproject.toml`. Add type hints to new public helpers without broad mechanical rewrites.
+- **Clean workspace & artifacts**: Never commit generated outputs (`out.pdb`, intermediate files, `dist/`, `build/`, `.venv/`, caches). Only modify `tests/data/` fixtures when intentionally updating expected behavior.
 
-## Code style and conventions
+## Workspace Customizations (`.agents/`)
 
-- Keep imports simple and local to the existing style; this project does not currently enforce a formatter/linter in `pyproject.toml`.
-- Existing code uses type hints selectively. Add type hints for new public helpers when they improve clarity, but avoid large mechanical rewrites.
-- Preserve public CLI flags and defaults in `backmapper_app.py` unless the task explicitly changes CLI behavior.
-- Preserve fixed-width PDB/mmCIF formatting in `parser.py`; small spacing changes can break tests and downstream tooling.
-- Be careful with tensor shapes and device handling in `egnn.py`, `diffuser.py`, and `backmapper.py`. Keep CPU behavior deterministic.
-- Avoid broad refactors in scientific/numerical code unless backed by tests comparing numerical behavior.
-- Keep optional OpenMM imports optional. `cgback.backmapper` should continue to import and run without OpenMM installed.
+Specialized rules and procedural runbooks live under `.agents/`:
+- `.agents/rules/` — file-scoped constraints automatically applied when editing parser/formats, structure fixing, diffusion/checkpoints, or tests/packaging.
+- `.agents/skills/` — on-demand runbooks (`cgback-verification`, `structure-fixing-optimization`, `parser-and-system-changes`, `model-and-checkpoint-changes`, `release-cgback`) with detailed reference tables under `references/`.
 
-## Data and artifact rules
+## Safe Agent Workflow
 
-- Do not commit generated outputs such as `out.pdb`, temporary result directories, caches, or `.venv/`.
-- `tests/data/` files are intentional fixtures; only change them when updating expected behavior.
-- Checkpoint binaries in `src/cgback/checkpoints/` are intentional package data and are included by `MANIFEST.in`.
-- If adding new package data, update packaging configuration and tests so installed-package behavior matches editable installs.
-
-## Safe workflow for agents
-
-1. Inspect the relevant module and matching tests before editing.
+1. Read the target module, its matching `tests/test_*.py`, and any relevant `.agents/skills/` runbook before editing.
 2. Make the smallest change that satisfies the task.
-3. Run focused tests first, then `uv run pytest` when feasible.
-4. For CLI behavior, also run a smoke command with a fixture input and write output to `/tmp`.
-5. Check `git diff` before finishing and mention any tests you ran.
-
-## Current repository facts from inspection
-
-- Branch at inspection time: `dev`.
-- Approximate codebase size excluding `.git`, `.venv`, caches, build artifacts: 21 Python files and about 3.4k lines of Python code.
-- No existing `AGENTS.md` was present before this file was created.
+3. Run focused unit tests first, then the full `uv run pytest` suite (plus a `/tmp` CLI smoke test when touching CLI, parser, or pipeline code).
+4. Review `git status` and `git diff` before finishing, and report exact commands run and results.
