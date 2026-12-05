@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -12,27 +13,74 @@ from numpy.typing import NDArray
 from cgback.config import structure_format_from_path, validate_input_path
 from cgback.exceptions import ConfigurationError, InputFileError
 from cgback.parser import (
+    _is_hydrogen_hetatm,
     systems_from_cif_path,
     systems_from_pdb_path,
 )
 from cgback.system import System
 from cgback.topology import (
+    ALTERNATIVE_RESIDUE_NAME,
     BACKBONE_ATOM_TYPE_ENCODER,
+    RESIDUE_TYPE_ENCODER,
     box_vectors_to_cell_params,
     format_cryst1_from_cell,
 )
 
 _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
 _EPS = 1e-8
+_COLLINEAR_THRESHOLD = 0.05
+
+
+def _local_window_kabsch(
+    ref_ca: NDArray[np.float64],
+    cur_ca: NDArray[np.float64],
+    chain_ids: NDArray[np.uint32],
+    center_idx: int,
+) -> NDArray[np.float64]:
+    """Compute local same-chain Kabsch rotation over [i-2..i+2] when >= 3 non-collinear CAs exist."""
+    n = len(cur_ca)
+    cid = chain_ids[center_idx]
+    win = [
+        j
+        for j in range(max(0, center_idx - 2), min(n, center_idx + 3))
+        if chain_ids[j] == cid
+        and np.isfinite(cur_ca[j]).all()
+        and np.isfinite(ref_ca[j]).all()
+    ]
+    if len(win) < 3:
+        return np.eye(3, dtype=np.float64)
+
+    p_c = ref_ca[win] - ref_ca[win].mean(axis=0)
+    q_c = cur_ca[win] - cur_ca[win].mean(axis=0)
+    sp = np.linalg.svd(p_c, compute_uv=False)
+    sq = np.linalg.svd(q_c, compute_uv=False)
+    if (
+        sp[0] <= _EPS
+        or sp[1] <= _COLLINEAR_THRESHOLD * sp[0]
+        or sq[0] <= _EPS
+        or sq[1] <= _COLLINEAR_THRESHOLD * sq[0]
+    ):
+        return np.eye(3, dtype=np.float64)
+
+    h_mat = q_c.T @ p_c
+    u_mat, _, vt_mat = np.linalg.svd(h_mat)
+    d_sign = 1.0 if np.linalg.det(u_mat @ vt_mat) >= 0.0 else -1.0
+    return u_mat @ np.diag([1.0, 1.0, d_sign]) @ vt_mat
 
 
 def _local_ca_frames(
-    ca_coords: NDArray[np.float32], chain_ids: NDArray[np.uint32]
+    ca_coords: NDArray[np.float32],
+    chain_ids: NDArray[np.uint32],
+    *,
+    reference_frames: NDArray[np.float32] | None = None,
+    reference_ca: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float32]:
     """Compute a right-handed (3, 3) orthonormal local CA frame for every residue.
 
     Uses ``(CA[i-1], CA[i], CA[i+1])`` on the same chain (or forward/backward
     triplets at chain termini), falling back to identity on chains of length < 3.
+    When ``reference_frames`` is supplied and the triplet is near-collinear,
+    transports the previous normal smoothly to prevent 180-degree sign flips.
     """
     n = len(ca_coords)
     frames = np.broadcast_to(np.eye(3, dtype=np.float32), (n, 3, 3)).copy()
@@ -40,6 +88,7 @@ def _local_ca_frames(
         return frames
 
     ca = ca_coords.astype(np.float64, copy=False)
+    ref_ca_f64 = reference_ca.astype(np.float64, copy=False) if reference_ca is not None else None
     for i in range(n):
         cid = chain_ids[i]
         has_prev = i > 0 and chain_ids[i - 1] == cid
@@ -69,17 +118,52 @@ def _local_ca_frames(
         n1 = float(np.linalg.norm(e1))
         e1 = u_fwd if n1 <= _EPS else e1 / n1
 
-        e3 = np.cross(u_fwd, u_bwd)
-        n3 = float(np.linalg.norm(e3))
-        if n3 <= _EPS:
-            # Collinear fallback: deterministic orthogonal vector
-            ref = np.array([1.0, 0.0, 0.0]) if abs(e1[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-            e3 = np.cross(e1, ref)
-            n3 = float(np.linalg.norm(e3))
+        cross_3 = np.cross(u_fwd, u_bwd)
+        n3 = float(np.linalg.norm(cross_3))
+        if n3 <= _COLLINEAR_THRESHOLD and reference_frames is not None:
+            r_win = (
+                _local_window_kabsch(ref_ca_f64, ca, chain_ids, i)
+                if ref_ca_f64 is not None
+                else np.eye(3, dtype=np.float64)
+            )
+            e3_t = r_win @ reference_frames[i, :, 2].astype(np.float64)
+            e3_proj = e3_t - float(np.dot(e3_t, e1)) * e1
+            n_proj = float(np.linalg.norm(e3_proj))
+            if n_proj <= _EPS:
+                e2_t = r_win @ reference_frames[i, :, 1].astype(np.float64)
+                e3_proj = e2_t - float(np.dot(e2_t, e1)) * e1
+                n_proj = float(np.linalg.norm(e3_proj))
+            if n_proj <= _EPS:
+                ref = np.array([1.0, 0.0, 0.0]) if abs(e1[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+                e3_proj = np.cross(e1, ref)
+                n_proj = float(np.linalg.norm(e3_proj))
+                if n_proj <= _EPS:
+                    continue
+            e3_pt = e3_proj / n_proj
             if n3 <= _EPS:
-                continue
-        e3 = e3 / n3
+                e3 = e3_pt
+            else:
+                e3_raw = cross_3 / n3
+                if float(np.dot(e3_raw, e3_pt)) < 0.0:
+                    e3_raw = -e3_raw
+                w = n3 / _COLLINEAR_THRESHOLD
+                e3_blend = w * e3_raw + (1.0 - w) * e3_pt
+                nb_e3 = float(np.linalg.norm(e3_blend))
+                e3 = e3_blend / nb_e3 if nb_e3 > _EPS else e3_pt
+        else:
+            if n3 <= _EPS:
+                ref = np.array([1.0, 0.0, 0.0]) if abs(e1[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+                e3_raw = np.cross(e1, ref)
+                n3_fb = float(np.linalg.norm(e3_raw))
+                if n3_fb <= _EPS:
+                    continue
+                e3 = e3_raw / n3_fb
+            else:
+                e3 = cross_3 / n3
         e2 = np.cross(e3, e1)
+        n2 = float(np.linalg.norm(e2))
+        if n2 > _EPS:
+            e2 = e2 / n2
 
         frames[i, :, 0] = e1
         frames[i, :, 1] = e2
@@ -104,8 +188,15 @@ def align_previous_frame_to_ca(
     if not np.array_equal(prev_system.residue_types, curr_system.residue_types):
         return None
 
-    r_prev = _local_ca_frames(prev_system.heavy_coordinates[:, _CA_SLOT], prev_system.chain_ids)
-    r_curr = _local_ca_frames(curr_system.heavy_coordinates[:, _CA_SLOT], curr_system.chain_ids)
+    prev_ca = prev_system.heavy_coordinates[:, _CA_SLOT]
+    curr_ca = curr_system.heavy_coordinates[:, _CA_SLOT]
+    r_prev = _local_ca_frames(prev_ca, prev_system.chain_ids)
+    r_curr = _local_ca_frames(
+        curr_ca,
+        curr_system.chain_ids,
+        reference_frames=r_prev,
+        reference_ca=prev_ca,
+    )
 
     # Q[i] = R_curr[i] @ R_prev[i].T transforms a vector from frame t-1 into frame t
     q_rot = np.einsum("nij,nkj->nik", r_curr[indexes], r_prev[indexes])
@@ -223,6 +314,121 @@ def iter_trajectory_frames(
     )
 
 
+def _atom_element_upper(atom: object) -> str:
+    try:
+        elem = getattr(atom, "element", None)
+    except Exception:
+        return ""
+    if elem is None:
+        return ""
+    sym = getattr(elem, "symbol", None)
+    if sym is not None:
+        return str(sym).strip().upper()
+    return str(elem).strip().upper()
+
+
+def _safe_chain_id(res: object, atom: object, *, is_mda: bool) -> str:
+    if is_mda:
+        for obj, attr in ((atom, "chainID"), (res, "chainID"), (res, "segid")):
+            try:
+                val = getattr(obj, attr, None)
+            except Exception:
+                val = None
+            if val is not None:
+                return str(val).strip()
+        return ""
+    chain_obj = getattr(res, "chain", None)
+    if chain_obj is not None:
+        cid = getattr(chain_obj, "chain_id", None)
+        if cid is not None:
+            return str(cid).strip()
+    return str(getattr(res, "chain_id", "") or "").strip()
+
+
+def _safe_resnum(res: object) -> int:
+    for attr in ("resSeq", "resnum", "resid"):
+        try:
+            val = getattr(res, attr, None)
+        except Exception:
+            val = None
+        if val is not None:
+            return int(val)
+    return 0
+
+
+def _match_trajectory_atoms(
+    residues: object,
+    base_system: System,
+    *,
+    is_mda: bool,
+) -> tuple[list[int], list[tuple[int, int]]]:
+    """Match protein CA indices and non-protein HETATM/ATOM indices to ``base_system``."""
+    ca_indices: list[int] = []
+    unmatched_by_key: dict[tuple[str, str, int, str], deque[int]] = {}
+
+    for res in residues:  # type: ignore[attr-defined]
+        resname = str(getattr(res, "resname", getattr(res, "name", ""))).strip().upper()
+        is_protein = resname in RESIDUE_TYPE_ENCODER or resname in ALTERNATIVE_RESIDUE_NAME
+        if is_protein:
+            for atom in res.atoms:
+                if str(getattr(atom, "name", "")).strip() == "CA" and _atom_element_upper(atom) != "CA":
+                    ca_indices.append(int(atom.index))
+                    break
+        else:
+            resnum = _safe_resnum(res)
+            for atom in res.atoms:
+                atom_name = str(getattr(atom, "name", "")).strip().upper()
+                chain_id = _safe_chain_id(res, atom, is_mda=is_mda)
+                key = (resname, chain_id, resnum, atom_name)
+                unmatched_by_key.setdefault(key, deque()).append(int(atom.index))
+
+    if len(ca_indices) != len(base_system):
+        raise InputFileError(
+            f"Trajectory CA atom count ({len(ca_indices)}) does not match topology residue count ({len(base_system)})."
+        )
+
+    hetatm_map: list[tuple[int, int]] = []
+    if base_system.hetatm_records:
+        for k, rec in enumerate(base_system.hetatm_records):
+            key = (
+                rec.res_name.strip().upper(),
+                rec.chain_name.strip(),
+                int(rec.res_num),
+                rec.atom_name.strip().upper(),
+            )
+            q = unmatched_by_key.get(key)
+            if q:
+                hetatm_map.append((k, q.popleft()))
+
+    return ca_indices, hetatm_map
+
+
+def _update_frame_hetatms(
+    frame_sys: System,
+    hetatm_map: list[tuple[int, int]],
+    coords_ang: NDArray[np.floating],
+) -> None:
+    if not hetatm_map or frame_sys.hetatm_records is None:
+        return
+    for rec_idx, atom_idx in hetatm_map:
+        rec = frame_sys.hetatm_records[rec_idx]
+        xyz = coords_ang[atom_idx]
+        rec.x = float(xyz[0])
+        rec.y = float(xyz[1])
+        rec.z = float(xyz[2])
+    het_coords = [
+        [rec.x, rec.y, rec.z]
+        for rec in frame_sys.hetatm_records
+        if not _is_hydrogen_hetatm(rec.atom_name, rec.element)
+        and np.isfinite(rec.x)
+        and np.isfinite(rec.y)
+        and np.isfinite(rec.z)
+    ]
+    frame_sys.hetatm_coordinates = (
+        np.asarray(het_coords, dtype=np.float32) if het_coords else None
+    )
+
+
 def _iter_with_mdtraj(
     mdtraj: object,
     top_path: Path,
@@ -232,30 +438,53 @@ def _iter_with_mdtraj(
     stop: int | None,
     stride: int,
 ) -> Iterator[tuple[int, System]]:
-    traj = mdtraj.load(str(traj_path), top=str(top_path))  # type: ignore[attr-defined]
-    ca_atom_indices = traj.topology.select("name CA")
-    if len(ca_atom_indices) != len(base_system):
-        raise InputFileError(
-            f"Trajectory CA atom count ({len(ca_atom_indices)}) does not match topology residue count ({len(base_system)})."
-        )
-    sl = slice(start, stop, stride)
-    indices = range(traj.n_frames)[sl]
-    for frame_idx in indices:
-        frame_sys = base_system.clone()
-        frame_sys.heavy_coordinates.fill(np.nan)
-        frame_sys.hydrogen_coordinates.fill(np.nan)
-        frame_sys.heavy_coordinates[:, _CA_SLOT, :] = (
-            traj.xyz[frame_idx, ca_atom_indices, :] * 10.0  # nm -> Angstroms
-        ).astype(np.float32)
-        frame_sys.heavy_mask.fill(True)
-        frame_sys.hydrogen_mask.fill(True)
-        if traj.unitcell_vectors is not None:
-            box_ang = np.asarray(traj.unitcell_vectors[frame_idx] * 10.0, dtype=np.float64)
-            frame_sys.box_vectors = box_ang
-            params = box_vectors_to_cell_params(box_ang)
-            if params is not None:
-                frame_sys.cryst1 = format_cryst1_from_cell(*params)
-        yield frame_idx, frame_sys
+    if stop is not None and stop <= start:
+        return
+
+    if hasattr(mdtraj, "iterload"):
+        chunk_iter = mdtraj.iterload(str(traj_path), top=str(top_path), chunk=100)
+    else:
+        chunk_iter = (mdtraj.load(str(traj_path), top=str(top_path)),)  # type: ignore[attr-defined]
+
+    global_idx = 0
+    ca_atom_indices: list[int] | None = None
+    hetatm_map: list[tuple[int, int]] = []
+    het_traj_indices: list[int] = []
+
+    for chunk in chunk_iter:
+        if ca_atom_indices is None:
+            ca_atom_indices, hetatm_map = _match_trajectory_atoms(
+                chunk.topology.residues, base_system, is_mda=False
+            )
+            het_traj_indices = [atom_idx for _, atom_idx in hetatm_map]
+
+        n_chunk = int(chunk.n_frames)
+        uc_vecs = getattr(chunk, "unitcell_vectors", None)
+        for local_idx in range(n_chunk):
+            if stop is not None and global_idx >= stop:
+                return
+            if global_idx >= start and (global_idx - start) % stride == 0:
+                frame_sys = base_system.clone()
+                frame_sys.heavy_coordinates.fill(np.nan)
+                frame_sys.hydrogen_coordinates.fill(np.nan)
+                frame_xyz_ang = chunk.xyz[local_idx] * 10.0  # nm -> Angstroms
+                frame_sys.heavy_coordinates[:, _CA_SLOT, :] = np.asarray(
+                    frame_xyz_ang[ca_atom_indices], dtype=np.float32
+                )
+                frame_sys.heavy_mask.fill(True)
+                frame_sys.hydrogen_mask.fill(True)
+                if het_traj_indices:
+                    _update_frame_hetatms(frame_sys, hetatm_map, frame_xyz_ang)
+                if uc_vecs is not None:
+                    box_ang = np.asarray(uc_vecs[local_idx] * 10.0, dtype=np.float64)
+                    params = box_vectors_to_cell_params(box_ang)
+                    if params is not None:
+                        frame_sys.box_vectors = box_ang
+                        frame_sys.cryst1 = format_cryst1_from_cell(*params)
+                yield global_idx, frame_sys
+            global_idx += 1
+        if stop is not None and global_idx >= stop:
+            return
 
 
 def _iter_with_mdanalysis(
@@ -268,11 +497,11 @@ def _iter_with_mdanalysis(
     stride: int,
 ) -> Iterator[tuple[int, System]]:
     u = mda.Universe(str(top_path), str(traj_path))  # type: ignore[attr-defined]
-    ca_atoms = u.select_atoms("name CA")
-    if len(ca_atoms) != len(base_system):
-        raise InputFileError(
-            f"Trajectory CA atom count ({len(ca_atoms)}) does not match topology residue count ({len(base_system)})."
-        )
+    ca_indices, hetatm_map = _match_trajectory_atoms(u.residues, base_system, is_mda=True)
+    ca_atoms = u.atoms[ca_indices]
+    het_local_map = [(rec_idx, pos) for pos, (rec_idx, _) in enumerate(hetatm_map)]
+    het_atoms = u.atoms[[atom_idx for _, atom_idx in hetatm_map]] if hetatm_map else None
+
     for ts in u.trajectory[start:stop:stride]:
         frame_sys = base_system.clone()
         frame_sys.heavy_coordinates.fill(np.nan)
@@ -282,11 +511,16 @@ def _iter_with_mdanalysis(
         )
         frame_sys.heavy_mask.fill(True)
         frame_sys.hydrogen_mask.fill(True)
-        if getattr(ts, "triclinic_dimensions", None) is not None:
-            box_ang = np.asarray(ts.triclinic_dimensions, dtype=np.float64)
-            frame_sys.box_vectors = box_ang
+        if het_atoms is not None:
+            _update_frame_hetatms(
+                frame_sys, het_local_map, np.asarray(het_atoms.positions, dtype=np.float64)
+            )
+        triclinic = getattr(ts, "triclinic_dimensions", None)
+        if triclinic is not None:
+            box_ang = np.asarray(triclinic, dtype=np.float64)
             params = box_vectors_to_cell_params(box_ang)
             if params is not None:
+                frame_sys.box_vectors = box_ang
                 frame_sys.cryst1 = format_cryst1_from_cell(*params)
         yield int(ts.frame), frame_sys
 

@@ -142,7 +142,16 @@ class CompleteLocalFrameEquivariantUpdateLayer(Module):
         )
 
     def forward(
-        self, h: Tensor, x: Tensor, e: Tensor, u1: Tensor, u2: Tensor, u3: Tensor, d2: Tensor
+        self,
+        h: Tensor,
+        x: Tensor,
+        e: Tensor,
+        u1: Tensor,
+        u2: Tensor,
+        u3: Tensor,
+        d2: Tensor,
+        *,
+        target_mask: Tensor | None = None,
     ) -> Tensor:
         ei = e[0]
         ej = e[1]
@@ -170,6 +179,8 @@ class CompleteLocalFrameEquivariantUpdateLayer(Module):
             u1 * coeffs[:, 0:1] + u2 * coeffs[:, 1:2] + u3 * coeffs[:, 2:3]
         )
         agg = torch.zeros_like(x).index_add_(0, ei, edge_vec.to(x.dtype))
+        if target_mask is not None:
+            agg = agg * (target_mask.reshape(-1, 1) != 0).to(agg.dtype)
         return x + agg
 
 
@@ -194,14 +205,6 @@ class CompleteLocalFrameEGCL(Module):
         if e.shape[1] == 0:
             return h, x
 
-        # On a coordinate-only final layer, edges whose destination node is masked out
-        # do not contribute to target updates and can be pruned bit-for-bit.
-        if self.inv_layer is None and target_mask is not None:
-            keep = target_mask.reshape(-1)[e[0]] != 0
-            e = e[:, keep]
-            if e.shape[1] == 0:
-                return h, x
-
         ei = e[0]
         ej = e[1]
         xi = x[ei]
@@ -216,8 +219,11 @@ class CompleteLocalFrameEGCL(Module):
         # u1 is orthogonal to u2 identically: (xi - xj) . (xi x xj) == 0
         u3 = torch.cross(u1, u2, dim=-1)
 
+        eff_target_mask = target_mask if (self.inv_layer is None and target_mask is not None) else None
         new_x = (
-            self.equ_layer(h, x, e, u1, u2, u3, d2) if self.equ_layer is not None else x
+            self.equ_layer(h, x, e, u1, u2, u3, d2, target_mask=eff_target_mask)
+            if self.equ_layer is not None
+            else x
         )
         new_h = self.inv_layer(h, e, d2) if self.inv_layer is not None else h
         return new_h, new_x

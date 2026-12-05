@@ -337,3 +337,112 @@ def test_cter_preserves_unmasked_finite_oxt_and_places_when_missing_or_masked():
         1.24,
         atol=1e-5,
     )
+
+
+def test_ash_glh_and_protonation_states_placement():
+    # A1 & A2: ASH (HD2), ASP (no HD2), GLH (HE2), GLU (no HE2), LYN (no HZ3), CYM (no HG), HID/HIE/HIP
+    res = ["ASP", "ASP", "GLU", "GLU", "LYS", "LYS", "CYS", "HIS", "HIS", "HIS"]
+    system = _make_residue_system(res)
+    system.protonation_states = np.array(
+        ["ASH", "", "GLH", "", "LYN", "", "CYM", "HID", "HIE", "HIP"],
+        dtype=object,
+    )
+    # Give planar carboxylate geometry for ASP/ASH and GLU/GLH to verify clash-free 120 deg placement
+    for idx in (0, 1):
+        asp_e = HEAVY_ATOM_TYPE_ENCODER["ASP"]
+        cb = system.heavy_coordinates[idx, asp_e["CB"]]
+        cg = cb + np.array([1.52, 0.0, 0.0], dtype=np.float32)
+        system.heavy_coordinates[idx, asp_e["CG"]] = cg
+        system.heavy_coordinates[idx, asp_e["OD1"]] = cg + np.array([0.62, 1.08, 0.0], dtype=np.float32)
+        system.heavy_coordinates[idx, asp_e["OD2"]] = cg + np.array([0.62, -1.08, 0.0], dtype=np.float32)
+    for idx in (2, 3):
+        glu_e = HEAVY_ATOM_TYPE_ENCODER["GLU"]
+        cg = system.heavy_coordinates[idx, glu_e["CG"]]
+        cd = cg + np.array([1.52, 0.0, 0.0], dtype=np.float32)
+        system.heavy_coordinates[idx, glu_e["CD"]] = cd
+        system.heavy_coordinates[idx, glu_e["OE1"]] = cd + np.array([0.62, 1.08, 0.0], dtype=np.float32)
+        system.heavy_coordinates[idx, glu_e["OE2"]] = cd + np.array([0.62, -1.08, 0.0], dtype=np.float32)
+
+    # Pre-set conflicting ring H on HIS 7 (HID) and HIS 8 (HIE) -> protonation_states must take precedence
+    his_h = HYDROGEN_ATOM_TYPE_ENCODER["HIS"]
+    system.hydrogen_coordinates[7, his_h["HE2"]] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    system.hydrogen_coordinates[8, his_h["HD1"]] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+    update_hydrogen_coordinates(system)
+
+    # ASH places HD2 at 0.96 A from OD2; canonical ASP leaves HD2 as NaN
+    asp_h = HYDROGEN_ATOM_TYPE_ENCODER["ASP"]
+    asp_e = HEAVY_ATOM_TYPE_ENCODER["ASP"]
+    assert np.isfinite(system.hydrogen_coordinates[0, asp_h["HD2"]]).all()
+    assert np.isclose(
+        np.linalg.norm(
+            system.hydrogen_coordinates[0, asp_h["HD2"]] - system.heavy_coordinates[0, asp_e["OD2"]]
+        ),
+        ELEMENT_XH_BOND_LENGTHS["O"],
+        atol=1e-5,
+    )
+    assert np.isnan(system.hydrogen_coordinates[1, asp_h["HD2"]]).all()
+
+    # GLH places HE2 at 0.96 A from OE2; canonical GLU leaves HE2 as NaN
+    glu_h = HYDROGEN_ATOM_TYPE_ENCODER["GLU"]
+    glu_e = HEAVY_ATOM_TYPE_ENCODER["GLU"]
+    assert np.isfinite(system.hydrogen_coordinates[2, glu_h["HE2"]]).all()
+    assert np.isclose(
+        np.linalg.norm(
+            system.hydrogen_coordinates[2, glu_h["HE2"]] - system.heavy_coordinates[2, glu_e["OE2"]]
+        ),
+        ELEMENT_XH_BOND_LENGTHS["O"],
+        atol=1e-5,
+    )
+    assert np.isnan(system.hydrogen_coordinates[3, glu_h["HE2"]]).all()
+
+    # LYN omits HZ3 while LYS places HZ1/HZ2/HZ3
+    lys_h = HYDROGEN_ATOM_TYPE_ENCODER["LYS"]
+    assert np.isfinite(system.hydrogen_coordinates[4, lys_h["HZ1"]]).all()
+    assert np.isfinite(system.hydrogen_coordinates[4, lys_h["HZ2"]]).all()
+    assert np.isnan(system.hydrogen_coordinates[4, lys_h["HZ3"]]).all()
+    assert np.isfinite(system.hydrogen_coordinates[5, lys_h["HZ3"]]).all()
+
+    # CYM omits HG
+    assert np.isnan(system.hydrogen_coordinates[6, HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]]).all()
+
+    # HID / HIE / HIP unconditional precedence over pre-existing ring H
+    assert np.isfinite(system.hydrogen_coordinates[7, his_h["HD1"]]).all()
+    assert np.isnan(system.hydrogen_coordinates[7, his_h["HE2"]]).all()
+    assert np.isnan(system.hydrogen_coordinates[8, his_h["HD1"]]).all()
+    assert np.isfinite(system.hydrogen_coordinates[8, his_h["HE2"]]).all()
+    assert np.isfinite(system.hydrogen_coordinates[9, his_h["HD1"]]).all()
+    assert np.isfinite(system.hydrogen_coordinates[9, his_h["HE2"]]).all()
+
+
+def test_full_update_hydrogen_coordinates_syncs_follower_and_disulfide_partner():
+    # A10: update_hydrogen_coordinates(system, residue_indexes=None) updates unmasked follower amide-H
+    # and syncs unmasked disulfide partner HG
+    system = _make_residue_system(
+        ["CYS", "ALA", "CYS"],
+        [
+            LOC_TYPE_ENCODER["NTER"],
+            LOC_TYPE_ENCODER["MIDDLE"],
+            LOC_TYPE_ENCODER["CTER"],
+        ],
+    )
+    sg_slot = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+    hg_slot = HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]
+    # Start far apart so CYS 2 gets HG initially
+    system.heavy_coordinates[0, sg_slot] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    system.heavy_coordinates[2, sg_slot] = np.array([25.0, 0.0, 0.0], dtype=np.float32)
+    update_hydrogen_coordinates(system)
+    assert np.isfinite(system.hydrogen_coordinates[2, hg_slot]).all()
+
+    orig_h1 = system.hydrogen_coordinates[1].copy()
+    # Mark only residue 0 as active (1 and 2 are unmasked), move C[0], and bring SG[0] into disulfide range of SG[2]
+    system.heavy_mask[:] = np.array([True, False, False])
+    system.hydrogen_mask[:] = np.array([True, False, False])
+    system.heavy_coordinates[0, BACKBONE_ATOM_TYPE_ENCODER["C"]] += np.array([0.0, 0.6, 0.6], dtype=np.float32)
+    system.heavy_coordinates[0, sg_slot] = system.heavy_coordinates[2, sg_slot] + np.array([2.03, 0.0, 0.0], dtype=np.float32)
+
+    updated = update_hydrogen_coordinates(system)
+    assert updated == [0, 1, 2]
+    ala_h_slot = HYDROGEN_ATOM_TYPE_ENCODER["ALA"]["H"]
+    assert not np.allclose(system.hydrogen_coordinates[1, ala_h_slot], orig_h1[ala_h_slot])
+    assert np.isnan(system.hydrogen_coordinates[2, hg_slot]).all()

@@ -29,6 +29,9 @@ class HetatmRecord:
     element: str = ""
     charge: str = ""
     record_type: str = "HETATM"
+    before_residue_idx: int | None = None
+    ter_before: bool = False
+    ter_after: bool = False
 
 
 @dataclasses.dataclass

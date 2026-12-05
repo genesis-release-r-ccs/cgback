@@ -229,3 +229,34 @@ def test_build_dataset_with_nonfinite_ca_on_masked_residue():
     assert len(ds["h_offset"]) - 1 == 3
     assert np.isfinite(ds["x"]).all()
     assert np.isfinite(ds["w"]).all()
+
+
+def test_graph_dataloader_item_pin_memory(monkeypatch):
+    item1 = GraphDatasetItem(
+        hu=torch.ones((3, 60), dtype=torch.float32),
+        xw=torch.ones((3, 3), dtype=torch.float32),
+        e=torch.tensor([[0, 1], [1, 0]], dtype=torch.int64),
+        num_h=2,
+        num_u=1,
+    )
+    batch = collate_fn([item1])
+
+    pinned_calls = []
+    orig_pin = torch.Tensor.pin_memory
+
+    def spy_pin(self, device=None):
+        pinned_calls.append((tuple(self.shape), self.dtype))
+        if torch.cuda.is_available():
+            return orig_pin(self)
+        return self.clone()
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", spy_pin)
+    pinned = batch.pin_memory()
+    assert len(pinned_calls) == 6
+    assert pinned is not batch
+    assert torch.equal(pinned.hu, batch.hu)
+    assert torch.equal(pinned.xw, batch.xw)
+    assert torch.equal(pinned.e, batch.e)
+    assert torch.equal(pinned.num_h, batch.num_h)
+    assert torch.equal(pinned.num_u, batch.num_u)
+    assert torch.equal(pinned.mask, batch.mask)

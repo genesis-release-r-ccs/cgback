@@ -83,10 +83,10 @@ HYDROGEN_ATOM_TYPE_ENCODER: OrderedDict[str, OrderedDict[str, int]] = OrderedDic
     ("ALA", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB1", 5), ("HB2", 6), ("HB3", 7)])),
     ("ARG", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6), ("HG2", 7), ("HG3", 8), ("HD2", 9), ("HD3", 10), ("HE", 11), ("HH11", 12), ("HH12", 13), ("HH21", 14), ("HH22", 15)])),
     ("ASN", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6), ("HD21", 7), ("HD22", 8)])),
-    ("ASP", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6)])),
+    ("ASP", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6), ("HD2", 7)])),
     ("CYS", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6), ("HG", 7)])),
     ("GLN", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6), ("HG2", 7), ("HG3", 8), ("HE21", 9), ("HE22", 10)])),
-    ("GLU", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6), ("HG2", 7), ("HG3", 8)])),
+    ("GLU", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6), ("HG2", 7), ("HG3", 8), ("HE2", 9)])),
     ("GLY", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA2", 4), ("HA3", 5)])),
     ("HIS", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB2", 5), ("HB3", 6), ("HD1", 7), ("HE1", 8), ("HD2", 9), ("HE2", 10)])),
     ("ILE", OrderedDict([("H1", 0), ("H2", 1), ("H3", 2), ("H", 3), ("HA", 4), ("HB", 5), ("HG12", 6), ("HG13", 7), ("HG21", 8), ("HG22", 9), ("HG23", 10), ("HD11", 11), ("HD12", 12), ("HD13", 13)])),
@@ -229,6 +229,7 @@ PROTONATION_ALIAS_MAP: dict[str, str] = {
     "LYN": "LYN",
     "LSN": "LYN",
 }
+PROTONATION_OUTPUT_NAMES: frozenset[str] = frozenset(PROTONATION_ALIAS_MAP.values())
 
 ALTERNATIVE_HEAVY_ATOM_NAME: OrderedDict[str, OrderedDict[str, str]] = OrderedDict(
     (
@@ -386,6 +387,7 @@ RESIDUE_HEAVY_HYDROGEN_BOND_NAMES: dict[str, list[list[str]]] = {
         ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
         ["CA", "HA"],
         ["CB", "HB2"], ["CB", "HB3"],
+        ["OD2", "HD2"],
     ],
     "CYS": [
         ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
@@ -405,6 +407,7 @@ RESIDUE_HEAVY_HYDROGEN_BOND_NAMES: dict[str, list[list[str]]] = {
         ["CA", "HA"],
         ["CB", "HB2"], ["CB", "HB3"],
         ["CG", "HG2"], ["CG", "HG3"],
+        ["OE2", "HE2"],
     ],
     "GLY": [
         ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],

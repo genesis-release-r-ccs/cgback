@@ -604,8 +604,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             spinner = reporter.spin(f"backmapping frames from {traj_label}")
 
             def _on_frame(cur_f: int, tot_f: int, rep) -> None:
+                frame_label = f"frame {cur_f}/{tot_f}" if tot_f > 0 else f"frame {cur_f}"
                 spinner.update(
-                    f"frame {cur_f}/{tot_f} {dot} iter {rep.refinement_iterations} {dot} "
+                    f"{frame_label} {dot} iter {rep.refinement_iterations} {dot} "
                     f"artifacts {rep.quality.total_artifacts}"
                 )
                 if args.verbose:

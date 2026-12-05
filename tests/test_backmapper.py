@@ -1,5 +1,6 @@
 import logging
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -7,16 +8,19 @@ import pytest
 import torch
 
 import cgback
+import cgback.backmapper as backmapper_mod
 import cgback.refinement as refinement_mod
-from cgback import BackmapConfig, Backmapper, RefinementConfig, check_quality
+from cgback import BackmapConfig, Backmapper, MinimizationConfig, RefinementConfig, check_quality
 from cgback.clash import find_clashes
 from cgback.hydrogen import find_incorrect_chiral_centers, find_peptide_geometry_errors
+from cgback.minimization import MinimizationResult
 from cgback.penetration import (
     build_ring_neighbor_list,
     find_penetrations,
     find_residues_with_rings,
     initialize_ring_descriptors,
 )
+from cgback.schedulers import CosineScheduler
 from cgback.system import HetatmRecord, System
 from cgback.topology import BACKBONE_ATOM_TYPE_ENCODER, RESIDUE_TYPE_ENCODER
 
@@ -348,3 +352,195 @@ def test_fix_structure_handles_hetatm_clash(caplog):
         app.backmap(system, skip_sampling=True, skip_add_hydrogen=True, inplace=True)
 
     assert "Clash between ALA:0 and HETATM" in caplog.text
+
+
+def test_c01_thread_safe_backmapper_and_diffuser_sample_override():
+    sys_partial = cgback.load(DATA_DIR / "cg_partial.pdb")
+
+    # 1. Concurrent runs with num_timesteps=5 and seed=None (shared model timestep switching)
+    bm_rand = Backmapper(model="S", num_timesteps=5, device="cpu", seed=None)
+
+    def _run_rand(_i: int):
+        out, rep = bm_rand.backmap_with_report(sys_partial)
+        return out.check_quality().is_clean, rep.model
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results_rand = list(pool.map(_run_rand, range(6)))
+    assert all(clean and m == "S" for clean, m in results_rand)
+    assert bm_rand.model is not None and bm_rand.model.num_timesteps == 5
+
+    # 2. Concurrent runs with shared instance generator (seed=42)
+    bm_det = Backmapper(model="S", device="cpu", seed=42)
+
+    def _run_det(_i: int):
+        out, rep = bm_det.backmap_with_report(sys_partial)
+        return out.check_quality().is_clean, np.isfinite(out.heavy_coordinates[:, :4]).all(), rep.seed
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results_det = list(pool.map(_run_det, range(6)))
+    assert all(clean and fin and s == 42 for clean, fin, s in results_det)
+
+    # 3. Diffuser.sample supports explicit num_timesteps / scheduler without mutating self
+    model = bm_det.model
+    assert model is not None
+    orig_steps = model.num_timesteps
+    orig_sched = model.scheduler
+    alt_sched = CosineScheduler(num_timesteps=4)
+    from cgback.dataloader import collate_fn
+    from cgback.dataset import ProteinDataset
+
+    ds = ProteinDataset(sys_partial, cutoff=8.0, indexes=[0], generator=torch.Generator().manual_seed(1))
+    batch = collate_fn([ds[0]])
+    out_alt = model.sample(
+        batch,
+        device="cpu",
+        num_timesteps=4,
+        scheduler=alt_sched,
+        generator=torch.Generator().manual_seed(2),
+    )
+    assert torch.isfinite(out_alt.xw).all()
+    assert model.num_timesteps == orig_steps
+    assert model.scheduler is orig_sched
+
+
+def test_c03_per_call_refinement_model_override():
+    bm = Backmapper(model="S", device="cpu", seed=42)
+    sys_in = cgback.load(DATA_DIR / "cg_2lcn.pdb")
+    out, rep = bm.backmap_with_report(sys_in, refinement=RefinementConfig(model="L"))
+    assert out.check_quality().is_clean
+    assert rep.fix_model == "L"
+    assert bm._fix_model is not None
+    assert bm._fix_model.num_layers == 4
+    assert bm.model is not None and bm.model.num_layers == 2
+
+
+def test_c05_compile_model_varying_batch_sizes(monkeypatch, tmp_path):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    bm = Backmapper(model="S", device="cpu", seed=42, compile_model=True)
+    out_small = bm.backmap(cgback.load(DATA_DIR / "cg_partial.pdb"))
+    out_larger = bm.backmap(cgback.load(DATA_DIR / "cg_2lcn.pdb"))
+    assert out_small.check_quality().is_clean
+    assert out_larger.check_quality().is_clean
+
+
+def test_c07_post_minimization_check_quality_fresh_ca_tree(monkeypatch):
+    monkeypatch.setattr(backmapper_mod, "_resolve_openmm_enabled", lambda: True)
+    monkeypatch.setattr(
+        backmapper_mod,
+        "minimize_energy",
+        lambda *a, **kw: MinimizationResult(initial_energy_kj=10.0, final_energy_kj=5.0, platform="CPU"),
+    )
+
+    seen_ca_trees = []
+    orig_check_quality = backmapper_mod.check_quality
+
+    def spy_check_quality(system, **kwargs):
+        seen_ca_trees.append(kwargs.get("ca_tree"))
+        return orig_check_quality(system, **kwargs)
+
+    monkeypatch.setattr(backmapper_mod, "check_quality", spy_check_quality)
+
+    sys_aa = cgback.load(DATA_DIR / "aa_2lcn.pdb")
+    bm = Backmapper(model="S", device="cpu", seed=42, skip_sampling=True, refinement=RefinementConfig(enabled=False))
+
+    seen_ca_trees.clear()
+    bm.backmap_with_report(sys_aa, minimization=MinimizationConfig(enabled=True, ca_restraint="free"))
+    assert seen_ca_trees[-1] is None
+
+    seen_ca_trees.clear()
+    bm.backmap_with_report(sys_aa, minimization=MinimizationConfig(enabled=True, ca_restraint="frozen"))
+    assert seen_ca_trees[-1] is None  # refinement disabled -> initial ca_tree was None
+
+    bm_ref = Backmapper(model="S", device="cpu", seed=42, skip_sampling=True)
+    seen_ca_trees.clear()
+    bm_ref.backmap_with_report(sys_aa, minimization=MinimizationConfig(enabled=True, ca_restraint="frozen"))
+    assert seen_ca_trees[-1] is not None
+
+    seen_ca_trees.clear()
+    bm_ref.backmap_with_report(sys_aa, minimization=MinimizationConfig(enabled=True, ca_restraint="free"))
+    assert seen_ca_trees[-1] is None
+
+
+def test_c09_warm_start_incomplete_cb_falls_back_to_noise(monkeypatch):
+    prev = cgback.load(DATA_DIR / "aa_2lcn.pdb")
+    # Residue 1 is TRP (has CB at slot 5); corrupt CB to NaN while keeping N/CA finite
+    prev.heavy_coordinates[1, 5] = np.nan
+    curr = cgback.load(DATA_DIR / "cg_2lcn.pdb")
+
+    bm = Backmapper(model="S", device="cpu", seed=42)
+    seen_warm = []
+    orig_denoise = bm._denoise_dataset_streaming
+
+    def spy_denoise(dataset, **kwargs):
+        seen_warm.append((kwargs.get("warm_start_noise"), kwargs.get("start_timestep")))
+        return orig_denoise(dataset, **kwargs)
+
+    monkeypatch.setattr(bm, "_denoise_dataset_streaming", spy_denoise)
+    out, _ = bm.backmap_with_report(curr, warm_start_from=prev, warm_start_step=8)
+    assert seen_warm[0] == (False, None)
+    assert out.check_quality().is_clean
+    assert np.isfinite(out.heavy_coordinates[1, 5]).all()
+
+
+def test_c10_backmap_file_num_samples_preserves_base_seed_and_aggregates_warnings(monkeypatch, tmp_path):
+    bm = Backmapper(model="S", device="cpu", seed=100)
+    orig_bwr = bm.backmap_with_report
+    counter = {"k": 0}
+
+    def wrapped_bwr(system, **kwargs):
+        res, rep = orig_bwr(system, **kwargs)
+        counter["k"] += 1
+        rep.warnings.append(f"sample_warn_{counter['k']}")
+        return res, rep
+
+    monkeypatch.setattr(bm, "backmap_with_report", wrapped_bwr)
+    out_pdb = tmp_path / "ensemble.pdb"
+    bm.backmap_file(DATA_DIR / "cg_partial.pdb", out_pdb, seed=50, num_samples=3)
+    assert bm.last_report is not None
+    assert bm.last_report.seed == 50
+    assert bm.last_report.num_frames == 3
+    assert bm.last_report.warnings == ["sample_warn_1", "sample_warn_2", "sample_warn_3"]
+
+
+def test_c01_concurrent_warm_start_and_refinement_timesteps_race():
+    sys_cg = cgback.load(DATA_DIR / "cg_partial.pdb")
+    sys_aa = cgback.load(DATA_DIR / "aa_partial.pdb")
+    bm = Backmapper(model="S", num_timesteps=5, device="cpu", seed=None)
+    bm._ensure_primary_model()
+    assert bm.model is not None and bm.model.num_timesteps == 5
+
+    observed_start_steps: list[int] = []
+    orig_denoise = bm._denoise_dataset_streaming
+
+    def spy_denoise(dataset, *, model, start_timestep=None, **kwargs):
+        if start_timestep is not None:
+            observed_start_steps.append(int(start_timestep))
+        return orig_denoise(dataset, model=model, start_timestep=start_timestep, **kwargs)
+
+    bm._denoise_dataset_streaming = spy_denoise  # type: ignore[method-assign]
+
+    def _worker(i: int):
+        if i % 2 == 0:
+            # Concurrent primary sampling with warm_start_step=8 > num_timesteps=5
+            out, _ = bm.backmap_with_report(
+                sys_cg,
+                seed=i + 1,
+                warm_start_from=sys_aa,
+                warm_start_step=8,
+                refinement=RefinementConfig(enabled=False),
+            )
+            return bool(np.isfinite(out.heavy_coordinates[:, :4]).all())
+        # Concurrent refinement temporarily switching fix_model.num_timesteps to 20
+        bad = sys_aa.clone()
+        bad.heavy_coordinates[0, 5] = bad.heavy_coordinates[2, 5]
+        out, _ = bm.backmap_with_report(bad, seed=i + 100, skip_sampling=True)
+        return out.check_quality().is_clean
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(_worker, range(8)))
+
+    assert all(outcomes)
+    assert len(observed_start_steps) == 4
+    assert all(1 <= s <= 5 for s in observed_start_steps)
+    assert bm.model.num_timesteps == 5

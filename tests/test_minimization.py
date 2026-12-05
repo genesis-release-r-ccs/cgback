@@ -62,6 +62,7 @@ def _install_fake_openmm(
     fail_context=False,
     fail_platforms=(),
     platforms=("CPU", "Reference"),
+    system_forces=None,
 ):
     recorded = {
         "forcefield_args": None,
@@ -213,6 +214,10 @@ def _install_fake_openmm(
     class FakeOpenMMSystem:
         def __init__(self, num_particles):
             self._num_particles = num_particles
+            self._forces = list(system_forces) if system_forces is not None else []
+
+        def getForces(self):
+            return list(self._forces)
 
         def setParticleMass(self, index, mass):
             recorded["particle_masses"][index] = mass.value if isinstance(mass, _Qty) else mass
@@ -631,3 +636,166 @@ def test_interchain_disulfide_and_cter_oxt_bonds(monkeypatch):
     assert frozenset({("A", "2", "C"), ("B", "1", "N")}) not in undirected_bonds
     assert frozenset({("A", "2", "C"), ("A", "2", "OXT")}) in undirected_bonds
     assert frozenset({("B", "2", "C"), ("B", "2", "OXT")}) in undirected_bonds
+
+
+def test_c02_custom_gb_force_hetatm_obstacle_non_zero_or(monkeypatch):
+    class CustomGBForce:
+        def __init__(self, param_names):
+            self._names = list(param_names)
+            self.added_particles = []
+
+        def getNumPerParticleParameters(self):
+            return len(self._names)
+
+        def getPerParticleParameterName(self, idx):
+            return self._names[idx]
+
+        def addParticle(self, params):
+            self.added_particles.append(list(params))
+
+    gb_gbn2 = CustomGBForce(["charge", "or", "sr", "alpha", "beta", "gamma"])
+    _install_fake_openmm(monkeypatch, system_forces=[gb_gbn2])
+
+    sys_het = _two_cys_system()
+    sys_het.hetatm_records = [
+        HetatmRecord("ZN", " ", "ZN", "A", 501, " ", 15.0, 0.0, 0.0, element="ZN")
+    ]
+    sys_het.hetatm_coordinates = np.array([[15.0, 0.0, 0.0]], dtype=np.float32)
+
+    minimize_energy(sys_het, hetatm_obstacles=True, device="cpu")
+    assert len(gb_gbn2.added_particles) == 1
+    params = gb_gbn2.added_particles[0]
+    assert params[0] == pytest.approx(0.0)
+    assert params[1] == pytest.approx(0.15)
+    assert params[2:] == [0.0, 0.0, 0.0, 0.0]
+
+    # Fallback when getPerParticleParameterName is absent sets index 1 ("or") to 0.15
+    class LegacyCustomGBForce:
+        def __init__(self):
+            self.added_particles = []
+
+        def getNumPerParticleParameters(self):
+            return 3
+
+        def addParticle(self, params):
+            self.added_particles.append(list(params))
+
+    CustomGBForce_legacy = type("CustomGBForce", (LegacyCustomGBForce,), {})
+    gb_legacy = CustomGBForce_legacy()
+    _install_fake_openmm(monkeypatch, system_forces=[gb_legacy])
+    minimize_energy(sys_het, hetatm_obstacles=True, device="cpu")
+    assert gb_legacy.added_particles == [[0.0, 0.15, 0.0]]
+
+
+def test_c06_small_pbc_box_clamps_hetatm_obstacle_cutoff(monkeypatch):
+    recorded = _install_fake_openmm(monkeypatch)
+    sys_small = _two_cys_system()
+    sys_small.cryst1 = "CRYST1    8.000    8.000    8.000  90.00  90.00  90.00 P 1           1"
+    sys_small.hetatm_records = [
+        HetatmRecord("ZN", " ", "ZN", "A", 501, " ", 4.0, 0.0, 0.0, element="ZN")
+    ]
+    sys_small.hetatm_coordinates = np.array([[4.0, 0.0, 0.0]], dtype=np.float32)
+
+    minimize_energy(sys_small, cutoff=15.0, pbc=True, hetatm_obstacles=True, device="cpu")
+    effective_cutoff_nm = recorded["nonbonded_cutoff"]
+    assert effective_cutoff_nm == pytest.approx(0.392, abs=1e-4)
+    nb_forces = [f for f in recorded["added_forces"] if hasattr(f, "cutoff_distance")]
+    assert len(nb_forces) == 1
+    assert nb_forces[0].cutoff_distance <= effective_cutoff_nm + 1e-9
+    assert nb_forces[0].cutoff_distance == pytest.approx(0.392, abs=1e-4)
+
+
+def test_c08_ignore_existing_false_pins_unmasked_ca_and_excludes_restraint(monkeypatch, caplog):
+    # _two_cys_system has heavy_mask = [False, True]
+    recorded = _install_fake_openmm(monkeypatch)
+    logger = logging.getLogger("cgback.test.c08.free")
+    with caplog.at_level(logging.WARNING, logger="cgback.test.c08.free"):
+        minimize_energy(
+            _two_cys_system(),
+            ignore_existing=False,
+            ca_restraint="free",
+            device="cpu",
+            logger=logger,
+        )
+    topo = recorded["topology"]
+    pinned = {(a.residue.id, a.name) for a in topo.atoms() if a.index in recorded["particle_masses"]}
+    assert ("10", "CA") in pinned
+    assert ("11", "CA") not in pinned
+    assert "Pinning CA atoms on 1 unmasked" in caplog.text
+
+    # Harmonic restraint: unmasked CA ("10") is pinned and excluded from CustomExternalForce
+    caplog.clear()
+    recorded = _install_fake_openmm(monkeypatch)
+    minimize_energy(
+        _two_cys_system(),
+        ignore_existing=False,
+        ca_restraint=500.0,
+        device="cpu",
+        logger=logger,
+    )
+    topo = recorded["topology"]
+    pinned = {(a.residue.id, a.name) for a in topo.atoms() if a.index in recorded["particle_masses"]}
+    assert ("10", "CA") in pinned
+    assert ("11", "CA") not in pinned
+    ext_forces = [f for f in recorded["added_forces"] if hasattr(f, "globals") and "k_ca" in f.globals]
+    assert len(ext_forces) == 1
+    assert len(ext_forces[0].particles) == 1
+    res11_ca_idx = next(a.index for a in topo.atoms() if a.residue.id == "11" and a.name == "CA")
+    assert ext_forces[0].particles[0][0] == res11_ca_idx
+
+    # When all residues are unmasked, CustomExternalForce is not added at all
+    sys_all_unmasked = _two_cys_system()
+    sys_all_unmasked.heavy_mask[:] = False
+    recorded = _install_fake_openmm(monkeypatch)
+    minimize_energy(
+        sys_all_unmasked,
+        ignore_existing=False,
+        ca_restraint=500.0,
+        device="cpu",
+        logger=None,
+    )
+    ext_forces_none = [
+        f for f in recorded["added_forces"] if hasattr(f, "globals") and "k_ca" in f.globals
+    ]
+    assert ext_forces_none == []
+
+
+def test_a2_protonation_residue_names_and_cym_disulfide_skip(monkeypatch):
+    recorded = _install_fake_openmm(monkeypatch)
+    sys_cym = _two_cys_system()
+    sys_cym.protonation_states = np.array(["CYM", "CYX"], dtype=object)
+
+    minimize_energy(sys_cym, device="cpu", logger=None)
+    topo = recorded["topology"]
+    assert [r.name for r in topo.residues] == ["CYM", "CYX"]
+    # SG-SG disulfide must be skipped when either partner is CYM
+    bond_pairs = {(a.residue.id, a.name, b.residue.id, b.name) for a, b in topo.bonds}
+    assert ("10", "SG", "11", "SG") not in bond_pairs
+    assert ("10", "C", "11", "N") in bond_pairs
+
+
+def test_real_openmm_hetatm_gbn2_and_obc():
+    pytest.importorskip("openmm")
+    sys_base = cgback.load("tests/data/cg_2lcn.pdb")
+    engine = cgback.Backmapper(model="S", device="cpu", seed=42)
+    aa_sys = engine.backmap(sys_base)
+    aa_sys.hetatm_records = [
+        HetatmRecord("ZN", " ", "ZN", "Z", 501, " ", 10.0, 0.0, 0.0, element="ZN")
+    ]
+    aa_sys.hetatm_coordinates = np.array([[10.0, 0.0, 0.0]], dtype=np.float32)
+
+    for solvent in ("gbn2", "obc"):
+        sys_run = aa_sys.clone()
+        res = minimize_energy(
+            sys_run,
+            iterations=25,
+            force_field="amber14",
+            solvent=solvent,
+            hetatm_obstacles=True,
+            device="cpu",
+        )
+        assert res.initial_energy_kj is not None
+        assert res.final_energy_kj is not None
+        assert np.isfinite(res.final_energy_kj)
+        assert res.final_energy_kj <= res.initial_energy_kj
+        assert sys_run.check_quality().is_clean

@@ -37,6 +37,7 @@ from cgback.topology import (
     NUM_HEAVY_SLOTS,
     NUM_HYDROGEN_SLOTS,
     PROTONATION_ALIAS_MAP,
+    PROTONATION_OUTPUT_NAMES,
     RESIDUE_TYPE_123,
     RESIDUE_TYPE_321,
     RESIDUE_TYPE_DECODER,
@@ -172,6 +173,23 @@ def _parse_pdb_int(raw: str, default: int = 0) -> int:
                     raise ValueError(f"Invalid residue number: {raw!r}")
                 val = val * 36 + idx
             return val - 10 * (36**3) + 10000 + 26 * (36**3)
+    if width == 5:
+        if "A" <= first <= "Z":
+            val = 0
+            for ch in s:
+                idx = _BASE36_UPPER.find(ch)
+                if idx < 0:
+                    raise ValueError(f"Invalid atom serial: {raw!r}")
+                val = val * 36 + idx
+            return val - 10 * (36**4) + 100000
+        if "a" <= first <= "z":
+            val = 0
+            for ch in s:
+                idx = _BASE36_LOWER.find(ch)
+                if idx < 0:
+                    raise ValueError(f"Invalid atom serial: {raw!r}")
+                val = val * 36 + idx
+            return val - 10 * (36**4) + 100000 + 26 * (36**4)
     try:
         return int(s, 16)
     except ValueError as exc:
@@ -226,12 +244,13 @@ def determine_hydrogen_mask(
     *,
     heavy_coordinates: NDArray[np.float32] | None = None,
     disulfide_residues: AbstractSet[int] | None = None,
+    protonation_states: NDArray[np.object_] | None = None,
 ) -> NDArray[np.bool_]:
     """Determine which residues are missing required hydrogens.
 
     Accounts for N-terminal hydrogens, proline's missing amide H, histidine
-    ``HD1``/``HE2`` protonation states, and disulfide-bonded cysteines (``CYX``)
-    which legitimately omit ``HG``.
+    ``HID``/``HIE``/``HIP`` protonation states, carboxylic ``ASH``/``GLH``
+    protons, neutral ``LYN``, and ``CYX``/``CYM`` cysteines without ``HG``.
     """
     num_residues = len(residue_types)
     if num_residues == 0:
@@ -254,6 +273,11 @@ def determine_hydrogen_mask(
         residue_name = RESIDUE_TYPE_DECODER[res_type]
         coords = hydrogen_coordinates[residue]
         is_nter = (int(loc_types[residue]) & nter_flag) == nter_flag
+        prot = (
+            str(protonation_states[residue] or "").strip().upper()
+            if protonation_states is not None
+            else ""
+        )
 
         if residue_name == "HIS":
             if is_nter:
@@ -267,29 +291,38 @@ def determine_hydrogen_mask(
                     not np.isfinite(coords[3:7]).all()
                     or not np.isfinite(coords[8:10]).all()
                 )
-            missing_ring_nh = (
-                not np.isfinite(coords[7]).all() and not np.isfinite(coords[10]).all()
-            )
+            if prot == "HIP":
+                missing_ring_nh = not np.isfinite(coords[7]).all() or not np.isfinite(coords[10]).all()
+            elif prot == "HID":
+                missing_ring_nh = not np.isfinite(coords[7]).all()
+            elif prot == "HIE":
+                missing_ring_nh = not np.isfinite(coords[10]).all()
+            else:
+                missing_ring_nh = (
+                    not np.isfinite(coords[7]).all() and not np.isfinite(coords[10]).all()
+                )
             hydrogen_mask[residue] = missing_core or missing_ring_nh
         elif residue_name == "PRO":
             start = 0 if is_nter else 2
             hydrogen_mask[residue] = not np.isfinite(coords[start:num_atoms]).all()
-        elif residue_name == "CYS" and residue in disulfide_set:
-            # Disulfide-bonded CYS (CYX) has no HG (slot 7)
-            end = 7
+        else:
+            if residue_name == "CYS" and (residue in disulfide_set or prot in ("CYX", "CYM")):
+                end = 7
+            elif residue_name == "LYS" and prot == "LYN":
+                end = 15
+            elif residue_name == "ASP":
+                end = 8 if (prot == "ASH" or np.isfinite(coords[7]).all()) else 7
+            elif residue_name == "GLU":
+                end = 10 if (prot == "GLH" or np.isfinite(coords[9]).all()) else 9
+            else:
+                end = num_atoms
+
             if is_nter:
                 hydrogen_mask[residue] = (
                     not np.isfinite(coords[0:3]).all() or not np.isfinite(coords[4:end]).all()
                 )
             else:
                 hydrogen_mask[residue] = not np.isfinite(coords[3:end]).all()
-        else:
-            if is_nter:
-                hydrogen_mask[residue] = (
-                    not np.isfinite(coords[0:3]).all() or not np.isfinite(coords[4:num_atoms]).all()
-                )
-            else:
-                hydrogen_mask[residue] = not np.isfinite(coords[3:num_atoms]).all()
 
     return hydrogen_mask
 
@@ -387,7 +420,7 @@ def _record_hetatm(
     hetatm_records: list[HetatmRecord],
     hetatm_by_key: dict[tuple[str, str, str, int, str, str], tuple[tuple[int, str], int]],
     rec: HetatmRecord,
-) -> None:
+) -> int:
     rank = _altloc_rank(rec.alt_loc)
     key = (rec.record_type, rec.res_name, rec.chain_name, rec.res_num, rec.ins_code, rec.atom_name)
     existing = hetatm_by_key.get(key)
@@ -395,12 +428,18 @@ def _record_hetatm(
         prev_rank, existing_idx = existing
         if rec.alt_loc not in (" ", ".", "?") or prev_rank != (0, ""):
             if rank < prev_rank:
+                prev = hetatm_records[existing_idx]
+                rec.ter_before = prev.ter_before or rec.ter_before
+                rec.ter_after = prev.ter_after or rec.ter_after
+                if prev.before_residue_idx is not None:
+                    rec.before_residue_idx = prev.before_residue_idx
                 hetatm_records[existing_idx] = rec
                 hetatm_by_key[key] = (rank, existing_idx)
-            return
+            return existing_idx
     idx = len(hetatm_records)
     hetatm_records.append(rec)
     hetatm_by_key[key] = (rank, idx)
+    return idx
 
 
 def _assemble_system(
@@ -508,7 +547,11 @@ def _assemble_system(
         loc_types = determine_loc_types(chain_ids)
         heavy_mask = determine_heavy_mask(residue_types, loc_types, heavy_coordinates)
         hydrogen_mask = determine_hydrogen_mask(
-            residue_types, loc_types, hydrogen_coordinates, heavy_coordinates=heavy_coordinates
+            residue_types,
+            loc_types,
+            hydrogen_coordinates,
+            heavy_coordinates=heavy_coordinates,
+            protonation_states=protonation_states,
         )
 
     hetatm_coords_list = [
@@ -605,10 +648,14 @@ def systems_from_pdb_path(
     current_chain_key: str | None = None
     current_res_key: tuple[str, int, str] | None = None
     chain_counter: int = -1
+    last_record_kind: str | None = None
+    pending_ter_for_passthrough = False
+    last_passthrough_atom_idx: int | None = None
 
     def _flush_model() -> None:
         nonlocal residues, hetatm_records, hetatm_by_key
         nonlocal force_new_chain, current_chain_key, current_res_key, chain_counter
+        nonlocal last_record_kind, pending_ter_for_passthrough, last_passthrough_atom_idx
         if residues or hetatm_records:
             models_data.append((residues, hetatm_records))
         residues = []
@@ -618,6 +665,9 @@ def systems_from_pdb_path(
         current_chain_key = None
         current_res_key = None
         chain_counter = -1
+        last_record_kind = None
+        pending_ter_for_passthrough = False
+        last_passthrough_atom_idx = None
 
     try:
         with _open_read(path) as f:
@@ -648,10 +698,14 @@ def systems_from_pdb_path(
                     continue
 
                 if line.startswith("TER"):
-                    if residues:
+                    if last_record_kind == "PASSTHROUGH_ATOM" and last_passthrough_atom_idx is not None:
+                        hetatm_records[last_passthrough_atom_idx].ter_after = True
+                    elif residues:
                         residues[-1].ter_after = True
                     force_new_chain = True
                     current_res_key = None
+                    pending_ter_for_passthrough = True
+                    last_record_kind = None
                     continue
 
                 is_atom = line.startswith("ATOM  ")
@@ -694,6 +748,8 @@ def systems_from_pdb_path(
                 res_type = RESIDUE_TYPE_ENCODER.get(res_name)
 
                 if (is_atom or is_poly_mse) and res_type is not None:
+                    pending_ter_for_passthrough = False
+                    last_record_kind = "POLY"
                     try:
                         res_num = _parse_pdb_int(res_num_str)
                     except ValueError as exc:
@@ -772,11 +828,28 @@ def systems_from_pdb_path(
                 else:
                     if is_atom:
                         passthrough_atom_resnames.add(raw_res_name)
+                        rec_before_idx: int | None = len(residues)
+                        rec_ter_before = pending_ter_for_passthrough or (
+                            last_record_kind == "POLY"
+                            and bool(residues)
+                            and raw_chain != residues[-1].raw_chain
+                        )
+                        if (
+                            last_record_kind == "PASSTHROUGH_ATOM"
+                            and last_passthrough_atom_idx is not None
+                            and raw_chain != hetatm_records[last_passthrough_atom_idx].chain_name
+                        ):
+                            hetatm_records[last_passthrough_atom_idx].ter_after = True
+                            rec_ter_before = True
+                        pending_ter_for_passthrough = False
+                    else:
+                        rec_before_idx = None
+                        rec_ter_before = False
                     try:
                         res_num = _parse_pdb_int(res_num_str, default=0)
                     except ValueError:
                         res_num = 0
-                    _record_hetatm(
+                    saved_idx = _record_hetatm(
                         hetatm_records,
                         hetatm_by_key,
                         HetatmRecord(
@@ -794,8 +867,14 @@ def systems_from_pdb_path(
                             element=element,
                             charge=charge,
                             record_type="ATOM" if is_atom else "HETATM",
+                            before_residue_idx=rec_before_idx,
+                            ter_before=rec_ter_before,
+                            ter_after=False,
                         ),
                     )
+                    if is_atom:
+                        last_record_kind = "PASSTHROUGH_ATOM"
+                        last_passthrough_atom_idx = saved_idx
     except FileNotFoundError:
         raise
     except OSError as exc:
@@ -972,8 +1051,8 @@ def systems_from_cif_path(
             model_residues[model_num] = []
             model_hetatms[model_num] = []
             model_het_keys[model_num] = {}
-            # [current_chain_key, current_res_key, chain_counter]
-            model_state[model_num] = [None, None, -1]
+            # [current_chain_key, current_res_key, chain_counter, last_kind, last_pt_chain, last_pt_idx]
+            model_state[model_num] = [None, None, -1, None, None, None]
         return (
             model_residues[model_num],
             model_hetatms[model_num],
@@ -1060,7 +1139,20 @@ def systems_from_cif_path(
                 ) from exc
 
             protonation = PROTONATION_ALIAS_MAP.get(raw_res_name, "")
-            current_chain_key, current_res_key, chain_counter = state
+            (
+                current_chain_key,
+                current_res_key,
+                chain_counter,
+                last_kind,
+                last_pt_chain,
+                last_pt_idx,
+            ) = state
+            if (
+                last_kind == "PASSTHROUGH_ATOM"
+                and last_pt_idx is not None
+                and chain_split_key != last_pt_chain
+            ):
+                hetatm_records[last_pt_idx].ter_after = True
             new_chain = current_chain_key is None or chain_split_key != current_chain_key
             res_key = (chain_split_key, res_num, ins_code)
             new_residue = new_chain or (res_key != current_res_key)
@@ -1109,11 +1201,13 @@ def systems_from_cif_path(
                         state[0] = current_chain_key
                         state[1] = current_res_key
                         state[2] = chain_counter
+                        state[3] = "POLY"
                         return
 
             state[0] = current_chain_key
             state[1] = current_res_key
             state[2] = chain_counter
+            state[3] = "POLY"
 
             res_idx = len(residues) - 1
             _insert_atom(
@@ -1132,11 +1226,28 @@ def systems_from_cif_path(
         else:
             if group_pdb == "ATOM":
                 passthrough_atom_resnames.add(raw_res_name)
+                rec_before_idx = len(residues)
+                rec_ter_before = False
+                last_kind = state[3]
+                last_pt_chain = state[4]
+                last_pt_idx = state[5]
+                if last_kind == "PASSTHROUGH_ATOM" and last_pt_idx is not None:
+                    if chain_split_key != last_pt_chain:
+                        hetatm_records[last_pt_idx].ter_after = True
+                        rec_ter_before = True
+                elif last_kind == "POLY" and residues:
+                    prev_res = residues[-1]
+                    if chain_split_key != (prev_res.label_chain, prev_res.raw_chain):
+                        rec_ter_before = True
+                        prev_res.ter_after = True
+            else:
+                rec_before_idx = None
+                rec_ter_before = False
             try:
                 res_num = int(seq_str) if seq_str else 0
             except ValueError:
                 res_num = 0
-            _record_hetatm(
+            saved_idx = _record_hetatm(
                 hetatm_records,
                 hetatm_by_key,
                 HetatmRecord(
@@ -1154,8 +1265,15 @@ def systems_from_cif_path(
                     element=element,
                     charge=charge,
                     record_type=group_pdb,
+                    before_residue_idx=rec_before_idx,
+                    ter_before=rec_ter_before,
+                    ter_after=False,
                 ),
             )
+            if group_pdb == "ATOM":
+                state[3] = "PASSTHROUGH_ATOM"
+                state[4] = chain_split_key
+                state[5] = saved_idx
 
     _CELL_TAGS = frozenset({
         "_cell.length_a",
@@ -1270,6 +1388,11 @@ def systems_from_cif_path(
             "(use --all-models to process every model)."
         )
 
+    for m in model_order:
+        st = model_state[m]
+        if st[3] == "PASSTHROUGH_ATOM" and st[5] is not None:
+            model_hetatms[m][st[5]].ter_after = True
+
     if not model_order:
         return [
             _assemble_system(
@@ -1337,6 +1460,32 @@ def _format_pdb_resnum(res_num: int) -> str:
     return f"{-(((-res_num - 1) % 999) + 1):>4}"
 
 
+def _format_pdb_serial(atom_id: int) -> str:
+    """Format a 5-column PDB atom serial (1-indexed) using Hybrid-36 beyond 99999."""
+    serial = atom_id + 1
+    if 1 <= serial <= 99999:
+        return f"{serial:>5}"
+    if serial >= 100000:
+        offset = serial - 100000
+        upper_span = 26 * (36**4)
+        if offset < upper_span:
+            val = offset + 10 * (36**4)
+            chars = []
+            for _ in range(5):
+                val, rem = divmod(val, 36)
+                chars.append(_BASE36_UPPER[rem])
+            return "".join(reversed(chars))
+        lower_offset = offset - upper_span
+        if lower_offset < upper_span:
+            val = lower_offset + 10 * (36**4)
+            chars = []
+            for _ in range(5):
+                val, rem = divmod(val, 36)
+                chars.append(_BASE36_LOWER[rem])
+            return "".join(reversed(chars))
+    return f"{((serial - 1) % 99999) + 1:>5}"
+
+
 def _format_pdb_atom_name(atom_name: str, element: str) -> str:
     """Format PDB columns 13-16 per wwPDB v3.30 alignment rules."""
     if len(atom_name) >= 4 or len(element) == 2:
@@ -1374,19 +1523,93 @@ def _write_pdb_body(
     residue_id = 0
     current_chain_id = None
     fallback_chain = next(chain_names_gen)
+    just_wrote_ter = False
+    warned_long_resnames: set[str] = set()
+    n_res = len(system)
 
-    for idx in range(len(system)):
+    atom_passthrough_buckets: dict[int, list[HetatmRecord]] = {}
+    trailing_hetatms: list[HetatmRecord] = []
+    if system.hetatm_records:
+        for rec in system.hetatm_records:
+            if (
+                rec.record_type == "ATOM"
+                and rec.before_residue_idx is not None
+                and 0 <= rec.before_residue_idx <= n_res
+            ):
+                atom_passthrough_buckets.setdefault(rec.before_residue_idx, []).append(rec)
+            else:
+                trailing_hetatms.append(rec)
+
+    def _emit_passthrough_rec(rec: HetatmRecord) -> None:
+        nonlocal atom_id, just_wrote_ter
+        serial_fmt = _format_pdb_serial(atom_id)
+        res_num_fmt = _format_pdb_resnum(int(rec.res_num))
+        chain_char = rec.chain_name[0] if rec.chain_name else " "
+        ins_char = rec.ins_code[0] if rec.ins_code else " "
+        alt_char = rec.alt_loc[0] if rec.alt_loc else " "
+        elem_str = (rec.element or (rec.atom_name[0] if rec.atom_name else " "))[:2]
+        charge_str = (rec.charge or "")[:2]
+        atom_field = _format_pdb_atom_name(rec.atom_name, elem_str)
+        rec_tag = "ATOM  " if rec.record_type == "ATOM" else "HETATM"
+        raw_res_stripped = rec.res_name.strip()
+        res_name_3 = raw_res_stripped[:3]
+        if len(raw_res_stripped) > 3 and raw_res_stripped not in warned_long_resnames:
+            warned_long_resnames.add(raw_res_stripped)
+            _LOGGER.warning(
+                f"Truncating residue name {raw_res_stripped!r} to {res_name_3!r} for 3-character PDB format."
+            )
+        pdb.write(
+            f"{rec_tag}{serial_fmt} {atom_field}{alt_char}{res_name_3:<3} "
+            f"{chain_char}{res_num_fmt:>4}{ins_char}   "
+            f"{_format_pdb_coord(rec.x)}{_format_pdb_coord(rec.y)}{_format_pdb_coord(rec.z)}"
+            f"{rec.occupancy:>6.2f}{rec.b_factor:>6.2f}          "
+            f"{elem_str:>2}{charge_str:<2}\n"
+        )
+        atom_id += 1
+        just_wrote_ter = False
+
+    def _emit_atom_bucket(bucket: list[HetatmRecord], *, chain_changed: bool) -> None:
+        nonlocal just_wrote_ter
+        ter_emitted = just_wrote_ter
+        for rec in bucket:
+            if rec.ter_before and atom_id > 0 and not just_wrote_ter:
+                pdb.write("TER\n")
+                just_wrote_ter = True
+                ter_emitted = True
+            _emit_passthrough_rec(rec)
+            if rec.ter_after:
+                pdb.write("TER\n")
+                just_wrote_ter = True
+                ter_emitted = True
+        if chain_changed and not ter_emitted and not just_wrote_ter and atom_id > 0:
+            pdb.write("TER\n")
+            just_wrote_ter = True
+
+    for idx in range(n_res):
         chain_id = int(system.chain_ids[idx])
+        chain_changed = False
         if current_chain_id is None:
             current_chain_id = chain_id
         elif current_chain_id != chain_id:
+            chain_changed = True
             current_chain_id = chain_id
-            pdb.write("TER\n")
             residue_id = 0
             fallback_chain = next(chain_names_gen)
 
+        bucket = atom_passthrough_buckets.get(idx)
+        if bucket:
+            _emit_atom_bucket(bucket, chain_changed=chain_changed)
+        elif chain_changed and not just_wrote_ter and atom_id > 0:
+            pdb.write("TER\n")
+            just_wrote_ter = True
+
         residue_type = int(system.residue_types[idx])
-        residue_name = RESIDUE_TYPE_DECODER[residue_type]
+        prot = (
+            str(system.protonation_states[idx] or "").strip().upper()
+            if system.protonation_states is not None
+            else ""
+        )
+        residue_name = prot if prot in PROTONATION_OUTPUT_NAMES else RESIDUE_TYPE_DECODER[residue_type]
 
         if system.chain_names is not None:
             raw_chain = str(system.chain_names[idx])
@@ -1430,14 +1653,15 @@ def _write_pdb_body(
                 and np.isfinite(system.heavy_b_factors[idx, atom_type])
                 else ca_bfac
             )
-            serial = (atom_id % 99999) + 1
+            serial_fmt = _format_pdb_serial(atom_id)
             pdb.write(
-                f"ATOM  {serial:>5} {atom_field} {residue_name:<3} "
+                f"ATOM  {serial_fmt} {atom_field} {residue_name:<3} "
                 f"{chain_char}{res_num_fmt:>4}{ins_char}   "
                 f"{_format_pdb_coord(x)}{_format_pdb_coord(y)}{_format_pdb_coord(z)}"
                 f"{occ:>6.2f}{bfac:>6.2f}          {elem:>2}  \n"
             )
             atom_id += 1
+            just_wrote_ter = False
 
         hydrogen_coords = system.hydrogen_coordinates[idx]
         h_names = HYDROGEN_ATOM_TYPE_DECODER[residue_type]
@@ -1453,39 +1677,27 @@ def _write_pdb_body(
                 and np.isfinite(system.hydrogen_b_factors[idx, atom_type])
                 else ca_bfac
             )
-            serial = (atom_id % 99999) + 1
+            serial_fmt = _format_pdb_serial(atom_id)
             pdb.write(
-                f"ATOM  {serial:>5} {atom_field} {residue_name:<3} "
+                f"ATOM  {serial_fmt} {atom_field} {residue_name:<3} "
                 f"{chain_char}{res_num_fmt:>4}{ins_char}   "
                 f"{_format_pdb_coord(x)}{_format_pdb_coord(y)}{_format_pdb_coord(z)}"
                 f"  1.00{bfac:>6.2f}           H  \n"
             )
             atom_id += 1
+            just_wrote_ter = False
 
         residue_id += 1
 
-    if len(system) > 0:
+    trailing_atom_bucket = atom_passthrough_buckets.get(n_res)
+    if trailing_atom_bucket:
+        _emit_atom_bucket(trailing_atom_bucket, chain_changed=False)
+    elif n_res > 0 and not just_wrote_ter:
         pdb.write("TER\n")
+        just_wrote_ter = True
 
-    if system.hetatm_records:
-        for rec in system.hetatm_records:
-            serial = (atom_id % 99999) + 1
-            res_num_fmt = _format_pdb_resnum(int(rec.res_num))
-            chain_char = rec.chain_name[0] if rec.chain_name else " "
-            ins_char = rec.ins_code[0] if rec.ins_code else " "
-            alt_char = rec.alt_loc[0] if rec.alt_loc else " "
-            elem_str = (rec.element or (rec.atom_name[0] if rec.atom_name else " "))[:2]
-            charge_str = (rec.charge or "")[:2]
-            atom_field = _format_pdb_atom_name(rec.atom_name, elem_str)
-            rec_tag = "ATOM  " if rec.record_type == "ATOM" else "HETATM"
-            pdb.write(
-                f"{rec_tag}{serial:>5} {atom_field}{alt_char}{rec.res_name:<3} "
-                f"{chain_char}{res_num_fmt:>4}{ins_char}   "
-                f"{_format_pdb_coord(rec.x)}{_format_pdb_coord(rec.y)}{_format_pdb_coord(rec.z)}"
-                f"{rec.occupancy:>6.2f}{rec.b_factor:>6.2f}          "
-                f"{elem_str:>2}{charge_str:<2}\n"
-            )
-            atom_id += 1
+    for rec in trailing_hetatms:
+        _emit_passthrough_rec(rec)
 
     if write_end:
         pdb.write("END\n")
@@ -1632,7 +1844,12 @@ def _write_cif_model_rows(
             current_label_chain = _alloc_label_chain(auth_chain_c)
 
         residue_type = int(system.residue_types[idx])
-        residue_name = RESIDUE_TYPE_DECODER[residue_type]
+        prot = (
+            str(system.protonation_states[idx] or "").strip().upper()
+            if system.protonation_states is not None
+            else ""
+        )
+        residue_name = prot if prot in PROTONATION_OUTPUT_NAMES else RESIDUE_TYPE_DECODER[residue_type]
 
         label_seq = residue_id + 1
         if system.residue_numbers is not None:
@@ -1700,6 +1917,7 @@ def _write_cif_model_rows(
 
         residue_id += 1
 
+    het_label_chain_map: dict[tuple[str, str], str] = {}
     if system.hetatm_records:
         for rec in system.hetatm_records:
             elem = _format_cif_field(
@@ -1712,9 +1930,15 @@ def _write_cif_model_rows(
             ins_c = _format_cif_field(rec.ins_code.strip() or ".")
             charge_c = _format_cif_field(rec.charge.strip() or ".")
             group_tag = "ATOM  " if rec.record_type == "ATOM" else "HETATM"
+            is_water = rec.res_name.strip().upper() in ("HOH", "WAT", "DOD", "H2O")
+            het_key = (f"{rec.record_type}:W" if is_water else rec.record_type, chain_c)
+            het_label_chain = het_label_chain_map.get(het_key)
+            if het_label_chain is None:
+                het_label_chain = _alloc_label_chain(chain_c)
+                het_label_chain_map[het_key] = het_label_chain
             cif.write(
                 f"{group_tag} {(atom_id + 1):>5} {elem:<3} {atom_name_c:<4} {alt_c} "
-                f"{res_name_c:<4} {chain_c:<1} ?     . {ins_c} "
+                f"{res_name_c:<4} {het_label_chain:<1} ?     . {ins_c} "
                 f"{rec.x:10.4f} {rec.y:10.4f} {rec.z:10.4f} "
                 f"{rec.occupancy:5.2f} {rec.b_factor:5.2f}  ?  ?  ?  ?  ?  {charge_c}  "
                 f"{int(rec.res_num):>5} {res_name_c:<4} {chain_c:<1} "

@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 import cgback.parser as parser_mod
+from cgback.hydrogen import update_hydrogen_coordinates
 from cgback.parser import (
     HEAVY_ATOM_TYPE_ENCODER,
     HYDROGEN_ATOM_TYPE_ENCODER,
@@ -13,6 +14,8 @@ from cgback.parser import (
     RESIDUE_TYPE_ENCODER,
     _format_pdb_atom_name,
     _format_pdb_resnum,
+    _format_pdb_serial,
+    _parse_pdb_int,
     make_intermediate_path,
     system_from_cif_path,
     system_from_pdb_path,
@@ -762,10 +765,22 @@ def test_write_pdb_atom_serial_wraps_at_99999(tmp_path):
     het_lines = [line for line in lines if line.startswith("HETATM")]
     assert len(atom_lines) == n_res * atoms_per_res
     assert atom_lines[99998][6:11] == "99999"
-    assert atom_lines[99999][6:11] == "    1"
-    assert atom_lines[100000][6:11] == "    2"
-    expected_het_serial = (len(atom_lines) % 99999) + 1
-    assert het_lines[0][6:11] == f"{expected_het_serial:>5}"
+    assert atom_lines[99999][6:11] == "A0000"
+    assert atom_lines[100000][6:11] == "A0001"
+    expected_het_serial = _format_pdb_serial(len(atom_lines))
+    assert het_lines[0][6:11] == expected_het_serial
+
+    # Hybrid-36 5-char serial round-trip including lowercase and overflow wrap
+    assert _format_pdb_serial(99998) == "99999"
+    assert _format_pdb_serial(99999) == "A0000"
+    assert _format_pdb_serial(100000) == "A0001"
+    lower_start = 99999 + 26 * (36**4)
+    assert _format_pdb_serial(lower_start) == "a0000"
+    assert _parse_pdb_int("99999") == 99999
+    assert _parse_pdb_int("A0000") == 100000
+    assert _parse_pdb_int("A0001") == 100001
+    assert _parse_pdb_int("G0000") == 100000 + 6 * (36**4)
+    assert _parse_pdb_int("a0000") == 100000 + 26 * (36**4)
 
 
 def test_multimodel_pdb_without_endmdl_parses_first_only_and_warns(tmp_path, caplog):
@@ -914,3 +929,464 @@ def test_gzip_multimodel_chain_break_cutoff_and_cif_wrapped_multiline(tmp_path):
     sys_w = system_from_cif_path(wrapped_cif)
     assert len(sys_w) == 2
     assert np.allclose(sys_w.heavy_coordinates[1, 1], [3.8, 0.0, 0.0])
+
+
+def _full_backbone_and_sidechain_pdb_lines(
+    res_name: str,
+    chain: str,
+    res_num: int,
+    *,
+    x_offset: float,
+    include_h: list[str],
+    extra_heavy: dict[str, tuple[float, float, float]] | None = None,
+) -> list[str]:
+    canon = parser_mod.ALTERNATIVE_RESIDUE_NAME.get(res_name, res_name)
+    he = HEAVY_ATOM_TYPE_ENCODER[canon]
+    lines: list[str] = []
+    base = np.array([x_offset, 0.0, 0.0], dtype=float)
+    heavy_pts: dict[str, tuple[float, float, float]] = {
+        "N": (base[0] - 1.45, 0.0, 0.0),
+        "CA": (base[0], 0.0, 0.0),
+        "C": (base[0] + 0.5, 1.4, 0.0),
+        "O": (base[0] + 1.7, 1.6, 0.0),
+    }
+    sc_idx = 0
+    for atom_name in he:
+        if atom_name in ("N", "CA", "C", "O", "OXT"):
+            continue
+        sc_idx += 1
+        heavy_pts[atom_name] = (
+            base[0] + 0.4 * sc_idx,
+            -1.1 * ((sc_idx % 3) + 1),
+            0.9 * (((sc_idx + 1) % 2) * 2 - 1),
+        )
+    if extra_heavy:
+        heavy_pts.update(extra_heavy)
+    for atom_name, (x, y, z) in heavy_pts.items():
+        lines.append(
+            f"ATOM      1 {_format_pdb_atom_name(atom_name, atom_name[0])} {res_name:<3} {chain}{res_num:>4}    "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00           {atom_name[0]}  "
+        )
+    for h_idx, h_name in enumerate(include_h):
+        lines.append(
+            f"ATOM      1 {_format_pdb_atom_name(h_name, 'H')} {res_name:<3} {chain}{res_num:>4}    "
+            f"{base[0] + 0.1 * h_idx:8.3f}{2.0 + 0.1 * h_idx:8.3f}{0.5:8.3f}  1.00  0.00           H  "
+        )
+    return lines
+
+
+def test_ash_glh_roundtrip_mask_and_placement(tmp_path):
+    # A1: ASH (HD2) and GLH (HE2) vs canonical ASP/GLU
+    lines: list[str] = []
+    # Res 0 (NTER): ASH missing HD2 -> hydrogen_mask[0] == True
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "ASH",
+            "A",
+            1,
+            x_offset=0.0,
+            include_h=["H1", "H2", "H3", "HA", "HB2", "HB3"],
+            extra_heavy={
+                "CB": (0.0, -1.5, 0.0),
+                "CG": (1.52, -1.5, 0.0),
+                "OD1": (2.14, -0.42, 0.0),
+                "OD2": (2.14, -2.58, 0.0),
+            },
+        )
+    )
+    # Res 1 (MIDDLE): GLH with HE2 present -> hydrogen_mask[1] == False
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "GLH",
+            "A",
+            2,
+            x_offset=3.8,
+            include_h=["H", "HA", "HB2", "HB3", "HG2", "HG3", "HE2"],
+            extra_heavy={
+                "CB": (3.8, -1.5, 0.0),
+                "CG": (5.3, -1.5, 0.0),
+                "CD": (6.82, -1.5, 0.0),
+                "OE1": (7.44, -0.42, 0.0),
+                "OE2": (7.44, -2.58, 0.0),
+            },
+        )
+    )
+    # Res 2 (MIDDLE): canonical ASP without HD2 -> hydrogen_mask[2] == False
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "ASP", "A", 3, x_offset=7.6, include_h=["H", "HA", "HB2", "HB3"]
+        )
+    )
+    # Res 3 (CTER): canonical GLU without HE2 -> hydrogen_mask[3] == False
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "GLU", "A", 4, x_offset=11.4, include_h=["H", "HA", "HB2", "HB3", "HG2", "HG3"]
+        )
+    )
+    pdb_in = tmp_path / "ash_glh.pdb"
+    pdb_in.write_text("\n".join(lines) + "\nTER\nEND\n", encoding="utf-8")
+
+    sys1 = system_from_pdb_path(pdb_in)
+    assert list(sys1.protonation_states) == ["ASH", "GLH", "", ""]
+    assert list(sys1.heavy_mask) == [False, False, False, False]
+    assert list(sys1.hydrogen_mask) == [True, False, False, False]
+
+    # Place hydrogens -> places HD2 on ASH (0) at 0.96 A without modifying GLH (1) or ASP/GLU (2/3)
+    orig_glh_he2 = sys1.hydrogen_coordinates[1, HYDROGEN_ATOM_TYPE_ENCODER["GLU"]["HE2"]].copy()
+    update_hydrogen_coordinates(sys1)
+    asp_h = HYDROGEN_ATOM_TYPE_ENCODER["ASP"]
+    glu_h = HYDROGEN_ATOM_TYPE_ENCODER["GLU"]
+    assert np.isfinite(sys1.hydrogen_coordinates[0, asp_h["HD2"]]).all()
+    assert np.isclose(
+        np.linalg.norm(
+            sys1.hydrogen_coordinates[0, asp_h["HD2"]]
+            - sys1.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["ASP"]["OD2"]]
+        ),
+        0.96,
+        atol=1e-5,
+    )
+    assert np.allclose(sys1.hydrogen_coordinates[1, glu_h["HE2"]], orig_glh_he2, atol=1e-5)
+    assert np.isnan(sys1.hydrogen_coordinates[2, asp_h["HD2"]]).all()
+    assert np.isnan(sys1.hydrogen_coordinates[3, glu_h["HE2"]]).all()
+
+    # Round-trip PDB and mmCIF preserve ASH/GLH and HD2/HE2 while ASP/GLU omit them
+    pdb_out = tmp_path / "ash_glh_out.pdb"
+    write_pdb_from_system(pdb_out, sys1)
+    sys_pdb_rt = system_from_pdb_path(pdb_out)
+    assert list(sys_pdb_rt.protonation_states) == ["ASH", "GLH", "", ""]
+    assert list(sys_pdb_rt.hydrogen_mask) == [False, False, False, False]
+    assert np.isfinite(sys_pdb_rt.hydrogen_coordinates[0, asp_h["HD2"]]).all()
+    assert np.isnan(sys_pdb_rt.hydrogen_coordinates[2, asp_h["HD2"]]).all()
+
+    cif_out = tmp_path / "ash_glh_out.cif"
+    write_cif_from_system(cif_out, sys1)
+    sys_cif_rt = system_from_cif_path(cif_out)
+    assert list(sys_cif_rt.protonation_states) == ["ASH", "GLH", "", ""]
+    assert list(sys_cif_rt.hydrogen_mask) == [False, False, False, False]
+    assert np.isfinite(sys_cif_rt.hydrogen_coordinates[1, glu_h["HE2"]]).all()
+    assert np.isnan(sys_cif_rt.hydrogen_coordinates[3, glu_h["HE2"]]).all()
+
+
+def test_protonation_states_mask_preservation_and_output_roundtrip(tmp_path):
+    # A2: Complete CYM, LYN, HID, HIE, and HIP (incomplete vs complete)
+    lines: list[str] = []
+    # Res 0 (NTER): complete CYM (no HG)
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "CYM", "A", 1, x_offset=0.0, include_h=["H1", "H2", "H3", "HA", "HB2", "HB3"]
+        )
+    )
+    # Res 1 (MIDDLE): complete LYN (no HZ3)
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "LYN",
+            "A",
+            2,
+            x_offset=3.8,
+            include_h=[
+                "H", "HA", "HB2", "HB3", "HG2", "HG3", "HD2", "HD3", "HE2", "HE3", "HZ1", "HZ2"
+            ],
+        )
+    )
+    # Res 2 (MIDDLE): complete HID (only HD1)
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "HID", "A", 3, x_offset=7.6, include_h=["H", "HA", "HB2", "HB3", "HD1", "HE1", "HD2"]
+        )
+    )
+    # Res 3 (MIDDLE): complete HIE (only HE2)
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "HIE", "A", 4, x_offset=11.4, include_h=["H", "HA", "HB2", "HB3", "HE1", "HD2", "HE2"]
+        )
+    )
+    # Res 4 (MIDDLE): HIP missing HE2 -> hydrogen_mask[4] == True
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "HIP", "A", 5, x_offset=15.2, include_h=["H", "HA", "HB2", "HB3", "HD1", "HE1", "HD2"]
+        )
+    )
+    # Res 5 (CTER): complete HIP (both HD1 and HE2) -> hydrogen_mask[5] == False
+    lines.extend(
+        _full_backbone_and_sidechain_pdb_lines(
+            "HIP",
+            "A",
+            6,
+            x_offset=19.0,
+            include_h=["H", "HA", "HB2", "HB3", "HD1", "HE1", "HD2", "HE2"],
+        )
+    )
+
+    pdb_in = tmp_path / "prot_states.pdb"
+    pdb_in.write_text("\n".join(lines) + "\nTER\nEND\n", encoding="utf-8")
+
+    sys1 = system_from_pdb_path(pdb_in)
+    assert list(sys1.protonation_states) == ["CYM", "LYN", "HID", "HIE", "HIP", "HIP"]
+    assert list(sys1.heavy_mask) == [False] * 6
+    assert list(sys1.hydrogen_mask) == [False, False, False, False, True, False]
+
+    # Updating hydrogens only updates res 4 (missing HE2); experimental coords on 0,1,2,3,5 stay exact
+    orig_cym_hb2 = sys1.hydrogen_coordinates[0, HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HB2"]].copy()
+    orig_lyn_hz2 = sys1.hydrogen_coordinates[1, HYDROGEN_ATOM_TYPE_ENCODER["LYS"]["HZ2"]].copy()
+    orig_hip_he2 = sys1.hydrogen_coordinates[5, HYDROGEN_ATOM_TYPE_ENCODER["HIS"]["HE2"]].copy()
+    update_hydrogen_coordinates(sys1)
+    assert np.allclose(sys1.hydrogen_coordinates[0, HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HB2"]], orig_cym_hb2)
+    assert np.allclose(sys1.hydrogen_coordinates[1, HYDROGEN_ATOM_TYPE_ENCODER["LYS"]["HZ2"]], orig_lyn_hz2)
+    assert np.allclose(sys1.hydrogen_coordinates[5, HYDROGEN_ATOM_TYPE_ENCODER["HIS"]["HE2"]], orig_hip_he2)
+    assert np.isfinite(sys1.hydrogen_coordinates[4, HYDROGEN_ATOM_TYPE_ENCODER["HIS"]["HD1"]]).all()
+    assert np.isfinite(sys1.hydrogen_coordinates[4, HYDROGEN_ATOM_TYPE_ENCODER["HIS"]["HE2"]]).all()
+
+    # PDB and mmCIF outputs preserve protonated residue names
+    pdb_text = sys1.to_pdb_string()
+    for name in ("CYM", "LYN", "HID", "HIE", "HIP"):
+        assert f" {name} " in pdb_text
+
+    cif_out = tmp_path / "prot_states.cif"
+    write_cif_from_system(cif_out, sys1)
+    sys_cif = system_from_cif_path(cif_out)
+    assert list(sys_cif.protonation_states) == ["CYM", "LYN", "HID", "HIE", "HIP", "HIP"]
+    assert list(sys_cif.hydrogen_mask) == [False] * 6
+
+
+def test_cif_unique_label_asym_id_for_hetatm_and_water(tmp_path):
+    # A6: HETATM ZN and HOH on auth_asym_id='A' must NOT share label_asym_id with polymer chain 'A'
+    sys_het = System(
+        chain_ids=np.array([0], dtype=np.uint32),
+        residue_types=np.array([RESIDUE_TYPE_ENCODER["ALA"]], dtype=np.uint8),
+        loc_types=np.array([0b11], dtype=np.uint8),
+        heavy_coordinates=np.full((1, 15, 3), np.nan, dtype=np.float32),
+        hydrogen_coordinates=np.full((1, 16, 3), np.nan, dtype=np.float32),
+        heavy_mask=np.array([False], dtype=bool),
+        hydrogen_mask=np.array([False], dtype=bool),
+        chain_names=np.array(["A"], dtype=object),
+        residue_numbers=np.array([1], dtype=np.int32),
+        hetatm_records=[
+            HetatmRecord("ZN", " ", "ZN", "A", 101, " ", 10.0, 0.0, 0.0, element="ZN"),
+            HetatmRecord("O", " ", "HOH", "A", 201, " ", 20.0, 0.0, 0.0, element="O"),
+            HetatmRecord("H1", " ", "HOH", "A", 201, " ", 20.8, 0.0, 0.0, element="H"),
+        ],
+    )
+    sys_het.heavy_coordinates[0, 1] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+
+    cif_text = sys_het.to_cif_string()
+    atom_label_asym = set()
+    het_label_asym: list[tuple[str, str, str]] = []
+    for line in cif_text.splitlines():
+        toks = line.split()
+        if line.startswith("ATOM  "):
+            atom_label_asym.add(toks[6])
+        elif line.startswith("HETATM"):
+            het_label_asym.append((toks[5], toks[6], toks[23]))  # comp_id, label_asym_id, auth_asym_id
+
+    assert atom_label_asym == {"A"}
+    assert len(het_label_asym) == 3
+    for _comp, lbl, auth in het_label_asym:
+        assert auth == "A"
+        assert lbl not in atom_label_asym
+    # ZN and HOH get distinct non-polymer label_asym_ids, while HOH O and H1 share one
+    assert het_label_asym[0][1] != het_label_asym[1][1]
+    assert het_label_asym[1][1] == het_label_asym[2][1]
+
+    cif_path = tmp_path / "unique_asym.cif"
+    cif_path.write_text(cif_text, encoding="utf-8")
+    rt = system_from_cif_path(cif_path)
+    assert len(rt) == 1
+    assert rt.hetatm_records is not None and len(rt.hetatm_records) == 3
+
+
+def test_passthrough_atom_ordering_and_ter_boundaries(tmp_path):
+    # A8: ACE A 0 -> ALA A 1 -> TER -> DA D 1 -> TER -> GLY B 1 -> TER
+    pdb_1 = tmp_path / "seg1.pdb"
+    pdb_1.write_text(
+        "ATOM      1  CH3 ACE A   0      -4.000   0.000   0.000  1.00 50.00           C  \n"
+        "ATOM      2  CA  ALA A   1       0.000   0.000   0.000  1.00 50.00           C  \n"
+        "TER\n"
+        "ATOM      3  P   DA  D   1      20.000   0.000   0.000  1.00 40.00           P  \n"
+        "TER\n"
+        "ATOM      4  CA  GLY B   1      40.000   0.000   0.000  1.00 50.00           C  \n"
+        "TER\n"
+        "HETATM    5  ZN  ZN  Z 501      60.000   0.000   0.000  1.00 10.00          ZN  \n"
+        "END\n"
+    )
+    sys1 = system_from_pdb_path(pdb_1)
+    out1 = sys1.to_pdb_string()
+    lines1 = out1.splitlines()
+    tags1 = [
+        line.split()[3] if (line.startswith("ATOM  ") or line.startswith("HETATM")) else line
+        for line in lines1
+        if line.startswith(("ATOM  ", "HETATM", "TER"))
+    ]
+    assert tags1 == ["ACE", "ALA", "TER", "DA", "TER", "GLY", "TER", "ZN"]
+
+    # Case 2: ALA A 1 -> NME A 2 -> TER -> GLY B 1 -> TER must NOT emit spurious mid-chain TER
+    pdb_2 = tmp_path / "seg2.pdb"
+    pdb_2.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 50.00           C  \n"
+        "ATOM      2  C   NME A   2       2.000   0.000   0.000  1.00 50.00           C  \n"
+        "TER\n"
+        "ATOM      3  CA  GLY B   1      40.000   0.000   0.000  1.00 50.00           C  \n"
+        "TER\n"
+        "END\n"
+    )
+    sys2 = system_from_pdb_path(pdb_2)
+    out2 = sys2.to_pdb_string()
+    tags2 = [
+        line.split()[3] if (line.startswith("ATOM  ") or line.startswith("HETATM")) else line
+        for line in out2.splitlines()
+        if line.startswith(("ATOM  ", "HETATM", "TER"))
+    ]
+    assert tags2 == ["ALA", "NME", "TER", "GLY", "TER"]
+
+    # Case 3: Trailing ATOM passthrough anchored at len(system) respects ter_before/ter_after before HETATM
+    pdb_3 = tmp_path / "seg3.pdb"
+    pdb_3.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 50.00           C  \n"
+        "TER\n"
+        "ATOM      2  P   DA  D   1      20.000   0.000   0.000  1.00 40.00           P  \n"
+        "TER\n"
+        "HETATM    3  ZN  ZN  Z 501      60.000   0.000   0.000  1.00 10.00          ZN  \n"
+        "END\n"
+    )
+    sys3 = system_from_pdb_path(pdb_3)
+    tags3 = [
+        line.split()[3] if (line.startswith("ATOM  ") or line.startswith("HETATM")) else line
+        for line in sys3.to_pdb_string().splitlines()
+        if line.startswith(("ATOM  ", "HETATM", "TER"))
+    ]
+    assert tags3 == ["ALA", "TER", "DA", "TER", "ZN"]
+
+    # Case 4: Multi-segment mmCIF -> to_pdb_string() preserves order & TER boundaries
+    cif_in = tmp_path / "seg.cif"
+    cif_in.write_text(
+        "data_seg\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.id\n"
+        "_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n"
+        "_atom_site.Cartn_x\n"
+        "_atom_site.Cartn_y\n"
+        "_atom_site.Cartn_z\n"
+        "_atom_site.auth_asym_id\n"
+        "ATOM 1 C CH3 ACE A 0 -4.0 0.0 0.0 A\n"
+        "ATOM 2 C CA  ALA A 1  0.0 0.0 0.0 A\n"
+        "ATOM 3 P P   DA  D 1 20.0 0.0 0.0 D\n"
+        "ATOM 4 C CA  GLY B 1 40.0 0.0 0.0 B\n"
+    )
+    sys_cif = system_from_cif_path(cif_in)
+    tags_cif = [
+        line.split()[3] if (line.startswith("ATOM  ") or line.startswith("HETATM")) else line
+        for line in sys_cif.to_pdb_string().splitlines()
+        if line.startswith(("ATOM  ", "HETATM", "TER"))
+    ]
+    assert tags_cif == ["ACE", "ALA", "TER", "DA", "TER", "GLY", "TER"]
+
+
+def test_long_hetatm_resname_clamped_to_3_chars_in_pdb(tmp_path, caplog):
+    # A9: 4+/5-char residue names (POPC, LIG5C) parsed from mmCIF write valid 80-col PDB lines
+    cif_in = tmp_path / "long_resname.cif"
+    cif_in.write_text(
+        "data_long\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.id\n"
+        "_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n"
+        "_atom_site.Cartn_x\n"
+        "_atom_site.Cartn_y\n"
+        "_atom_site.Cartn_z\n"
+        "ATOM   1 C CA  ALA   A 1  0.000  0.000  0.000\n"
+        "HETATM 2 P P   POPC  B . 10.000 20.000 30.000\n"
+        "HETATM 3 N N   POPC  B . 11.000 21.000 31.000\n"
+        "HETATM 4 C C1  LIG5C C . 40.000 50.000 60.000\n"
+    )
+    sys_in = system_from_cif_path(cif_in)
+    pdb_out = tmp_path / "long_resname.pdb"
+    with caplog.at_level(logging.WARNING, logger="cgback.parser"):
+        write_pdb_from_system(pdb_out, sys_in)
+
+    assert caplog.text.count("'POPC'") == 1
+    assert caplog.text.count("'LIG5C'") == 1
+
+    lines = pdb_out.read_text(encoding="utf-8").splitlines()
+    het_lines = [line for line in lines if line.startswith("HETATM")]
+    assert len(het_lines) == 3
+    for hline in het_lines:
+        assert len(hline) == 80
+        assert hline[17:20] in ("POP", "LIG")
+
+    # Re-parse without InputFileError and preserve coordinates
+    rt = system_from_pdb_path(pdb_out)
+    assert rt.hetatm_records is not None and len(rt.hetatm_records) == 3
+    assert np.allclose(rt.hetatm_coordinates, [[10.0, 20.0, 30.0], [11.0, 21.0, 31.0], [40.0, 50.0, 60.0]])
+
+
+def test_nter_cap_on_subsequent_chain_no_spurious_ter(tmp_path):
+    # Regression for P1: N-terminal passthrough ATOM cap on subsequent chains must not get split by TER
+    def _tags(pdb_text: str) -> list[str]:
+        return [
+            line.split()[3] if (line.startswith("ATOM  ") or line.startswith("HETATM")) else line
+            for line in pdb_text.splitlines()
+            if line.startswith(("ATOM  ", "HETATM", "TER"))
+        ]
+
+    # 1. PDB round-trip: ALA A 1 -> TER -> ACE B 0 -> GLY B 1 -> TER
+    pdb_ter = tmp_path / "ace_b_ter.pdb"
+    pdb_ter.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 50.00           C  \n"
+        "TER\n"
+        "ATOM      2  CH3 ACE B   0      36.000   0.000   0.000  1.00 50.00           C  \n"
+        "ATOM      3  CA  GLY B   1      40.000   0.000   0.000  1.00 50.00           C  \n"
+        "TER\n"
+        "END\n",
+        encoding="utf-8",
+    )
+    assert _tags(system_from_pdb_path(pdb_ter).to_pdb_string()) == ["ALA", "TER", "ACE", "GLY", "TER"]
+
+    # 2. PDB without TER between chains: ALA A 1 -> ACE B 0 -> GLY B 1
+    pdb_no_ter = tmp_path / "ace_b_noter.pdb"
+    pdb_no_ter.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 50.00           C  \n"
+        "ATOM      2  CH3 ACE B   0      36.000   0.000   0.000  1.00 50.00           C  \n"
+        "ATOM      3  CA  GLY B   1      40.000   0.000   0.000  1.00 50.00           C  \n"
+        "END\n",
+        encoding="utf-8",
+    )
+    assert _tags(system_from_pdb_path(pdb_no_ter).to_pdb_string()) == ["ALA", "TER", "ACE", "GLY", "TER"]
+
+    # 3. mmCIF-to-PDB: ALA A 1 -> NME A 2 -> ACE B 0 -> GLY B 1
+    cif_caps = tmp_path / "nme_ace.cif"
+    cif_caps.write_text(
+        "data_caps\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.id\n"
+        "_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n"
+        "_atom_site.Cartn_x\n"
+        "_atom_site.Cartn_y\n"
+        "_atom_site.Cartn_z\n"
+        "_atom_site.auth_asym_id\n"
+        "ATOM 1 C CA  ALA A 1  0.0 0.0 0.0 A\n"
+        "ATOM 2 C C   NME A 2  2.0 0.0 0.0 A\n"
+        "ATOM 3 C CH3 ACE B 0 36.0 0.0 0.0 B\n"
+        "ATOM 4 C CA  GLY B 1 40.0 0.0 0.0 B\n",
+        encoding="utf-8",
+    )
+    assert _tags(system_from_cif_path(cif_caps).to_pdb_string()) == [
+        "ALA",
+        "NME",
+        "TER",
+        "ACE",
+        "GLY",
+        "TER",
+    ]

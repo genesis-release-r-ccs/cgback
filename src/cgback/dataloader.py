@@ -20,6 +20,16 @@ class GraphDataloaderItem:
     num_u: Tensor
     mask: Tensor
 
+    def pin_memory(self) -> GraphDataloaderItem:
+        return GraphDataloaderItem(
+            hu=self.hu.pin_memory(),
+            xw=self.xw.pin_memory(),
+            e=self.e.pin_memory(),
+            num_h=self.num_h.pin_memory(),
+            num_u=self.num_u.pin_memory(),
+            mask=self.mask.pin_memory(),
+        )
+
 
 def _extract_node_count(
     value: int | np.integer | np.ndarray | Tensor | list[int] | tuple[int, ...]

@@ -1,10 +1,12 @@
 import importlib.metadata as metadata
+import inspect
 import json
 import logging
 import pickle
 import random
 import subprocess
 import sys
+from dataclasses import fields
 from pathlib import Path
 
 import numpy as np
@@ -441,3 +443,113 @@ def test_unload_model_and_missing_ca_handling(tmp_path):
     # 3. Invalid MinimizationConfig fails validation cleanly
     with pytest.raises(ConfigurationError):
         MinimizationConfig(enabled=True, force_field="invalid_ff")
+
+
+def test_c10_backmap_trajectory_forwards_all_backmap_config_fields(monkeypatch, tmp_path):
+    sig = inspect.signature(backmap_trajectory)
+    cfg_fields = {f.name for f in fields(BackmapConfig)} - {"keep_intermediate_files"}
+    assert cfg_fields.issubset(set(sig.parameters))
+
+    captured_cfgs = []
+
+    class FakeEngine:
+        def __init__(self, *, config, logger=None):
+            captured_cfgs.append(config)
+
+        def backmap_trajectory(self, *args, **kwargs):
+            return [], None
+
+    monkeypatch.setattr(cgback, "Backmapper", FakeEngine)
+    custom_ckpt = tmp_path / "c.pt"
+    custom_cfg = CustomModelConfig(
+        checkpoint_path=custom_ckpt, num_timesteps=10, num_layers=2, dim_hidden=64, cutoff=8.0
+    )
+    backmap_trajectory(
+        DATA_DIR / "cg_2lcn.pdb",
+        tmp_path / "traj_out.pdb",
+        model="C",
+        num_timesteps=7,
+        device="cpu",
+        batch_size=32,
+        max_edges=1500,
+        precision="bf16",
+        compile_model=True,
+        seed=99,
+        ignore_existing=True,
+        skip_sampling=True,
+        skip_add_hydrogen=True,
+        chain_break_cutoff=5.5,
+        custom_model=custom_cfg,
+    )
+    assert len(captured_cfgs) == 1
+    c = captured_cfgs[0]
+    assert c.model == "C"
+    assert c.num_timesteps == 7
+    assert c.batch_size == 32
+    assert c.max_edges == 1500
+    assert c.precision == "bf16"
+    assert c.compile_model is True
+    assert c.seed == 99
+    assert c.ignore_existing is True
+    assert c.skip_sampling is True
+    assert c.skip_add_hydrogen is True
+    assert c.chain_break_cutoff == 5.5
+    assert c.custom_model == custom_cfg
+
+
+def test_b9_backmap_trajectory_streams_without_list_and_tot_f_zero(monkeypatch, tmp_path):
+    import cgback.backmapper as bm_mod
+    from cgback.trajectory import iter_trajectory_frames
+
+    base = load(DATA_DIR / "cg_partial.pdb")
+    f2 = base.clone()
+    f2.heavy_coordinates[:, 1, 0] += 0.2
+    in_pdb = tmp_path / "two.pdb"
+    write_models([base, f2], in_pdb)
+
+    yielded_before_backmap = []
+    processed = []
+
+    def tracking_iter(*args, **kwargs):
+        for item in iter_trajectory_frames(*args, **kwargs):
+            yielded_before_backmap.append(item[0])
+            yield item
+
+    monkeypatch.setattr(bm_mod, "iter_trajectory_frames", tracking_iter)
+
+    bm = Backmapper(model="S", device="cpu", seed=42)
+    frame_callbacks = []
+
+    def _on_frame(cur_f: int, tot_f: int, rep: BackmapReport) -> None:
+        frame_callbacks.append((cur_f, tot_f, len(yielded_before_backmap)))
+        processed.append(cur_f)
+
+    frames, report = bm.backmap_trajectory(in_pdb, tmp_path / "out.pdb", on_frame=_on_frame)
+    assert len(frames) == 2
+    assert report.num_frames == 2
+    # Streaming: on frame 1 callback, frame 2 has NOT been pulled from iterator yet!
+    assert frame_callbacks == [(1, 0, 1), (2, 0, 2)]
+
+    # CLI trajectory run formats "frame {cur_f}" (not "frame 1/0") when tot_f == 0
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cgback.backmapper_app",
+            str(in_pdb),
+            "-o",
+            str(tmp_path / "cli_traj.pdb"),
+            "-m",
+            "S",
+            "-d",
+            "cpu",
+            "--all-models",
+            "--no-color",
+            "--ascii",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "frame 1/0" not in proc.stderr

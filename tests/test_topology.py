@@ -15,10 +15,14 @@ from cgback.topology import (
     HEAVY_ATOM_TYPE_ENCODER,
     HYDROGEN_ATOM_ELEMENTS,
     HYDROGEN_ATOM_TYPE_DECODER,
+    HYDROGEN_ATOM_TYPE_ENCODER,
+    INTRA_BONDED_HY,
     NUM_HEAVY_SLOTS,
     NUM_HYDROGEN_SLOTS,
+    PROTONATION_OUTPUT_NAMES,
     RESIDUE_ENCODER,
     RESIDUE_HEAVY_HEAVY_BOND_NAMES,
+    RESIDUE_HEAVY_HYDROGEN_BOND_NAMES,
     RESIDUE_RING_ATOM_NAMES,
     RESIDUE_TYPE_DECODER,
     RESIDUE_TYPE_ENCODER,
@@ -134,3 +138,29 @@ def test_detect_disulfide_bonds_and_edge_cases():
     assert detect_disulfide_bonds(sys1, max_distance=-1.0) == []
     assert detect_disulfide_bonds(sys1, min_distance=3.0, max_distance=2.5) == []
     assert detect_disulfide_bonds(_cys_system([[0.0, 0.0, 0.0]])) == []
+
+
+def test_ash_glh_carboxylic_protons_and_protonation_output_names():
+    # A1: ASP HD2 (slot 7) and GLU HE2 (slot 9)
+    assert HYDROGEN_ATOM_TYPE_ENCODER["ASP"]["HD2"] == 7
+    assert len(HYDROGEN_ATOM_TYPE_ENCODER["ASP"]) == 8 <= NUM_HYDROGEN_SLOTS
+    assert ["OD2", "HD2"] in RESIDUE_HEAVY_HYDROGEN_BOND_NAMES["ASP"]
+
+    assert HYDROGEN_ATOM_TYPE_ENCODER["GLU"]["HE2"] == 9
+    assert len(HYDROGEN_ATOM_TYPE_ENCODER["GLU"]) == 10 <= NUM_HYDROGEN_SLOTS
+    assert ["OE2", "HE2"] in RESIDUE_HEAVY_HYDROGEN_BOND_NAMES["GLU"]
+
+    asp_idx = RESIDUE_TYPE_ENCODER["ASP"]
+    asp_he = HEAVY_ATOM_TYPE_ENCODER["ASP"]
+    asp_hy = HYDROGEN_ATOM_TYPE_ENCODER["ASP"]
+    assert INTRA_BONDED_HY[asp_idx, asp_he["OD2"], asp_hy["HD2"]]
+    assert INTRA_BONDED_HY[asp_idx, asp_he["CG"], asp_hy["HD2"]]
+
+    glu_idx = RESIDUE_TYPE_ENCODER["GLU"]
+    glu_he = HEAVY_ATOM_TYPE_ENCODER["GLU"]
+    glu_hy = HYDROGEN_ATOM_TYPE_ENCODER["GLU"]
+    assert INTRA_BONDED_HY[glu_idx, glu_he["OE2"], glu_hy["HE2"]]
+    assert INTRA_BONDED_HY[glu_idx, glu_he["CD"], glu_hy["HE2"]]
+
+    # A2: Canonical protonation output residue names
+    assert frozenset({"HID", "HIE", "HIP", "CYX", "CYM", "ASH", "GLH", "LYN"}) == PROTONATION_OUTPUT_NAMES

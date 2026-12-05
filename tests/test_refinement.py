@@ -216,3 +216,409 @@ def test_guided_fixing_converges_cleanly_on_obstacle_and_cif():
     out_sys, rep = bm.backmap_with_report(sys_obs)
     assert rep.refinement_converged is True
     assert out_sys.check_quality(check_hetatm=True).is_clean
+
+
+def _make_guidance_system(res_names: list[str], *, chain_ids: list[int] | None = None) -> System:
+    n = len(res_names)
+    cids = np.asarray(chain_ids if chain_ids is not None else [0] * n, dtype=np.uint32)
+    loc = np.zeros(n, dtype=np.uint8)
+    for i in range(n):
+        if i == 0 or cids[i] != cids[i - 1]:
+            loc[i] |= 0b01
+        if i == n - 1 or cids[i] != cids[i + 1]:
+            loc[i] |= 0b10
+    return System(
+        chain_ids=cids,
+        residue_types=np.asarray([RESIDUE_TYPE_ENCODER[r] for r in res_names], dtype=np.uint8),
+        loc_types=loc,
+        heavy_coordinates=np.full((n, 15, 3), np.nan, dtype=np.float32),
+        hydrogen_coordinates=np.full((n, 16, 3), np.nan, dtype=np.float32),
+        heavy_mask=np.ones(n, dtype=bool),
+        hydrogen_mask=np.zeros(n, dtype=bool),
+    )
+
+
+def test_guidance_zero_host_sync_on_cpu_and_cuda():
+    """B1: _guidance performs zero aten::_local_scalar_dense or cudaStreamSynchronize host syncs."""
+    import torch
+    from scipy.spatial import cKDTree
+    from torch.profiler import ProfilerActivity, profile
+
+    from cgback.clash import build_hetatm_tree
+    from cgback.dataloader import collate_fn
+    from cgback.dataset import ProteinDataset
+    from cgback.refinement import build_guidance_fn
+
+    sys_g = _make_guidance_system(["ALA", "CYS", "PRO"])
+    sys_g.heavy_mask[2] = False
+    sys_g.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys_g.heavy_coordinates[1, 1] = [3.8, 0.0, 0.0]
+    sys_g.heavy_coordinates[2, 1] = [7.6, 0.0, 0.0]
+    sys_g.heavy_coordinates[2, 0] = [6.3, 0.0, 0.0]
+    sys_g.heavy_coordinates[2, 2] = [8.9, 0.0, 0.0]
+    sys_g.heavy_coordinates[2, 3] = [9.2, 1.1, 0.0]
+    sys_g.heavy_coordinates[2, 5] = [7.6, 1.5, 0.0]
+    sys_g.hetatm_records = [HetatmRecord("ZN", " ", "ZN", "Z", 1, " ", 1.5, 0.5, 0.0, element="ZN")]
+    sys_g.hetatm_coordinates = np.array([[1.5, 0.5, 0.0]], dtype=np.float32)
+
+    ds = ProteinDataset(sys_g, 8.0, indexes=[0, 1], noise=True)
+    batch = collate_fn([ds[0], ds[1]])
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda"))
+
+    for dev in devices:
+        fn = build_guidance_fn(
+            sys_g,
+            [0, 1],
+            batch,
+            all_resampled_set={0, 1},
+            ca_tree=cKDTree(sys_g.heavy_coordinates[:, 1]),
+            hetatm_tree=build_hetatm_tree(sys_g),
+            device=dev,
+            strength=0.25,
+            start_step=10,
+        )
+        assert fn is not None
+        x0_hat = batch.xw.to(dev)
+        xw_next = batch.xw.to(dev)
+        mask = batch.mask.to(dev)
+        _ = fn(x0_hat, xw_next, 10, mask)
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+
+        acts = [ProfilerActivity.CPU]
+        if dev.type == "cuda":
+            acts.append(ProfilerActivity.CUDA)
+        with profile(activities=acts) as prof:
+            for step in range(10, 1, -1):
+                _ = fn(x0_hat, xw_next, step, mask)
+
+        keys = [e.key for e in prof.key_averages()]
+        assert not any("local_scalar_dense" in k for k in keys), keys
+        if dev.type == "cuda":
+            assert not any("cudaStreamSynchronize" in k or "cudaMemcpyAsync" in k for k in keys), keys
+
+
+def test_guidance_resampled_ca_repulsion_and_cross_batch_tethers():
+    """B2 & B3-partial: fixed CA of resampled neighbors repels; cross-batch neighbors also tether."""
+    import torch
+    from scipy.spatial import cKDTree
+
+    from cgback.dataloader import collate_fn
+    from cgback.dataset import ProteinDataset
+    from cgback.refinement import build_guidance_fn
+
+    # B2: 2-residue ALA, both {0, 1} resampled in same batch; CB[0] near fixed CA[1]
+    sys2 = _make_guidance_system(["ALA", "ALA"])
+    sys2.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys2.heavy_coordinates[1, 1] = [3.8, 0.0, 0.0]
+    ds = ProteinDataset(sys2, 8.0, indexes=[0, 1], noise=True)
+    batch = collate_fn([ds[0], ds[1]])
+    ca_tree = cKDTree(sys2.heavy_coordinates[:, 1])
+
+    fn = build_guidance_fn(
+        sys2,
+        [0, 1],
+        batch,
+        all_resampled_set={0, 1},
+        ca_tree=ca_tree,
+        hetatm_tree=None,
+        device=torch.device("cpu"),
+        strength=0.25,
+        start_step=10,
+    )
+    assert fn is not None
+    x0_hat = torch.zeros_like(batch.xw)
+    # Place residue 0 target atoms (N=0, C=1, O=2, CB=3) far from CA[1] except CB[0] at 0.5 A from CA[1]
+    x0_hat[0] = torch.tensor([-1.5, 0.0, 0.0])
+    x0_hat[1] = torch.tensor([1.0, 1.5, 0.0])
+    x0_hat[2] = torch.tensor([1.0, 2.5, 0.0])
+    x0_hat[3] = torch.tensor([3.3, 0.0, 0.0])  # 0.5 A from CA[1]=[3.8, 0, 0]
+    # Place residue 1 target atoms far away so coupled repulsion & tether do not act on CB[0]
+    r1_off = int(batch.num_h[0].item() + batch.num_u[0].item())
+    x0_hat[r1_off + 0] = torch.tensor([-1.5, 1.5, 0.0])
+    x0_hat[r1_off + 1] = torch.tensor([1.5, 1.5, 0.0])
+    x0_hat[r1_off + 2] = torch.tensor([2.0, 2.5, 0.0])
+    x0_hat[r1_off + 3] = torch.tensor([3.0, 3.0, 0.0])
+
+    xw_next = torch.zeros_like(x0_hat)
+    out = fn(x0_hat, xw_next, 10, batch.mask)
+    assert out[3, 0].item() < -0.05  # CB[0] repelled in -x away from CA[1]
+
+    # B3-partial: cross-batch all_resampled_set={0, 1} with batch=[0] only
+    ds0 = ProteinDataset(sys2, 8.0, indexes=[0], noise=True)
+    batch0 = collate_fn([ds0[0]])
+    # Give res 1 a finite N[1] at [2.5, 0, 0] so C[0] at [0.5, 0, 0] (2.0 A apart) gets tethered toward N[1]
+    sys2.heavy_coordinates[1, BACKBONE_ATOM_TYPE_ENCODER["N"]] = [2.5, 0.0, 0.0]
+    fn_cross = build_guidance_fn(
+        sys2,
+        [0],
+        batch0,
+        all_resampled_set={0, 1},
+        ca_tree=ca_tree,
+        hetatm_tree=None,
+        device=torch.device("cpu"),
+        strength=0.25,
+        start_step=10,
+    )
+    assert fn_cross is not None
+    x0_b0 = torch.zeros_like(batch0.xw)
+    x0_b0[0] = torch.tensor([-1.5, 0.0, 0.0])
+    x0_b0[1] = torch.tensor([0.5, 0.0, 0.0])  # C[0] stretched 2.0 A from N[1]=[2.5, 0, 0]
+    x0_b0[2] = torch.tensor([0.5, 2.0, 0.0])
+    x0_b0[3] = torch.tensor([3.3, 0.0, 0.0])  # CB[0] 0.5 A from CA[1]=[3.8, 0, 0]
+    out_b0 = fn_cross(x0_b0, torch.zeros_like(x0_b0), 10, batch0.mask)
+    assert out_b0[3, 0].item() < -0.05  # Repelled from cross-batch CA[1]
+    assert out_b0[1, 0].item() > 0.05  # Tethered toward cross-batch finite N[1]
+
+
+def test_guidance_exclusions_pro_disulfide_chain_break_cb_and_none_tree():
+    """B5: exact CROSS_PEPTIDE_HH, disulfide SG-SG, chain-break repulsion, and ca_tree=None fallback."""
+    import torch
+
+    from cgback.dataloader import collate_fn
+    from cgback.dataset import ProteinDataset
+    from cgback.refinement import build_guidance_fn
+
+    # (a) PRO CD[1] 1-3 does NOT repel C[0], while (d) CB[1] vs C[0] DOES repel
+    sys_pro = _make_guidance_system(["ALA", "PRO"])
+    sys_pro.heavy_mask[1] = False
+    sys_pro.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys_pro.heavy_coordinates[1, 1] = [3.8, 0.0, 0.0]
+    sys_pro.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["PRO"]["CD"]] = [1.8, 0.0, 0.0]  # 0.5 A from C[0] at [1.3,0,0]
+    ds_p = ProteinDataset(sys_pro, 8.0, indexes=[0], noise=True)
+    b_p = collate_fn([ds_p[0]])
+    fn_p = build_guidance_fn(
+        sys_pro, [0], b_p, all_resampled_set={0}, ca_tree=None, hetatm_tree=None,
+        device=torch.device("cpu"), strength=0.25, start_step=10,
+    )
+    assert fn_p is not None
+    x0_p = torch.zeros_like(b_p.xw)
+    x0_p[1] = torch.tensor([1.3, 0.0, 0.0])  # C[0]
+    x0_p[0] = torch.tensor([-1.5, 0.0, 0.0])
+    x0_p[2] = torch.tensor([1.3, 2.5, 0.0])
+    x0_p[3] = torch.tensor([0.0, -2.5, 0.0])
+    out_p = fn_p(x0_p, torch.zeros_like(x0_p), 10, b_p.mask)
+    assert torch.allclose(out_p[1], torch.zeros(3), atol=1e-6)  # PRO CD[1] did NOT repel C[0]
+
+    # Now place CB[1] 0.5 A from C[0] -> DOES repel C[0]
+    sys_pro.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["PRO"]["CD"]] = [5.0, 5.0, 0.0]
+    sys_pro.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["PRO"]["CB"]] = [1.8, 0.0, 0.0]
+    fn_cb = build_guidance_fn(
+        sys_pro, [0], b_p, all_resampled_set={0}, ca_tree=None, hetatm_tree=None,
+        device=torch.device("cpu"), strength=0.25, start_step=10,
+    )
+    assert fn_cb is not None
+    out_cb = fn_cb(x0_p, torch.zeros_like(x0_p), 10, b_p.mask)
+    assert out_cb[1, 0].item() < -0.05  # CB[1] repelled C[0] in -x
+
+    # (b) Disulfide SG-SG does NOT repel (both fixed neighbor and coupled resampled)
+    sys_ss = _make_guidance_system(["CYS", "CYS"], chain_ids=[0, 1])
+    sys_ss.heavy_mask[1] = False
+    sys_ss.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys_ss.heavy_coordinates[1, 1] = [5.0, 0.0, 0.0]
+    sys_ss.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]] = [1.5, 0.0, 0.0]
+    sys_ss.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]] = [3.53, 0.0, 0.0]  # 2.03 A disulfide
+    ds_ss = ProteinDataset(sys_ss, 8.0, indexes=[0], noise=True)
+    b_ss = collate_fn([ds_ss[0]])
+    fn_ss = build_guidance_fn(
+        sys_ss, [0], b_ss, all_resampled_set={0}, ca_tree=None, hetatm_tree=None,
+        device=torch.device("cpu"), strength=0.25, start_step=10,
+    )
+    assert fn_ss is not None
+    x0_ss = torch.zeros_like(b_ss.xw)
+    x0_ss[4] = torch.tensor([1.7, 0.0, 0.0])  # SG[0] at 1.83 A (< 2.0 A) from SG[1]=[3.53, 0, 0]
+    out_ss = fn_ss(x0_ss, torch.zeros_like(x0_ss), 10, b_ss.mask)
+    assert torch.allclose(out_ss[4], torch.zeros(3), atol=1e-6)
+
+    # Coupled disulfide SG-SG
+    sys_ss.heavy_mask[1] = True
+    ds_ss2 = ProteinDataset(sys_ss, 8.0, indexes=[0, 1], noise=True)
+    b_ss2 = collate_fn([ds_ss2[0], ds_ss2[1]])
+    fn_ss2 = build_guidance_fn(
+        sys_ss, [0, 1], b_ss2, all_resampled_set={0, 1}, ca_tree=None, hetatm_tree=None,
+        device=torch.device("cpu"), strength=0.25, start_step=10,
+    )
+    assert fn_ss2 is not None
+    x0_ss2 = torch.zeros_like(b_ss2.xw)
+    r1_off = int(b_ss2.num_h[0].item() + b_ss2.num_u[0].item())
+    x0_ss2[0:4] = torch.tensor([[0.0, 10.0, 0.0], [0.0, 11.0, 0.0], [0.0, 12.0, 0.0], [0.0, 13.0, 0.0]])
+    x0_ss2[4] = torch.tensor([1.8, 0.0, 0.0])
+    x0_ss2[r1_off : r1_off + 4] = torch.tensor([[0.0, -10.0, 0.0], [0.0, -11.0, 0.0], [0.0, -12.0, 0.0], [0.0, -13.0, 0.0]])
+    x0_ss2[r1_off + 4] = torch.tensor([-1.5, 0.0, 0.0])  # world 3.5, 1.7 A from world 1.8
+    out_ss2 = fn_ss2(x0_ss2, torch.zeros_like(x0_ss2), 10, b_ss2.mask)
+    assert torch.allclose(out_ss2[4], torch.zeros(3), atol=1e-6)
+
+    # (c) Same-chain break (CTER/NTER on same chain_id=0) C[0]-N[1] DOES repel
+    # (e) Also include an unrelated residue 2 with CA=NaN to verify ca_tree=None works!
+    sys_brk = _make_guidance_system(["ALA", "ALA", "ALA"], chain_ids=[0, 0, 1])
+    sys_brk.loc_types[0] = 0b11  # CTER
+    sys_brk.loc_types[1] = 0b11  # NTER (same chain_id=0, but chain break!)
+    sys_brk.heavy_mask[1] = False
+    sys_brk.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys_brk.heavy_coordinates[1, 1] = [3.8, 0.0, 0.0]
+    sys_brk.heavy_coordinates[1, 0] = [2.0, 0.0, 0.0]  # N[1]
+    sys_brk.heavy_coordinates[2, 1] = [np.nan, np.nan, np.nan]  # unrelated CA=NaN
+    ds_brk = ProteinDataset(sys_brk, 8.0, indexes=[0], noise=True)
+    b_brk = collate_fn([ds_brk[0]])
+    fn_brk = build_guidance_fn(
+        sys_brk, [0], b_brk, all_resampled_set={0}, ca_tree=None, hetatm_tree=None,
+        device=torch.device("cpu"), strength=0.25, start_step=10,
+    )
+    assert fn_brk is not None
+    x0_brk = torch.zeros_like(b_brk.xw)
+    x0_brk[1] = torch.tensor([1.0, 0.0, 0.0])  # C[0] at 1.0 A from N[1]=[2.0, 0, 0]
+    x0_brk[0] = torch.tensor([-1.5, 0.0, 0.0])
+    x0_brk[2] = torch.tensor([0.0, 2.5, 0.0])
+    x0_brk[3] = torch.tensor([0.0, -2.5, 0.0])
+    out_brk = fn_brk(x0_brk, torch.zeros_like(x0_brk), 10, b_brk.mask)
+    assert out_brk[1, 0].item() < -0.05  # C[0] repelled from N[1] across chain break
+
+
+def test_run_refinement_dynamic_start_step_and_local_anti_starvation():
+    """B4 & B6: dynamic start_step=max(1, T//2) and local per-artifact anti-starvation."""
+    import torch
+
+    from cgback.dataloader import collate_fn
+    from cgback.refinement import run_refinement
+
+    # B4: verify start_step = max(1, T // 2) for T=4 (start_step=2) and T=2 (start_step=1)
+    for t_steps, expected_start in ((4, 2), (2, 1)):
+        sys_b4 = _make_guidance_system(["GLY", "GLY"], chain_ids=[0, 1])
+        sys_b4.heavy_mask[:] = [True, False]
+        sys_b4.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+        sys_b4.heavy_coordinates[1, 1] = [3.8, 0.0, 0.0]
+        sys_b4.heavy_coordinates[1, 0] = [2.5, 0.0, 0.0]
+        sys_b4.heavy_coordinates[1, 2] = [5.1, 0.0, 0.0]
+        sys_b4.heavy_coordinates[1, 3] = [5.5, 1.1, 0.0]
+        # Force an intra-residue clash on res 0 so run_refinement enters denoise_fn
+        sys_b4.heavy_coordinates[0, 0] = [1.0, 0.0, 0.0]
+        sys_b4.heavy_coordinates[0, 2] = [1.1, 0.0, 0.0]
+        sys_b4.heavy_coordinates[0, 3] = [1.0, 1.2, 0.0]
+
+        class _FakeModel:
+            num_timesteps = t_steps
+
+        captured_deltas: list[tuple[int, float]] = []
+
+        def _fake_denoise(ds, model, guidance_factory=None, _cap=captured_deltas):
+            b = collate_fn([ds[0]])
+            gfn = guidance_factory(ds.indexes.tolist(), b)
+            assert gfn is not None
+            x0 = torch.zeros_like(b.xw)
+            x0[0] = torch.tensor([-2.0, 0.0, 0.0])
+            x0[1] = torch.tensor([1.5, 0.0, 0.0])  # 1.0 A from res 1 N=[2.5, 0, 0] -> overlap=1.0
+            x0[2] = torch.tensor([0.0, 2.0, 0.0])
+            xw = torch.zeros_like(b.xw)
+            for s in range(model.num_timesteps, 0, -1):
+                res = gfn(x0, xw, s, b.mask)
+                _cap.append((s, float((res - xw).abs().max().item())))
+            out = np.full((len(ds), 15, 3), np.nan, dtype=np.float32)
+            out[0, 0] = [-1.45, 0.0, 0.0]
+            out[0, 1] = [0.0, 0.0, 0.0]
+            out[0, 2] = [1.45, 0.0, 0.0]
+            out[0, 3] = [1.45, 1.23, 0.0]
+            return out
+
+        run_refinement(
+            sys_b4,
+            config=RefinementConfig(guided=True, guidance_strength=0.25, max_iterations=1, check_peptide_geometry=False),
+            fix_model=_FakeModel(),  # type: ignore[arg-type]
+            fix_cutoff=8.0,
+            device=torch.device("cpu"),
+            batch_size=32,
+            max_edges=None,
+            precision="fp32",
+            generator=None,
+            ca_tree=None,
+            skip_add_hydrogen=True,
+            keep_intermediate=False,
+            output_path=None,
+            write_intermediate=None,
+            denoise_fn=_fake_denoise,
+            logger=logging.getLogger("cgback.test.b4"),
+        )
+        delta_by_step = dict(captured_deltas)
+        if t_steps == 4:
+            assert delta_by_step[3] == 0.0  # step > start_step=2
+            assert abs(delta_by_step[2] - 0.25) < 1e-5  # full strength at start_step=2
+        else:
+            # T=2 -> start_step=max(1, 2//2)=1 (does not divide by 10); step <= 1 returns xw_next
+            assert expected_start == 1
+            assert delta_by_step[2] == 0.0
+
+    # B6: Local anti-starvation resolves stuck (masked 0, unmasked 1) even while distant 4/5/6 cycle
+    sys_b6 = _make_guidance_system(["GLY"] * 7, chain_ids=[0, 1, 2, 3, 4, 5, 6])
+    for i in range(7):
+        sys_b6.heavy_coordinates[i, 1] = [i * 20.0, 0.0, 0.0]
+        sys_b6.heavy_coordinates[i, 0] = [i * 20.0 - 1.45, 0.0, 0.0]
+        sys_b6.heavy_coordinates[i, 2] = [i * 20.0 + 1.45, 0.0, 0.0]
+        sys_b6.heavy_coordinates[i, 3] = [i * 20.0 + 1.45, 1.23, 0.0]
+    # Stuck clash between masked 0 and unmasked 1 (unmasked 1's O overlaps masked 0's CA)
+    sys_b6.heavy_mask[:] = [True, False, False, False, True, True, True]
+    sys_b6.heavy_coordinates[1, 3] = [0.2, 0.0, 0.0]  # O[1] at 0.2 A from CA[0]=[0,0,0]!
+    # Place 4, 5, 6 close enough (< 20 A CA) to cycle (4,5) -> (5,6) -> (6,4) without OXT overlap
+    for idx, x_ca in ((4, 80.0), (5, 86.0), (6, 92.0)):
+        sys_b6.heavy_coordinates[idx, 1] = [x_ca, 0.0, 0.0]
+        sys_b6.heavy_coordinates[idx, 0] = [x_ca - 1.45, 0.0, 0.0]
+        sys_b6.heavy_coordinates[idx, 2] = [x_ca + 1.45, 0.0, 0.0]
+        sys_b6.heavy_coordinates[idx, 3] = [x_ca + 1.45, 1.23, 0.0]
+    # Initial clash (4, 5)
+    sys_b6.heavy_coordinates[4, 2] = [84.5, 0.0, 0.0]
+    sys_b6.heavy_coordinates[5, 0] = [84.6, 0.0, 0.0]
+
+    call_it = [0]
+    unmasked_one = [False]
+
+    def _oscillating_denoise(ds, model, guidance_factory=None):
+        call_it[0] += 1
+        idxs = ds.indexes.tolist()
+        if 1 in idxs:
+            unmasked_one[0] = True
+        out = np.full((len(idxs), 15, 3), np.nan, dtype=np.float32)
+        phase = call_it[0] % 3
+        for pos, r_idx in enumerate(idxs):
+            out[pos, 0] = [-1.45, 0.0, 0.0]
+            out[pos, 1] = [0.0, 0.0, 0.0]
+            out[pos, 2] = [1.45, 0.0, 0.0]
+            out[pos, 3] = [1.45, 1.23, 0.0]
+            if r_idx in (4, 5, 6) and not unmasked_one[0]:
+                # Cycle (5,6) -> (6,4) -> (4,5) so stagnant_counts on {4,5,6} never reaches 20
+                if phase == 1:  # res 4 clears; res 5 clashes with res 6
+                    if r_idx == 5:
+                        out[pos, 2] = [4.5, 0.0, 0.0]
+                elif phase == 2:  # res 5 clears; res 6 clashes with res 4
+                    if r_idx == 6:
+                        out[pos, 2] = [-12.0, 0.0, 0.0]
+                else:  # phase == 0: res 6 clears; res 4 clashes with res 5
+                    if r_idx == 4:
+                        out[pos, 2] = [4.5, 0.0, 0.0]
+        return out
+
+    class _FakeModel20:
+        num_timesteps = 20
+
+    iters, converged, qrep = run_refinement(
+        sys_b6,
+        config=RefinementConfig(guided=False, max_iterations=30, check_peptide_geometry=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_oscillating_denoise,
+        logger=logging.getLogger("cgback.test.b6"),
+    )
+    assert converged is True
+    assert bool(sys_b6.heavy_mask[1]) is True
+    assert qrep.total_artifacts == 0
+    assert iters <= 22

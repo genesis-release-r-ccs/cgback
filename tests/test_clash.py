@@ -250,3 +250,38 @@ def test_incremental_residue_indexes_and_update_clashes():
         system, nl, clashes_1, [1, 2, 3], check_hetatm=True, hetatm_tree=het_tree, ca_tree=ca_tree
     )
     assert clashes_2 == find_clashes(system, check_hetatm=True, hetatm_tree=het_tree) == [(1, 3)]
+
+
+def test_incremental_find_and_update_clashes_with_nan_ca_residues():
+    """B12: find_clashes(..., residue_indexes=...) / update_clashes with ca_tree=None catch CA=NaN clashes."""
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    cb = HEAVY_ATOM_TYPE_ENCODER["ALA"]["CB"]
+
+    # Case 1: 3 residues, res 0 has CA=NaN + finite CB clashing with res 1 CB
+    sys3 = _empty_system(3)
+    sys3.heavy_coordinates[0, ca] = [np.nan, np.nan, np.nan]
+    sys3.heavy_coordinates[0, cb] = [4.0, 0.0, 0.0]
+    sys3.heavy_coordinates[1, ca] = [4.0, 3.0, 0.0]
+    sys3.heavy_coordinates[1, cb] = [4.5, 0.0, 0.0]  # 0.5 A from res 0 CB
+    sys3.heavy_coordinates[2, ca] = [20.0, 0.0, 0.0]
+    sys3.heavy_coordinates[2, cb] = [20.0, 1.5, 0.0]
+
+    full = find_clashes(sys3)
+    assert full == [(0, 1)]
+    assert find_clashes(sys3, residue_indexes=[1], ca_tree=None) == full
+    assert find_clashes(sys3, residue_indexes=[0], ca_tree=None) == full
+    assert update_clashes(sys3, None, [], [1], ca_tree=None) == full
+
+    # Moving res 0 CB away clears clash via update_clashes
+    sys3.heavy_coordinates[0, cb] = [-10.0, 0.0, 0.0]
+    assert update_clashes(sys3, None, full, [0], ca_tree=None) == []
+
+    # Case 2: only 1 finite-CA residue + 1 CA=NaN residue carrying finite CB
+    sys2 = _empty_system(2)
+    sys2.heavy_coordinates[0, ca] = [np.nan, np.nan, np.nan]
+    sys2.heavy_coordinates[0, cb] = [0.0, 0.0, 0.0]
+    sys2.heavy_coordinates[1, ca] = [3.0, 0.0, 0.0]
+    sys2.heavy_coordinates[1, cb] = [0.5, 0.0, 0.0]
+    assert find_clashes(sys2) == [(0, 1)]
+    assert find_clashes(sys2, residue_indexes=[1], ca_tree=None) == [(0, 1)]
+    assert update_clashes(sys2, None, [], [1], ca_tree=None) == [(0, 1)]

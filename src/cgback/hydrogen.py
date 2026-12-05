@@ -294,9 +294,11 @@ def _place_sidechain_hydrogens_for_type(
     he = HEAVY_ATOM_TYPE_ENCODER[res_name]
     hy = HYDROGEN_ATOM_TYPE_ENCODER[res_name]
 
-    # Save HIS protonation state before clearing
+    # Save HIS/ASP/GLU protonation state before clearing
     his_hd1: NDArray[np.bool_] | None = None
     his_he2: NDArray[np.bool_] | None = None
+    asp_hd2: NDArray[np.bool_] | None = None
+    glu_he2: NDArray[np.bool_] | None = None
     if res_name == "HIS":
         hd1_present: NDArray[np.bool_] = np.asarray(
             np.isfinite(hydro[:, hy["HD1"]]).all(axis=-1), dtype=bool
@@ -306,23 +308,55 @@ def _place_sidechain_hydrogens_for_type(
         )
         hd1_arr = hd1_present.copy()
         he2_arr = he2_present.copy()
-        # Honor explicit protonation_states metadata when no hydrogens were present
-        neither = ~hd1_present & ~he2_present
-        if np.any(neither):
-            if system.protonation_states is not None:
-                for pos in np.flatnonzero(neither):
-                    tag = str(system.protonation_states[idxs[pos]] or "").upper()
-                    if tag == "HIE":
-                        he2_arr[pos] = True
-                    elif tag == "HIP":
-                        hd1_arr[pos] = True
-                        he2_arr[pos] = True
-                    else:
-                        hd1_arr[pos] = True
-            else:
-                hd1_arr[neither] = True
+        for pos, r_idx in enumerate(idxs.tolist()):
+            tag = (
+                str(system.protonation_states[r_idx] or "").strip().upper()
+                if system.protonation_states is not None
+                else ""
+            )
+            if tag == "HID":
+                hd1_arr[pos] = True
+                he2_arr[pos] = False
+            elif tag == "HIE":
+                hd1_arr[pos] = False
+                he2_arr[pos] = True
+            elif tag == "HIP":
+                hd1_arr[pos] = True
+                he2_arr[pos] = True
+            elif not hd1_present[pos] and not he2_present[pos]:
+                hd1_arr[pos] = True
         his_hd1 = hd1_arr
         his_he2 = he2_arr
+    elif res_name == "ASP":
+        hd2_present: NDArray[np.bool_] = np.asarray(
+            np.isfinite(hydro[:, hy["HD2"]]).all(axis=-1), dtype=bool
+        )
+        if system.protonation_states is not None:
+            is_ash = np.array(
+                [
+                    str(system.protonation_states[r_idx] or "").strip().upper() == "ASH"
+                    for r_idx in idxs.tolist()
+                ],
+                dtype=bool,
+            )
+            asp_hd2 = hd2_present | is_ash
+        else:
+            asp_hd2 = hd2_present
+    elif res_name == "GLU":
+        he2_present_glu: NDArray[np.bool_] = np.asarray(
+            np.isfinite(hydro[:, hy["HE2"]]).all(axis=-1), dtype=bool
+        )
+        if system.protonation_states is not None:
+            is_glh = np.array(
+                [
+                    str(system.protonation_states[r_idx] or "").strip().upper() == "GLH"
+                    for r_idx in idxs.tolist()
+                ],
+                dtype=bool,
+            )
+            glu_he2 = he2_present_glu | is_glh
+        else:
+            glu_he2 = he2_present_glu
 
     hydro.fill(np.nan)
 
@@ -373,9 +407,12 @@ def _place_sidechain_hydrogens_for_type(
         hydro[:, hy["HD22"]] = nd2 + _D_NH * _batch_u12(od1, cg)
 
     elif res_name == "ASP":
-        assert cb is not None
+        assert cb is not None and asp_hd2 is not None
         cg = heavy[:, he["CG"]]
         hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        if np.any(asp_hd2):
+            od2 = heavy[asp_hd2, he["OD2"]]
+            hydro[asp_hd2, hy["HD2"]] = od2 + _D_OH * _batch_u12(cb[asp_hd2], cg[asp_hd2])
 
     elif res_name == "CYS":
         assert cb is not None
@@ -387,7 +424,7 @@ def _place_sidechain_hydrogens_for_type(
             if r_idx in disulfide_set:
                 keep_hg[pos] = False
             elif system.protonation_states is not None:
-                tag = str(system.protonation_states[r_idx] or "").upper()
+                tag = str(system.protonation_states[r_idx] or "").strip().upper()
                 if tag in ("CYX", "CYM"):
                     keep_hg[pos] = False
         hydro[keep_hg, hy["HG"]] = hg_all[keep_hg]
@@ -404,11 +441,14 @@ def _place_sidechain_hydrogens_for_type(
         hydro[:, hy["HE22"]] = ne2 + _D_NH * _batch_u12(oe1, cd)
 
     elif res_name == "GLU":
-        assert cb is not None
+        assert cb is not None and glu_he2 is not None
         cg = heavy[:, he["CG"]]
         cd = heavy[:, he["CD"]]
         hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
         hydro[:, hy["HG2"]], hydro[:, hy["HG3"]] = _batch_cx2h2(cg, cb, cd, _D_CH)
+        if np.any(glu_he2):
+            oe2 = heavy[glu_he2, he["OE2"]]
+            hydro[glu_he2, hy["HE2"]] = oe2 + _D_OH * _batch_u12(cg[glu_he2], cd[glu_he2])
 
     elif res_name == "GLY":
         hydro[:, hy["HA2"]], hydro[:, hy["HA3"]] = _batch_cx2h2(ca, n, c, _D_CH)
@@ -476,7 +516,7 @@ def _place_sidechain_hydrogens_for_type(
         keep_hz3 = np.ones(len(idxs), dtype=bool)
         if system.protonation_states is not None:
             for pos, r_idx in enumerate(idxs.tolist()):
-                if str(system.protonation_states[r_idx] or "").upper() == "LYN":
+                if str(system.protonation_states[r_idx] or "").strip().upper() == "LYN":
                     keep_hz3[pos] = False
         hydro[keep_hz3, hy["HZ3"]] = hz3[keep_hz3]
 
@@ -627,21 +667,26 @@ def update_hydrogen_coordinates(
         return []
 
     primary_arr: NDArray[np.intp]
+    follower_list: list[int]
     if residue_indexes is None:
         primary_arr = np.arange(num_residues, dtype=np.intp)
-        follower_list: list[int] = []
+        active_mask = system.heavy_mask[primary_arr] | system.hydrogen_mask[primary_arr]
+        active_primary = primary_arr[active_mask]
+        active_set = set(active_primary.tolist())
+        follower_list = sorted(
+            {i + 1 for i in active_set if i + 1 < num_residues} - active_set
+        )
     else:
         primary_set = {int(i) for i in residue_indexes if 0 <= int(i) < num_residues}
         if not primary_set:
             return []
         primary_arr = np.asarray(sorted(primary_set), dtype=np.intp)
+        active_mask = system.heavy_mask[primary_arr] | system.hydrogen_mask[primary_arr]
+        active_primary = primary_arr[active_mask]
+        active_set = set(active_primary.tolist())
         follower_list = sorted(
             {i + 1 for i in primary_set if i + 1 < num_residues} - primary_set
         )
-
-    # Filter primary to residues needing placement (heavy_mask or hydrogen_mask)
-    active_mask = system.heavy_mask[primary_arr] | system.hydrogen_mask[primary_arr]
-    active_primary = primary_arr[active_mask]
 
     extra_cys_partners: list[int] = []
     has_cys = bool(np.any(system.residue_types[active_primary] == _CYS_TYPE)) if len(active_primary) > 0 else False
@@ -653,9 +698,8 @@ def update_hydrogen_coordinates(
     else:
         disulfide_set = disulfide_residues
 
-    # Synchronize disulfide partner CYS HG atoms on incremental updates so OpenMM CYX never desyncs
-    if residue_indexes is not None and has_cys:
-        active_set = set(active_primary.tolist())
+    # Synchronize disulfide partner CYS HG atoms so OpenMM CYX never desyncs
+    if has_cys:
         all_cys = np.flatnonzero(system.residue_types == _CYS_TYPE)
         for cys_idx in all_cys.tolist():
             if cys_idx in active_set:
@@ -666,7 +710,7 @@ def update_hydrogen_coordinates(
             has_hg = bool(np.isfinite(system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT]).all())
             should_have_hg = cys_idx not in disulfide_set
             if system.protonation_states is not None:
-                tag = str(system.protonation_states[cys_idx] or "").upper()
+                tag = str(system.protonation_states[cys_idx] or "").strip().upper()
                 if tag in ("CYX", "CYM"):
                     should_have_hg = False
             if has_hg and not should_have_hg:

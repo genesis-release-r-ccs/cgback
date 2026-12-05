@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import socket
+import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
@@ -59,11 +61,24 @@ from cgback.parser import (
 )
 from cgback.refinement import BackmapReport, QualityReport, check_quality, run_refinement
 from cgback.system import System
+from cgback.topology import HEAVY_ATOM_TYPE_ENCODER, NUM_HEAVY_SLOTS, RESIDUE_TYPE_DECODER
 from cgback.trajectory import align_previous_frame_to_ca, iter_trajectory_frames
 
 _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
 _INITIAL_OPENMM_ENABLED = is_openmm_available()
 openmm_enabled = _INITIAL_OPENMM_ENABLED
+
+
+def _build_target_heavy_slot_mask() -> NDArray[np.bool_]:
+    mask = np.zeros((len(RESIDUE_TYPE_DECODER), NUM_HEAVY_SLOTS), dtype=bool)
+    for r_idx, res_name in enumerate(RESIDUE_TYPE_DECODER):
+        for atom_name, slot_idx in HEAVY_ATOM_TYPE_ENCODER[res_name].items():
+            if atom_name not in ("CA", "OXT"):
+                mask[r_idx, slot_idx] = True
+    return mask
+
+
+_TARGET_HEAVY_SLOT_MASK: NDArray[np.bool_] = _build_target_heavy_slot_mask()
 
 BatchStepCallback = Callable[[int, int, int, int], None]
 StageCallback = Callable[[str, dict[str, Any]], None]
@@ -157,12 +172,14 @@ class Backmapper:
             )
 
         # Lazily loaded models (skip loading weights completely if sampling & refinement disabled)
+        self._lock = threading.RLock()
         self.model: Diffuser | None = None
         self.cutoff: float | None = None
         self._default_timesteps: int | None = None
         self._fix_model: Diffuser | None = None
         self._fix_model_name: str | None = None
         self._fix_cutoff: float | None = None
+        self._fix_default_timesteps: int | None = None
 
         self.last_report: BackmapReport | None = None
         self._generator: torch.Generator | None = self._make_generator(config.seed)
@@ -180,62 +197,73 @@ class Backmapper:
         gen.manual_seed(int(seed))
         return gen
 
-    def _effective_fix_model_name(self) -> str:
-        return (
-            self.config.refinement.model
-            if self.config.refinement.model is not None
-            else self.config.model
-        )
+    def _effective_fix_model_name(self, refinement: RefinementConfig | None = None) -> str:
+        if refinement is not None and refinement.model is not None:
+            return refinement.model
+        if self.config.refinement.model is not None:
+            return self.config.refinement.model
+        return self.config.model
 
     def _ensure_primary_model(self) -> tuple[Diffuser, float]:
-        if self.model is None or self.cutoff is None:
-            model, cutoff, default_steps = load_diffuser_model(
-                self.config.model,
-                self.device,
-                custom_model=self.config.custom_model,
-                requested_timesteps=self.config.num_timesteps,
-                compile_model=self.config.compile_model,
-                logger=self.logger,
+        with self._lock:
+            if self.model is None or self.cutoff is None:
+                model, cutoff, default_steps = load_diffuser_model(
+                    self.config.model,
+                    self.device,
+                    custom_model=self.config.custom_model,
+                    requested_timesteps=self.config.num_timesteps,
+                    compile_model=self.config.compile_model,
+                    logger=self.logger,
+                )
+                self.model = model
+                self.cutoff = cutoff
+                self._default_timesteps = default_steps
+            return self.model, self.cutoff
+
+    def _ensure_fix_model(
+        self, refinement: RefinementConfig | None = None
+    ) -> tuple[Diffuser, float, int]:
+        fix_name = self._effective_fix_model_name(refinement)
+        with self._lock:
+            # Reuse primary model cleanly whenever fix_name matches primary model
+            if fix_name == self.config.model:
+                model, cutoff = self._ensure_primary_model()
+                assert self._default_timesteps is not None
+                return model, cutoff, self._default_timesteps
+
+            if self._fix_model is None or self._fix_model_name != fix_name:
+                model, cutoff, fix_steps = load_diffuser_model(
+                    fix_name,
+                    self.device,
+                    custom_model=self.config.custom_model if fix_name == "C" else None,
+                    requested_timesteps=None,
+                    compile_model=self.config.compile_model,
+                    logger=self.logger,
+                )
+                self._fix_model = model
+                self._fix_model_name = fix_name
+                self._fix_cutoff = cutoff
+                self._fix_default_timesteps = fix_steps
+
+            assert self._fix_model is not None and self._fix_cutoff is not None
+            default_steps = (
+                self._fix_default_timesteps
+                if self._fix_default_timesteps is not None
+                else self._fix_model.num_timesteps
             )
-            self.model = model
-            self.cutoff = cutoff
-            self._default_timesteps = default_steps
-        return self.model, self.cutoff
-
-    def _ensure_fix_model(self) -> tuple[Diffuser, float, int]:
-        fix_name = self._effective_fix_model_name()
-        # Reuse primary model cleanly whenever fix_name matches primary model
-        if fix_name == self.config.model:
-            model, cutoff = self._ensure_primary_model()
-            assert self._default_timesteps is not None
-            return model, cutoff, self._default_timesteps
-
-        if self._fix_model is None or self._fix_model_name != fix_name:
-            model, cutoff, fix_steps = load_diffuser_model(
-                fix_name,
-                self.device,
-                custom_model=self.config.custom_model if fix_name == "C" else None,
-                requested_timesteps=None,
-                compile_model=self.config.compile_model,
-                logger=self.logger,
-            )
-            self._fix_model = model
-            self._fix_model_name = fix_name
-            self._fix_cutoff = cutoff
-            self._fix_default_timesteps = fix_steps
-
-        assert self._fix_model is not None and self._fix_cutoff is not None
-        return self._fix_model, self._fix_cutoff, getattr(self, "_fix_default_timesteps", self._fix_model.num_timesteps)
+            return self._fix_model, self._fix_cutoff, default_steps
 
     def unload_model(self) -> None:
         """Unload primary and refinement diffusion models and release accelerator caches."""
-        self.model = None
-        self.cutoff = None
-        self._default_timesteps = None
-        self._fix_model = None
-        self._fix_model_name = None
-        self._fix_cutoff = None
-        release_device_memory(self.device)
+        with self._lock:
+            self.model = None
+            self.cutoff = None
+            self._default_timesteps = None
+            self._fix_model = None
+            self._fix_model_name = None
+            self._fix_cutoff = None
+            self._fix_default_timesteps = None
+            release_device_memory(self.device)
         self.logger.info("Unloaded diffusion model(s)")
 
     @staticmethod
@@ -486,18 +514,32 @@ class Backmapper:
 
         # 2. Sampling
         t0 = time.perf_counter()
+        uses_shared_gen = gen is not None and gen is self._generator
         sampling_indexes = np.flatnonzero(working_system.heavy_mask)
         if not eff_skip_sampling and len(sampling_indexes) > 0:
-            primary_model, primary_cutoff = self._ensure_primary_model()
+            with self._lock:
+                primary_model, primary_cutoff = self._ensure_primary_model()
+                primary_steps = int(primary_model.num_timesteps)
+                mutates_primary_steps = (
+                    self.config.num_timesteps is not None
+                    and self._default_timesteps is not None
+                    and self.config.num_timesteps != self._default_timesteps
+                )
             init_local = None
             eff_start_step: int | None = None
             warm_noise = False
             if warm_start_from is not None and warm_start_step is not None:
                 aligned = align_previous_frame_to_ca(warm_start_from, working_system, sampling_indexes)
-                if aligned is not None and np.isfinite(aligned[:, 0, :]).all():
-                    init_local = aligned
-                    eff_start_step = max(1, min(int(warm_start_step), primary_model.num_timesteps))
-                    warm_noise = True
+                if aligned is not None:
+                    slot_mask = _TARGET_HEAVY_SLOT_MASK[
+                        working_system.residue_types[sampling_indexes]
+                    ]
+                    if np.isfinite(aligned[slot_mask]).all():
+                        init_local = aligned
+                        eff_start_step = max(
+                            1, min(int(warm_start_step), primary_steps)
+                        )
+                        warm_noise = True
             try:
                 dataset = ProteinDataset(
                     working_system,
@@ -511,14 +553,20 @@ class Backmapper:
             except ValueError as exc:
                 raise InputFileError(str(exc)) from exc
 
-            new_coords = self._denoise_dataset_streaming(
-                dataset,
-                model=primary_model,
-                generator=gen,
-                start_timestep=eff_start_step,
-                warm_start_noise=warm_noise,
-                on_batch_step=on_batch_step,
+            sample_lock_ctx = (
+                self._lock
+                if (uses_shared_gen or mutates_primary_steps)
+                else contextlib.nullcontext()
             )
+            with sample_lock_ctx:
+                new_coords = self._denoise_dataset_streaming(
+                    dataset,
+                    model=primary_model,
+                    generator=gen,
+                    start_timestep=eff_start_step,
+                    warm_start_noise=warm_noise,
+                    on_batch_step=on_batch_step,
+                )
             new_coords += working_system.heavy_coordinates[sampling_indexes, 1:2, :]
             working_system.heavy_coordinates[sampling_indexes] = new_coords
             # Always place C-terminal OXT heavy atoms right after heavy sampling
@@ -566,38 +614,52 @@ class Backmapper:
         refine_converged = True
         quality: QualityReport
         if eff_ref.enabled:
-            fix_model, fix_cutoff, fix_default_steps = self._ensure_fix_model()
-            prev_steps = fix_model.num_timesteps
-            if prev_steps != fix_default_steps:
-                fix_model.num_timesteps = fix_default_steps
-            try:
-                refine_iters, refine_converged, quality = run_refinement(
-                    working_system,
-                    config=eff_ref,
-                    fix_model=fix_model,
-                    fix_cutoff=fix_cutoff,
-                    device=self.device,
-                    batch_size=self.config.batch_size,
-                    max_edges=self.config.max_edges,
-                    precision=self.config.precision,
-                    generator=gen,
-                    ca_tree=ca_tree,
-                    skip_add_hydrogen=eff_skip_h,
-                    keep_intermediate=eff_keep,
-                    output_path=out_path,
-                    write_intermediate=_write_inter if (eff_keep and out_path is not None) else None,
-                    denoise_fn=lambda ds, model, guidance_factory=None: self._denoise_dataset_streaming(
-                        ds,
-                        model=model,
-                        generator=gen,
-                        guidance_factory=guidance_factory,
-                    ),
-                    logger=self.logger,
-                    on_iteration=on_refine_iter,
+            with self._lock:
+                fix_model, fix_cutoff, fix_default_steps = self._ensure_fix_model(eff_ref)
+                needs_step_lock = fix_model.num_timesteps != fix_default_steps or (
+                    self._effective_fix_model_name(eff_ref) == self.config.model
+                    and self.config.num_timesteps is not None
+                    and self.config.num_timesteps != fix_default_steps
                 )
-            finally:
-                if fix_model.num_timesteps != prev_steps:
-                    fix_model.num_timesteps = prev_steps
+            refine_lock_ctx = (
+                self._lock
+                if (uses_shared_gen or needs_step_lock)
+                else contextlib.nullcontext()
+            )
+            with refine_lock_ctx:
+                prev_steps = fix_model.num_timesteps
+                if prev_steps != fix_default_steps:
+                    fix_model.num_timesteps = fix_default_steps
+                try:
+                    refine_iters, refine_converged, quality = run_refinement(
+                        working_system,
+                        config=eff_ref,
+                        fix_model=fix_model,
+                        fix_cutoff=fix_cutoff,
+                        device=self.device,
+                        batch_size=self.config.batch_size,
+                        max_edges=self.config.max_edges,
+                        precision=self.config.precision,
+                        generator=gen,
+                        ca_tree=ca_tree,
+                        skip_add_hydrogen=eff_skip_h,
+                        keep_intermediate=eff_keep,
+                        output_path=out_path,
+                        write_intermediate=_write_inter
+                        if (eff_keep and out_path is not None)
+                        else None,
+                        denoise_fn=lambda ds, model, guidance_factory=None: self._denoise_dataset_streaming(
+                            ds,
+                            model=model,
+                            generator=gen,
+                            guidance_factory=guidance_factory,
+                        ),
+                        logger=self.logger,
+                        on_iteration=on_refine_iter,
+                    )
+                finally:
+                    if fix_model.num_timesteps != prev_steps:
+                        fix_model.num_timesteps = prev_steps
             if not refine_converged:
                 warnings_list.append(
                     f"Refinement reached max_iterations={eff_ref.max_iterations} with "
@@ -657,7 +719,7 @@ class Backmapper:
                     check_clashes=eff_ref.check_clashes,
                     check_hetatm=eff_ref.check_hetatm,
                     check_peptide_geometry=eff_ref.check_peptide_geometry,
-                    ca_tree=ca_tree,
+                    ca_tree=(ca_tree if eff_min.ca_restraint == "frozen" else None),
                 )
         timings["minimize"] = time.perf_counter() - t0
         if on_stage is not None and eff_min.enabled:
@@ -684,7 +746,7 @@ class Backmapper:
 
         report = BackmapReport(
             model=self.config.model,
-            fix_model=self._effective_fix_model_name(),
+            fix_model=self._effective_fix_model_name(eff_ref),
             device=str(self.device),
             precision=self.config.precision,
             seed=used_seed,
@@ -813,6 +875,7 @@ class Backmapper:
         }
         total_iters = 0
         all_converged = True
+        all_warnings: list[str] = []
         for k in range(num_samples):
             sample_seed = (base_seed + k) if base_seed is not None else None
             sys_k, rep_k = self.backmap_with_report(
@@ -837,6 +900,7 @@ class Backmapper:
                 worst_quality = rep_k.quality
             total_iters += rep_k.refinement_iterations
             all_converged = all_converged and rep_k.refinement_converged
+            all_warnings.extend(rep_k.warnings)
             for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
                 total_timings[tk] += rep_k.timings_s.get(tk, 0.0)
             if on_sample is not None:
@@ -851,10 +915,12 @@ class Backmapper:
         total_timings["write"] = time.perf_counter() - w0
 
         assert last_report is not None and worst_quality is not None
+        last_report.seed = base_seed
         last_report.num_frames = num_samples
         last_report.refinement_iterations = total_iters
         last_report.refinement_converged = all_converged
         last_report.quality = worst_quality
+        last_report.warnings = all_warnings
         last_report.timings_s = {k: round(v, 4) for k, v in total_timings.items()}
         self.last_report = last_report
         return samples[-1]
@@ -880,31 +946,18 @@ class Backmapper:
     ) -> tuple[list[System], BackmapReport]:
         """Backmap all frames of a multi-MODEL structure or MD trajectory reusing loaded weights."""
         out_path = validate_output_path(output_path)
-        t_start = time.perf_counter()
-        raw_frames = list(
-            iter_trajectory_frames(
-                topology_path,
-                trajectory_path=trajectory_path,
-                start=start,
-                stop=stop,
-                stride=stride,
-                chain_break_cutoff=self.config.chain_break_cutoff,
-                logger=self.logger,
-            )
-        )
-        if not raw_frames:
-            raise InputFileError("Selected trajectory slice contains zero frames.")
+        eff_ref = self.config.refinement if refinement is None else refinement
 
         if self.config.keep_intermediate_files:
             self.logger.warning(
                 "Intermediate files (-k/--keep) are not written in trajectory (--all-models / -t) mode."
             )
-        io_elapsed = time.perf_counter() - t_start
+        t_start = time.perf_counter()
         results: list[System] = []
         prev_sys: System | None = None
         base_seed = seed if seed is not None else self.config.seed
         total_timings: dict[str, float] = {
-            "setup": io_elapsed,
+            "setup": 0.0,
             "sample": 0.0,
             "hydrogens": 0.0,
             "refine": 0.0,
@@ -917,8 +970,16 @@ class Backmapper:
         last_rep: BackmapReport | None = None
         worst_quality: QualityReport | None = None
 
-        n_frames = len(raw_frames)
-        for pos, (_frame_idx, frame_sys) in enumerate(raw_frames):
+        frame_iter = iter_trajectory_frames(
+            topology_path,
+            trajectory_path=trajectory_path,
+            start=start,
+            stop=stop,
+            stride=stride,
+            chain_break_cutoff=self.config.chain_break_cutoff,
+            logger=self.logger,
+        )
+        for pos, (_frame_idx, frame_sys) in enumerate(frame_iter):
             frame_seed = (base_seed + pos) if base_seed is not None else None
             out_sys, rep = self.backmap_with_report(
                 frame_sys,
@@ -948,7 +1009,15 @@ class Backmapper:
             for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
                 total_timings[tk] += rep.timings_s.get(tk, 0.0)
             if on_frame is not None:
-                on_frame(pos + 1, n_frames, rep)
+                on_frame(pos + 1, 0, rep)
+
+        if not results:
+            raise InputFileError("Selected trajectory slice contains zero frames.")
+        loop_elapsed = time.perf_counter() - t_start
+        non_setup = sum(
+            total_timings[k] for k in ("sample", "hydrogens", "refine", "minimize")
+        )
+        total_timings["setup"] = max(total_timings["setup"], loop_elapsed - non_setup)
 
         w0 = time.perf_counter()
         fmt = structure_format_from_path(out_path)
@@ -958,10 +1027,11 @@ class Backmapper:
             write_cif_models(out_path, results)
         total_timings["write"] = time.perf_counter() - w0
 
+        n_frames = len(results)
         assert last_rep is not None and worst_quality is not None
         agg_report = BackmapReport(
             model=self.config.model,
-            fix_model=self._effective_fix_model_name(),
+            fix_model=self._effective_fix_model_name(eff_ref),
             device=str(self.device),
             precision=self.config.precision,
             seed=base_seed,

@@ -135,6 +135,8 @@ class Diffuser(nn.Module):
         data: GraphDataloaderItem,
         device: str | torch.device = "cpu",
         *,
+        num_timesteps: int | None = None,
+        scheduler: BaseScheduler | None = None,
         start_timestep: int | None = None,
         generator: torch.Generator | None = None,
         precision: str = "fp32",
@@ -152,7 +154,10 @@ class Diffuser(nn.Module):
         e = data.e.to(device=dev, non_blocking=non_blocking)
         mask = data.mask.to(device=dev, non_blocking=non_blocking)
 
-        n_steps = self.num_timesteps
+        n_steps = self.num_timesteps if num_timesteps is None else int(num_timesteps)
+        if n_steps < 1:
+            raise ValueError(f"num_timesteps must be >= 1, got {n_steps}.")
+        sched = self.scheduler if scheduler is None else scheduler
         t_start = n_steps if start_timestep is None else int(start_timestep)
         if not (1 <= t_start <= n_steps):
             raise ValueError(f"start_timestep must be in [1, {n_steps}], got {t_start}.")
@@ -169,11 +174,11 @@ class Diffuser(nn.Module):
             noise_inf_f32 = noise_inference.float()
 
             if guidance_fn is not None:
-                x0_hat = self.scheduler.predict_x0_step(xw, i, noise_inf_f32)
-                xw = self.scheduler.remove_noise_step(xw, i, noise_inf_f32, noise, mask)
+                x0_hat = sched.predict_x0_step(xw, i, noise_inf_f32)
+                xw = sched.remove_noise_step(xw, i, noise_inf_f32, noise, mask)
                 xw = guidance_fn(x0_hat, xw, i, mask)
             else:
-                xw = self.scheduler.remove_noise_step(xw, i, noise_inf_f32, noise, mask)
+                xw = sched.remove_noise_step(xw, i, noise_inf_f32, noise, mask)
 
             if progress_callback is not None:
                 progress_callback(step_idx, t_start)

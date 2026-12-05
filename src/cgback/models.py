@@ -172,7 +172,7 @@ def load_diffuser_model(
 
     if compile_model and hasattr(torch, "compile"):
         try:
-            model.egnn = torch.compile(model.egnn)  # type: ignore[assignment]
+            model.egnn = torch.compile(model.egnn, dynamic=True)  # type: ignore[assignment]
             log.info("Compiled CompleteLocalFrameEGNN with torch.compile")
         except Exception as exc:
             log.warning(f"torch.compile failed ({exc}); falling back to eager mode.")

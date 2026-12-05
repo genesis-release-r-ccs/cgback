@@ -576,7 +576,7 @@ def find_clashes(
             for a, b in sub_pairs.tolist():
                 pairs_set.add((a, b) if a < b else (b, a))
         else:
-            # Build local CA tree on the fly
+            # Build local CA tree on the fly, and include any CA=NaN residues that still carry finite atoms
             ca_all = system.heavy_coordinates[:, _CA_SLOT]
             valid_mask: NDArray[np.bool_] = np.asarray(np.isfinite(ca_all).all(axis=1), dtype=bool)
             valid_indices = np.flatnonzero(valid_mask)
@@ -592,6 +592,29 @@ def find_clashes(
                                 continue
                             a, b = (d_idx, ni) if d_idx < ni else (ni, d_idx)
                             pairs_set.add((a, b))
+
+            heavy = system.heavy_coordinates
+            hydro = system.hydrogen_coordinates
+            has_finite_atoms: NDArray[np.bool_] = np.asarray(
+                np.isfinite(heavy).all(axis=-1).any(axis=-1)
+                | np.isfinite(hydro).all(axis=-1).any(axis=-1),
+                dtype=bool,
+            )
+            nan_ca_finite = [k for k in np.flatnonzero(~valid_mask).tolist() if has_finite_atoms[k]]
+            if nan_ca_finite:
+                all_finite_residues = np.flatnonzero(has_finite_atoms).tolist()
+                for d_idx in dirty_list:
+                    if not valid_mask[d_idx]:
+                        if has_finite_atoms[d_idx]:
+                            for k in all_finite_residues:
+                                if k != d_idx:
+                                    a, b = (d_idx, k) if d_idx < k else (k, d_idx)
+                                    pairs_set.add((a, b))
+                    else:
+                        for k in nan_ca_finite:
+                            if k != d_idx:
+                                a, b = (d_idx, k) if d_idx < k else (k, d_idx)
+                                pairs_set.add((a, b))
 
         if pairs_set:
             pairs_arr = np.asarray(sorted(pairs_set), dtype=np.int32)

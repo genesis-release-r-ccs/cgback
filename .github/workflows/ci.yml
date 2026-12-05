@@ -98,17 +98,31 @@ jobs:
       - name: Install dependencies with OpenMM
         run: uv sync --dev --extra openmm --python 3.10
 
+      - name: Run OpenMM minimization tests
+        run: uv run pytest tests/test_minimization.py
+
       - name: Real OpenMM CPU energy minimization smoke tests
         run: |
           uv run cgback tests/data/cg_2lcn.pdb -o /tmp/omm_default.pdb -m S -d cpu -e --energy-minimization-max-iterations 50 --report /tmp/omm_default.json -q
           uv run cgback tests/data/cg_2lcn.pdb -o /tmp/omm_harm.pdb -m S -d cpu -e --energy-minimization-ca-restraint 500 --energy-minimization-max-iterations 50 -q
           uv run cgback tests/data/cg_his.pdb -o /tmp/omm_his.pdb -m S -d cpu -e --energy-minimization-force-field amber99sbildn --energy-minimization-solvent obc --energy-minimization-max-iterations 50 -q
           uv run python -c "
-          import json, cgback
-          rep = json.loads(open('/tmp/omm_default.json').read())
-          assert rep['minimization_ran'] is True
-          assert rep['minimization_final_energy_kj'] is not None
-          assert rep['minimization_final_energy_kj'] <= rep['minimization_initial_energy_kj']
-          for p in ('/tmp/omm_default.pdb', '/tmp/omm_harm.pdb', '/tmp/omm_his.pdb'):
+          import pathlib
+          src = pathlib.Path('tests/data/cg_2lcn.pdb').read_text(encoding='utf-8')
+          if not src.endswith('\n'):
+              src += '\n'
+          src += 'HETATM  999  ZN   ZN Z 501      10.000   0.000   0.000  1.00  0.00          ZN  \nEND\n'
+          pathlib.Path('/tmp/omm_hetatm_in.pdb').write_text(src, encoding='utf-8')
+          "
+          uv run cgback /tmp/omm_hetatm_in.pdb -o /tmp/omm_hetatm_gbn2.pdb -m S -d cpu -e --energy-minimization-solvent gbn2 --energy-minimization-max-iterations 50 --report /tmp/omm_hetatm_gbn2.json -q
+          uv run cgback /tmp/omm_hetatm_in.pdb -o /tmp/omm_hetatm_obc.pdb -m S -d cpu -e --energy-minimization-solvent obc --energy-minimization-max-iterations 50 --report /tmp/omm_hetatm_obc.json -q
+          uv run python -c "
+          import json, math, cgback
+          for rpath in ('/tmp/omm_default.json', '/tmp/omm_hetatm_gbn2.json', '/tmp/omm_hetatm_obc.json'):
+              rep = json.loads(open(rpath).read())
+              assert rep['minimization_ran'] is True, rpath
+              assert rep['minimization_final_energy_kj'] is not None and math.isfinite(rep['minimization_final_energy_kj']), rpath
+              assert rep['minimization_final_energy_kj'] <= rep['minimization_initial_energy_kj'], rpath
+          for p in ('/tmp/omm_default.pdb', '/tmp/omm_harm.pdb', '/tmp/omm_his.pdb', '/tmp/omm_hetatm_gbn2.pdb', '/tmp/omm_hetatm_obc.pdb'):
               assert cgback.load(p).check_quality().is_clean, p
           "

@@ -244,3 +244,51 @@ def test_complete_local_frame_egnn_batch_independence_and_target_mask(clf_egnn_i
     _, out_pruned = clf_egnn_instance(h, x_base, e_both, target_mask=target_mask)
     active = target_mask.squeeze(-1) == 1
     assert torch.allclose(out_pruned[active], out_batched[active], atol=1e-5)
+
+
+def test_complete_local_frame_egnn_dynamo_no_graph_breaks_and_exact_mask(clf_egnn_instance, monkeypatch, tmp_path):
+    """C-05: CompleteLocalFrameEGNN with target_mask compiles with 0 graph breaks and exact active outputs."""
+    clf_egnn_instance.eval()
+    torch.manual_seed(17)
+    h = torch.randn(8, 8)
+    x = torch.randn(8, 3)
+    e = torch.tensor(
+        [[0, 0, 1, 1, 2, 2, 3, 4, 5, 6], [1, 2, 0, 2, 0, 1, 4, 3, 6, 7]],
+        dtype=torch.int64,
+    )
+    mask = torch.tensor([[1], [1], [0], [1], [0], [1], [0], [0]], dtype=torch.int64)
+    active = mask.squeeze(-1) == 1
+
+    with torch.inference_mode():
+        h_eager, x_eager = clf_egnn_instance(h, x, e, target_mask=mask)
+        _, x_unmasked = clf_egnn_instance(h, x, e, target_mask=None)
+        assert torch.equal(x_eager[active], x_unmasked[active])
+
+        # Verify final CompleteLocalFrameEGCL leaves non-target nodes strictly unchanged
+        last_layer = clf_egnn_instance.layers[-1]
+        _, x_last = last_layer(h_eager, x, e, target_mask=mask)
+        assert torch.equal(x_last[~active], x[~active])
+
+    explanation = torch._dynamo.explain(clf_egnn_instance)(h, x, e, target_mask=mask)
+    assert explanation.graph_break_count == 0, explanation.break_reasons
+
+    # Verify torch.compile(dynamic=True) across varying node/edge shapes
+    cache_dir = tmp_path / "inductor_cache"
+    triton_dir = tmp_path / "triton_cache"
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(triton_dir))
+    compiled = torch.compile(clf_egnn_instance, dynamic=True)
+    with torch.inference_mode():
+        h_comp, x_comp = compiled(h, x, e, target_mask=mask)
+        assert torch.allclose(h_comp, h_eager, atol=1e-5)
+        assert torch.allclose(x_comp, x_eager, atol=1e-5)
+
+        # Varying graph size should run cleanly under dynamic=True
+        h2 = torch.randn(10, 8)
+        x2 = torch.randn(10, 3)
+        e2 = torch.tensor([[0, 1, 2, 8, 9], [1, 2, 0, 9, 8]], dtype=torch.int64)
+        mask2 = torch.tensor([[1], [0], [1], [0], [0], [0], [0], [0], [1], [0]], dtype=torch.int64)
+        h2_e, x2_e = clf_egnn_instance(h2, x2, e2, target_mask=mask2)
+        h2_c, x2_c = compiled(h2, x2, e2, target_mask=mask2)
+        assert torch.allclose(h2_c, h2_e, atol=1e-5)
+        assert torch.allclose(x2_c, x2_e, atol=1e-5)

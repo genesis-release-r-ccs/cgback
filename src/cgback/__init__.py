@@ -236,9 +236,17 @@ def backmap_trajectory(
     trajectory_path: str | Path | None = None,
     config: BackmapConfig | None = None,
     model: str = "M",
+    num_timesteps: int | None = None,
     device: str | torch.device = "cpu",
     batch_size: int = 1024,
+    max_edges: int | None = None,
+    precision: str = "fp32",
+    compile_model: bool = False,
     seed: int | None = 42,
+    ignore_existing: bool = False,
+    skip_sampling: bool = False,
+    skip_add_hydrogen: bool = False,
+    chain_break_cutoff: float = 4.5,
     start: int = 0,
     stop: int | None = None,
     stride: int = 1,
@@ -246,6 +254,7 @@ def backmap_trajectory(
     warm_start_step: int = 8,
     refinement: RefinementConfig | None = None,
     minimization: MinimizationConfig | None = None,
+    custom_model: CustomModelConfig | None = None,
     logger: logging.Logger | None = None,
 ) -> tuple[list[System], BackmapReport]:
     """Backmap a multi-MODEL PDB/mmCIF or MD trajectory (.xtc/.dcd/.trr/.nc)."""
@@ -253,11 +262,20 @@ def backmap_trajectory(
     if cfg is None:
         cfg = BackmapConfig(
             model=model,
+            num_timesteps=num_timesteps,
             device=device,
             batch_size=batch_size,
+            max_edges=max_edges,
+            precision=precision,
+            compile_model=compile_model,
             seed=seed,
+            ignore_existing=ignore_existing,
+            skip_sampling=skip_sampling,
+            skip_add_hydrogen=skip_add_hydrogen,
+            chain_break_cutoff=chain_break_cutoff,
             refinement=refinement if refinement is not None else RefinementConfig(),
             minimization=minimization if minimization is not None else MinimizationConfig(),
+            custom_model=custom_model,
         )
     engine = Backmapper(config=cfg, logger=logger)
     return engine.backmap_trajectory(

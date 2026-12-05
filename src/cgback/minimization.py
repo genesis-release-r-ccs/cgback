@@ -20,6 +20,7 @@ from cgback.topology import (
     HEAVY_ATOM_TYPE_ENCODER,
     HYDROGEN_ATOM_TYPE_DECODER,
     LOC_TYPE_ENCODER,
+    PROTONATION_ALIAS_MAP,
     RESIDUE_HEAVY_HEAVY_BOND_INDEXES,
     RESIDUE_HEAVY_HYDROGEN_BOND_INDEXES,
     RESIDUE_TYPE_DECODER,
@@ -38,6 +39,7 @@ _SINGLE_RES_FLAGS = _NTER_FLAG | _CTER_FLAG
 _OBSTACLE_VDW_SCALE = 0.85
 _OBSTACLE_K_KJ_NM2 = 5000.0
 _OBSTACLE_CUTOFF_NM = 0.5  # 5.0 A covers max scaled VdW pair sum
+_PROTONATION_OUTPUT_NAMES: frozenset[str] = frozenset(PROTONATION_ALIAS_MAP.values())
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,7 @@ def _add_hetatm_obstacle_force(
     obstacle_radii_nm: list[float],
     pbc: bool,
     dalton: Any,
+    cutoff_nm: float = _OBSTACLE_CUTOFF_NM,
 ) -> None:
     """Add frozen neutral obstacle particles + smooth repulsive CustomNonbondedForce."""
     if not obstacle_radii_nm:
@@ -155,9 +158,15 @@ def _add_hetatm_obstacle_force(
                     force.addParticle(0.0, 0.15, 0.0)
             elif cls_name == "CustomGBForce" and hasattr(force, "addParticle"):
                 n_params = force.getNumPerParticleParameters()
-                zeros = [0.0] * n_params
+                params = [0.0] * n_params
+                if hasattr(force, "getPerParticleParameterName"):
+                    for p_idx in range(n_params):
+                        if force.getPerParticleParameterName(p_idx) == "or":
+                            params[p_idx] = 0.15
+                elif n_params > 1:
+                    params[1] = 0.15
                 for _ in range(n_obs):
-                    force.addParticle(zeros)
+                    force.addParticle(list(params))
 
     obs_force = openmm_mod.CustomNonbondedForce(
         "0.5 * k_obs * step(r_cut - r) * (r_cut - r)^2; r_cut = r_vdw1 + r_vdw2"
@@ -176,7 +185,7 @@ def _add_hetatm_obstacle_force(
         else getattr(obs_force, "CutoffNonPeriodic", 1)
     )
     obs_force.setNonbondedMethod(method)
-    obs_force.setCutoffDistance(_OBSTACLE_CUTOFF_NM)
+    obs_force.setCutoffDistance(cutoff_nm)
     openmm_system.addForce(obs_force)
 
 
@@ -295,7 +304,12 @@ def minimize_energy(
             prev_c_atom = None
 
         res_type = int(cgback_system.residue_types[idx])
-        res_name = RESIDUE_TYPE_DECODER[res_type]
+        canonical_res_name = RESIDUE_TYPE_DECODER[res_type]
+        omm_res_name = canonical_res_name
+        if cgback_system.protonation_states is not None:
+            prot = str(cgback_system.protonation_states[idx] or "").strip().upper()
+            if prot in _PROTONATION_OUTPUT_NAMES:
+                omm_res_name = prot
         res_id_str = (
             str(int(cgback_system.residue_numbers[idx]))
             if cgback_system.residue_numbers is not None
@@ -306,7 +320,7 @@ def minimize_energy(
             if cgback_system.insertion_codes is not None
             else ""
         )
-        omm_res = topology.addResidue(res_name, current_chain, id=res_id_str, insertionCode=ins_code)
+        omm_res = topology.addResidue(omm_res_name, current_chain, id=res_id_str, insertionCode=ins_code)
         omm_residues.append((idx, omm_res))
 
         heavy_atoms: dict[int, Any] = {}
@@ -340,13 +354,13 @@ def minimize_energy(
             protein_radii_nm.append(ELEMENT_VDW_RADII["H"] * _OBSTACLE_VDW_SCALE * 0.1)
             atom_mapping.append((idx, True, slot_idx))
 
-        for s1, s2 in RESIDUE_HEAVY_HEAVY_BOND_INDEXES[res_name]:
+        for s1, s2 in RESIDUE_HEAVY_HEAVY_BOND_INDEXES[canonical_res_name]:
             a1 = heavy_atoms.get(s1)
             a2 = heavy_atoms.get(s2)
             if a1 is not None and a2 is not None:
                 topology.addBond(a1, a2)
 
-        for hs, ys in RESIDUE_HEAVY_HYDROGEN_BOND_INDEXES[res_name]:
+        for hs, ys in RESIDUE_HEAVY_HYDROGEN_BOND_INDEXES[canonical_res_name]:
             ha = heavy_atoms.get(hs)
             ya = h_atoms.get(ys)
             if ha is not None and ya is not None:
@@ -374,10 +388,15 @@ def minimize_energy(
             "OpenMM minimization (no single-residue AMBER template); their coordinates remain fixed."
         )
 
-    # Wire disulfide bonds ONLY when both CYS residues are in Topology and lack HG (CYX)
+    # Wire disulfide bonds ONLY when both CYS residues are in Topology, lack HG, and neither is CYM
     for res_i, res_j in detect_disulfide_bonds(cgback_system):
         if res_i not in res_heavy_atoms or res_j not in res_heavy_atoms:
             continue
+        if cgback_system.protonation_states is not None:
+            prot_i = str(cgback_system.protonation_states[res_i] or "").strip().upper()
+            prot_j = str(cgback_system.protonation_states[res_j] or "").strip().upper()
+            if prot_i == "CYM" or prot_j == "CYM":
+                continue
         hg_i = np.isfinite(cgback_system.hydrogen_coordinates[res_i, _CYS_HG_SLOT]).all()
         hg_j = np.isfinite(cgback_system.hydrogen_coordinates[res_j, _CYS_HG_SLOT]).all()
         if hg_i or hg_j:
@@ -421,14 +440,21 @@ def minimize_energy(
         obs_coords_ang, obs_radii_nm = _extract_obstacle_atoms(cgback_system)
         if len(obs_radii_nm) > 0:
             _add_hetatm_obstacle_force(
-                openmm, openmm_system, protein_radii_nm, obs_radii_nm, pbc, dalton
+                openmm,
+                openmm_system,
+                protein_radii_nm,
+                obs_radii_nm,
+                pbc,
+                dalton,
+                cutoff_nm=min(_OBSTACLE_CUTOFF_NM, effective_cutoff * 0.1),
             )
 
     if logger is not None:
         logger.info(f"Energy minimization force field: {force_field} + {solvent} ({', '.join(ff_files)})")
         logger.info(f"Non-bonded cutoff: {effective_cutoff:.1f} Å | PBC: {pbc} | CA: {parsed_ca}")
 
-    # Option B pinning: existing non-CA atoms controlled by ignore_existing; CA by ca_restraint
+    # Option B pinning: existing residues (including CA) controlled by ignore_existing; masked CA by ca_restraint
+    pinned_ca_indices: set[int] = set()
     if not ignore_existing:
         for res_idx, omm_res in omm_residues:
             if cgback_system.heavy_mask[res_idx]:
@@ -436,31 +462,45 @@ def minimize_energy(
             h_mask = bool(cgback_system.hydrogen_mask[res_idx])
             for atom in omm_res.atoms():
                 if atom.name == "CA":
+                    openmm_system.setParticleMass(atom.index, 0 * dalton)
+                    pinned_ca_indices.add(atom.index)
                     continue
                 if atom.name.startswith("H") and h_mask:
                     continue
                 openmm_system.setParticleMass(atom.index, 0 * dalton)
+        if pinned_ca_indices and parsed_ca != "frozen" and logger is not None:
+            logger.warning(
+                f"Pinning CA atoms on {len(pinned_ca_indices)} unmasked existing residue(s) "
+                f"despite ca_restraint={parsed_ca!r} (pass ignore_existing=True to relax existing residues)."
+            )
 
     if parsed_ca == "frozen":
         for atom_idx, _ in ca_atom_indices:
-            openmm_system.setParticleMass(atom_idx, 0 * dalton)
+            if atom_idx not in pinned_ca_indices:
+                openmm_system.setParticleMass(atom_idx, 0 * dalton)
     elif isinstance(parsed_ca, float) and parsed_ca > 0.0 and hasattr(openmm, "CustomExternalForce"):
-        expr = (
-            "0.5 * k_ca * periodicdistance(x, y, z, x0, y0, z0)^2"
-            if pbc
-            else "0.5 * k_ca * ((x - x0)^2 + (y - y0)^2 + (z - z0)^2)"
-        )
-        restraint = openmm.CustomExternalForce(expr)
-        restraint.addGlobalParameter("k_ca", float(parsed_ca))
-        restraint.addPerParticleParameter("x0")
-        restraint.addPerParticleParameter("y0")
-        restraint.addPerParticleParameter("z0")
-        for atom_idx, coord_ang in ca_atom_indices:
-            restraint.addParticle(
-                atom_idx,
-                [float(coord_ang[0]) * 0.1, float(coord_ang[1]) * 0.1, float(coord_ang[2]) * 0.1],
+        restrained_cas = [
+            (atom_idx, coord_ang)
+            for atom_idx, coord_ang in ca_atom_indices
+            if atom_idx not in pinned_ca_indices
+        ]
+        if restrained_cas:
+            expr = (
+                "0.5 * k_ca * periodicdistance(x, y, z, x0, y0, z0)^2"
+                if pbc
+                else "0.5 * k_ca * ((x - x0)^2 + (y - y0)^2 + (z - z0)^2)"
             )
-        openmm_system.addForce(restraint)
+            restraint = openmm.CustomExternalForce(expr)
+            restraint.addGlobalParameter("k_ca", float(parsed_ca))
+            restraint.addPerParticleParameter("x0")
+            restraint.addPerParticleParameter("y0")
+            restraint.addPerParticleParameter("z0")
+            for atom_idx, coord_ang in restrained_cas:
+                restraint.addParticle(
+                    atom_idx,
+                    [float(coord_ang[0]) * 0.1, float(coord_ang[1]) * 0.1, float(coord_ang[2]) * 0.1],
+                )
+            openmm_system.addForce(restraint)
 
     # Combine protein + obstacle coordinates into nanometers
     all_positions_ang = (

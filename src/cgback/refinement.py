@@ -46,6 +46,9 @@ from cgback.penetration import (
 from cgback.system import System
 from cgback.topology import (
     BACKBONE_ATOM_TYPE_ENCODER,
+    CROSS_PEPTIDE_HH,
+    HEAVY_ATOM_TYPE_ENCODER,
+    LOC_TYPE_ENCODER,
     RESIDUE_TYPE_DECODER,
     detect_disulfide_bonds,
 )
@@ -53,8 +56,10 @@ from cgback.topology import (
 _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
 _N_SLOT = BACKBONE_ATOM_TYPE_ENCODER["N"]
 _C_SLOT = BACKBONE_ATOM_TYPE_ENCODER["C"]
-_CTER_FLAG = 0b10
-_NTER_FLAG = 0b01
+_SG_SLOT = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+_SG_LOC = _SG_SLOT - 2  # Local target layout: 0=N, 1=C, 2=O, 3=CB, 4=SG
+_CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
+_NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
 
 RefinementCallback = Callable[[dict[str, Any]], None]
 
@@ -255,11 +260,22 @@ def build_guidance_fn(
     num_h_list = batch.num_h.tolist()
     num_u_list = batch.num_u.tolist()
     n_res_sys = len(system)
+    batch_res_set = set(batch_res_indices)
+    ss_set = set(detect_disulfide_bonds(system))
 
-    # Precompute obstacle atom clouds & peptide anchors in each graph's local CA frame
+    valid_ca_indices: NDArray[np.intp] | None = None
+    if ca_tree is None:
+        ca_all = system.heavy_coordinates[:, _CA_SLOT]
+        valid_ca_mask = np.isfinite(ca_all).all(axis=1)
+        valid_ca_indices = np.flatnonzero(valid_ca_mask)
+        if len(valid_ca_indices) > 0:
+            ca_tree = cKDTree(np.ascontiguousarray(ca_all[valid_ca_mask], dtype=np.float32))
+
+    # Precompute obstacle atom clouds, pair exclusion masks & peptide anchors in each graph's local CA frame
     obs_target_starts: list[int] = []
     obs_target_ends: list[int] = []
     obs_clouds: list[Tensor] = []
+    obs_pair_masks: list[Tensor] = []
 
     tether_node_idxs: list[int] = []
     tether_anchor_pts: list[NDArray[np.float32]] = []
@@ -278,40 +294,76 @@ def build_guidance_fn(
             torch.from_numpy(np.ascontiguousarray(ca_center, dtype=np.float32)).to(device),
         )
         local_obs: list[NDArray[np.float32]] = []
+        local_masks: list[NDArray[np.float32]] = []
+        target_slots = [0, 2, 3, *range(5, 5 + max(0, n_h - 3))][:n_h]
+        ca_is_finite = bool(np.isfinite(ca_center).all())
 
-        # Collect heavy atoms of FIXED neighboring residues within 9 A CA distance
-        if ca_tree is not None and np.isfinite(ca_center).all():
+        # Collect heavy atoms of fixed neighbors + fixed CA of resampled neighbors within 9 A
+        if ca_tree is not None and ca_is_finite and n_h > 0:
             nbrs = ca_tree.query_ball_point(ca_center, r=9.0)
             for nb in nbrs:
-                nb_i = int(nb)
-                if nb_i == res_idx or nb_i in all_resampled_set:
+                nb_i = int(valid_ca_indices[nb]) if valid_ca_indices is not None else int(nb)
+                if nb_i == res_idx:
                     continue
                 nb_heavy = system.heavy_coordinates[nb_i]
-                valid = np.isfinite(nb_heavy).all(axis=-1)
-                if nb_i == res_idx - 1 and system.chain_ids[nb_i] == system.chain_ids[res_idx]:
-                    valid[_C_SLOT] = False
-                elif nb_i == res_idx + 1 and system.chain_ids[nb_i] == system.chain_ids[res_idx]:
-                    valid[_N_SLOT] = False
-                if np.any(valid):
-                    local_obs.append(nb_heavy[valid] - ca_center)
+                if nb_i in all_resampled_set:
+                    if not np.isfinite(nb_heavy[_CA_SLOT]).all():
+                        continue
+                    obs_slots = [_CA_SLOT]
+                    obs_pts = nb_heavy[_CA_SLOT : _CA_SLOT + 1] - ca_center
+                else:
+                    valid_slots = np.flatnonzero(np.isfinite(nb_heavy).all(axis=-1))
+                    if len(valid_slots) == 0:
+                        continue
+                    obs_slots = valid_slots.tolist()
+                    obs_pts = nb_heavy[valid_slots] - ca_center
+
+                excl = np.zeros((n_h, len(obs_slots)), dtype=bool)
+                if (
+                    nb_i == res_idx - 1
+                    and system.chain_ids[nb_i] == system.chain_ids[res_idx]
+                    and (int(system.loc_types[nb_i]) & _CTER_FLAG) == 0
+                    and (int(system.loc_types[res_idx]) & _NTER_FLAG) == 0
+                ):
+                    rt_curr = int(system.residue_types[res_idx])
+                    excl |= CROSS_PEPTIDE_HH[rt_curr][np.ix_(obs_slots, target_slots)].T
+                elif (
+                    nb_i == res_idx + 1
+                    and system.chain_ids[res_idx] == system.chain_ids[nb_i]
+                    and (int(system.loc_types[res_idx]) & _CTER_FLAG) == 0
+                    and (int(system.loc_types[nb_i]) & _NTER_FLAG) == 0
+                ):
+                    rt_next = int(system.residue_types[nb_i])
+                    excl |= CROSS_PEPTIDE_HH[rt_next][np.ix_(target_slots, obs_slots)]
+
+                ss_pair = (res_idx, nb_i) if res_idx < nb_i else (nb_i, res_idx)
+                if ss_pair in ss_set and _SG_SLOT in target_slots and _SG_SLOT in obs_slots:
+                    excl[target_slots.index(_SG_SLOT), obs_slots.index(_SG_SLOT)] = True
+
+                local_obs.append(obs_pts)
+                local_masks.append((~excl).astype(np.float32))
 
         # Collect nearby HETATM obstacle atoms within 9 A of CA
-        if hetatm_tree is not None and np.isfinite(ca_center).all():
+        if hetatm_tree is not None and ca_is_finite and n_h > 0:
             htree, hdata = hetatm_tree
             hcands = htree.query_ball_point(ca_center, r=9.0)
             if hcands:
                 local_obs.append(hdata[hcands] - ca_center)
+                local_masks.append(np.ones((n_h, len(hcands)), dtype=np.float32))
 
-        if local_obs:
+        if local_obs and n_h > 0:
             cloud_np = np.concatenate(local_obs, axis=0).astype(np.float32, copy=False)
+            mask_np = np.concatenate(local_masks, axis=1).astype(np.float32, copy=False)
             obs_target_starts.append(offset)
             obs_target_ends.append(offset + n_h)
             obs_clouds.append(torch.from_numpy(cloud_np).to(device))
+            obs_pair_masks.append(torch.from_numpy(mask_np).to(device))
 
-        # Fixed peptide-bond anchors: N is local node 0, C is local node 1
+        # Fixed (or cross-batch) peptide-bond anchors: N is local node 0, C is local node 1
         if (
-            res_idx > 0
-            and (res_idx - 1) not in all_resampled_set
+            ca_is_finite
+            and res_idx > 0
+            and (res_idx - 1) not in batch_res_set
             and system.chain_ids[res_idx - 1] == system.chain_ids[res_idx]
             and (int(system.loc_types[res_idx - 1]) & _CTER_FLAG) == 0
             and (int(system.loc_types[res_idx]) & _NTER_FLAG) == 0
@@ -322,8 +374,9 @@ def build_guidance_fn(
                 tether_anchor_pts.append((c_prev - ca_center).astype(np.float32))
 
         if (
-            res_idx + 1 < n_res_sys
-            and (res_idx + 1) not in all_resampled_set
+            ca_is_finite
+            and res_idx + 1 < n_res_sys
+            and (res_idx + 1) not in batch_res_set
             and system.chain_ids[res_idx] == system.chain_ids[res_idx + 1]
             and (int(system.loc_types[res_idx]) & _CTER_FLAG) == 0
             and (int(system.loc_types[res_idx + 1]) & _NTER_FLAG) == 0
@@ -336,16 +389,15 @@ def build_guidance_fn(
         offset += n_h + n_u
 
     # Build coupled intra-batch pairs (within 13 A CA) for mutual repulsion + peptide tether
-    coupled_pairs: list[tuple[int, int, Tensor, int, int, Tensor, bool, bool]] = []
+    coupled_pairs: list[tuple[int, int, Tensor, int, int, Tensor, Tensor | None]] = []
     coupled_peptides: list[tuple[int, Tensor, int, Tensor]] = []
-    batch_res_set = set(batch_res_indices)
     if len(batch_res_indices) >= 2 and ca_tree is not None:
         seen_pairs: set[tuple[int, int]] = set()
         for r1, ca1 in zip(batch_res_indices, ca_np_list, strict=True):
             if not np.isfinite(ca1).all():
                 continue
             for nb in ca_tree.query_ball_point(ca1, r=13.0):
-                r2 = int(nb)
+                r2 = int(valid_ca_indices[nb]) if valid_ca_indices is not None else int(nb)
                 if r2 <= r1 or r2 not in batch_res_set:
                     continue
                 if (r1, r2) in seen_pairs:
@@ -360,7 +412,24 @@ def build_guidance_fn(
                     and (int(system.loc_types[r2]) & _NTER_FLAG) == 0
                 )
                 next_is_pro = RESIDUE_TYPE_DECODER[int(system.residue_types[r2])] == "PRO"
-                coupled_pairs.append((lo1, hi1, ca1_t, lo2, hi2, ca2_t, is_linked, next_is_pro))
+                is_disulfide = (r1, r2) in ss_set
+                n1 = hi1 - lo1
+                n2 = hi2 - lo2
+                coupled_mask_t: Tensor | None = None
+                if (is_linked or is_disulfide) and n1 > 0 and n2 > 0:
+                    cmask = np.ones((n1, n2), dtype=np.float32)
+                    if is_linked:
+                        # Local target layout: 0=N, 1=C, 2=O, 3+=sidechain (PRO CD is local idx 5)
+                        if n1 > 1 and n2 > 0:
+                            cmask[1, 0] = 0.0  # C[r1] - N[r2] (1-2)
+                        if n1 > 2 and n2 > 0:
+                            cmask[2, 0] = 0.0  # O[r1] - N[r2] (1-3)
+                        if next_is_pro and n1 > 1 and n2 > 5:
+                            cmask[1, 5] = 0.0  # C[r1] - CD[PRO r2] (1-3)
+                    if is_disulfide and n1 > _SG_LOC and n2 > _SG_LOC:
+                        cmask[_SG_LOC, _SG_LOC] = 0.0  # SG[r1] - SG[r2]
+                    coupled_mask_t = torch.from_numpy(cmask).to(device)
+                coupled_pairs.append((lo1, hi1, ca1_t, lo2, hi2, ca2_t, coupled_mask_t))
                 if is_linked:
                     # C[r1] is local node lo1 + 1; N[r2] is local node lo2 + 0
                     coupled_peptides.append((lo1 + 1, ca1_t, lo2, ca2_t))
@@ -386,34 +455,30 @@ def build_guidance_fn(
         step_scale = strength * (step / float(start_step))
         delta = torch.zeros_like(xw_next)
 
-        # 1. Repulsion from fixed neighboring heavy atoms & HETATM obstacles
-        for lo, hi, cloud in zip(obs_target_starts, obs_target_ends, obs_clouds, strict=True):
+        # 1. Repulsion from fixed neighboring heavy atoms, fixed CAs & HETATM obstacles
+        for lo, hi, cloud, pmask in zip(
+            obs_target_starts, obs_target_ends, obs_clouds, obs_pair_masks, strict=True
+        ):
             pts = x0_hat[lo:hi]
             diff = pts[:, None, :] - cloud[None, :, :]
             dist = torch.sqrt(torch.sum(diff * diff, dim=-1) + 1e-8)
-            overlap = (obstacle_cutoff - dist).clamp(min=0.0)
-            if bool(torch.any(overlap > 0.0)):
-                direction = diff / dist.unsqueeze(-1)
-                delta[lo:hi] += step_scale * torch.sum(overlap.unsqueeze(-1) * direction, dim=1)
+            overlap = (obstacle_cutoff - dist).clamp(min=0.0) * pmask
+            direction = diff / dist.unsqueeze(-1)
+            delta[lo:hi] += step_scale * torch.sum(overlap.unsqueeze(-1) * direction, dim=1)
 
         # 2. Coupled mutual repulsion between simultaneously resampled neighbors
-        for lo1, hi1, ca1_t, lo2, hi2, ca2_t, is_linked, next_is_pro in coupled_pairs:
+        for lo1, hi1, ca1_t, lo2, hi2, ca2_t, coupled_mask_t in coupled_pairs:
             p1 = x0_hat[lo1:hi1] + ca1_t
             p2 = x0_hat[lo2:hi2] + ca2_t
             diff = p1[:, None, :] - p2[None, :, :]  # (n1, n2, 3)
             dist = torch.sqrt(torch.sum(diff * diff, dim=-1) + 1e-8)
             overlap = (obstacle_cutoff - dist).clamp(min=0.0)
-            if is_linked:
-                # Local target layout: 0=N, 1=C, 2=O, 3+=sidechain (PRO CD is local idx 5)
-                overlap[1, 0] = 0.0  # C[r1] - N[r2] (1-2)
-                overlap[2, 0] = 0.0  # O[r1] - N[r2] (1-3)
-                if next_is_pro and overlap.shape[1] > 5:
-                    overlap[1, 5] = 0.0  # C[r1] - CD[PRO r2] (1-3)
-            if bool(torch.any(overlap > 0.0)):
-                direction = diff / dist.unsqueeze(-1)
-                force = (0.5 * step_scale) * overlap.unsqueeze(-1) * direction
-                delta[lo1:hi1] += torch.sum(force, dim=1)
-                delta[lo2:hi2] -= torch.sum(force, dim=0)
+            if coupled_mask_t is not None:
+                overlap = overlap * coupled_mask_t
+            direction = diff / dist.unsqueeze(-1)
+            force = (0.5 * step_scale) * overlap.unsqueeze(-1) * direction
+            delta[lo1:hi1] += torch.sum(force, dim=1)
+            delta[lo2:hi2] -= torch.sum(force, dim=0)
 
         # 3. Fixed peptide-bond tethers
         if tether_idx_t is not None and tether_pts_t is not None:
@@ -432,11 +497,11 @@ def build_guidance_fn(
             diff = p_n - p_c
             dist = torch.sqrt(torch.sum(diff * diff) + 1e-8)
             err = dist - 1.33
-            if float(torch.abs(err)) > 0.10:
-                u = diff / dist
-                nudge = (0.5 * step_scale * err) * u
-                delta[c_node] += nudge
-                delta[n_node] -= nudge
+            active = (err.abs() > 0.10).to(delta.dtype)
+            u = diff / dist
+            nudge = (0.5 * step_scale * active * err) * u
+            delta[c_node] += nudge
+            delta[n_node] -= nudge
 
         norms = torch.sqrt(torch.sum(delta * delta, dim=-1, keepdim=True) + 1e-12)
         clamp_ratio = (max_step_norm / norms).clamp(max=1.0)
@@ -744,15 +809,58 @@ def run_refinement(
             for idx in masked_bad_indexes:
                 seq = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
                 logger.info(f"Regenerating existing residue {seq}:{idx}")
-        elif unmasked_bad_indexes and all(
-            stagnant_counts.get(idx, 0) >= stagnation_threshold for idx in masked_bad_indexes
-        ):
-            # Anti-starvation: unmask stuck unmasked partners so paired clashes can resolve
-            system.heavy_mask[unmasked_bad_indexes] = True
-            for idx in unmasked_bad_indexes:
-                seq = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
-                logger.info(f"Regenerating existing residue {seq}:{idx} (anti-starvation)")
-            masked_bad_indexes = sorted(set(masked_bad_indexes) | set(unmasked_bad_indexes))
+        elif unmasked_bad_indexes:
+            # Local per-residue / per-artifact anti-starvation
+            unary_bad: set[int] = set()
+            binary_partners: dict[int, set[int]] = {}
+            for idx0, idx1 in clashes:
+                if idx0 >= 0 and idx1 >= 0:
+                    if idx0 == idx1:
+                        unary_bad.add(idx0)
+                    else:
+                        binary_partners.setdefault(idx0, set()).add(idx1)
+                        binary_partners.setdefault(idx1, set()).add(idx0)
+                elif idx0 >= 0:
+                    unary_bad.add(idx0)
+            for p0, p1 in penetrations:
+                r0 = ring_descriptors[p0].residue_index
+                if p1 < 0 or p1 == r0:
+                    unary_bad.add(r0)
+                else:
+                    binary_partners.setdefault(r0, set()).add(p1)
+                    binary_partners.setdefault(p1, set()).add(r0)
+            for p_i, n_i, _ in peptide_errors:
+                if p_i == n_i:
+                    unary_bad.add(p_i)
+                else:
+                    binary_partners.setdefault(p_i, set()).add(n_i)
+                    binary_partners.setdefault(n_i, set()).add(p_i)
+            for idx, _ in incorrect_chiral_centers:
+                unary_bad.add(idx)
+
+            masked_bad_set = set(masked_bad_indexes)
+            binary_u_threshold = max(2, stagnation_threshold // 2)
+            to_unmask = [
+                u
+                for u in unmasked_bad_indexes
+                if (
+                    u in unary_bad
+                    and stagnant_counts.get(u, 0) >= stagnation_threshold
+                )
+                or (
+                    stagnant_counts.get(u, 0) >= binary_u_threshold
+                    and any(
+                        m in masked_bad_set and stagnant_counts.get(m, 0) >= stagnation_threshold
+                        for m in binary_partners.get(u, ())
+                    )
+                )
+            ]
+            if to_unmask:
+                system.heavy_mask[to_unmask] = True
+                for idx in to_unmask:
+                    seq = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
+                    logger.info(f"Regenerating existing residue {seq}:{idx} (anti-starvation)")
+                masked_bad_indexes = sorted(masked_bad_set | set(to_unmask))
 
         logger.info(f"Regenerating {len(masked_bad_indexes)} residues")
 
@@ -772,11 +880,13 @@ def run_refinement(
         resampled_set = set(masked_bad_indexes)
         guidance_factory = None
         if config.guided and config.guidance_strength > 0.0:
+            guidance_start_step = max(1, fix_model.num_timesteps // 2)
 
             def _make_guidance(
                 batch_res: Sequence[int],
                 batch_item: GraphDataloaderItem,
                 _rset: set[int] = resampled_set,
+                _start_step: int = guidance_start_step,
             ) -> GuidanceFn | None:
                 return build_guidance_fn(
                     system,
@@ -787,6 +897,7 @@ def run_refinement(
                     hetatm_tree=hetatm_tree,
                     device=device,
                     strength=config.guidance_strength,
+                    start_step=_start_step,
                 )
 
             guidance_factory = _make_guidance
