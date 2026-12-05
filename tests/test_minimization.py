@@ -119,6 +119,7 @@ def _install_fake_openmm(
             self.globals = {}
             self.per_particle_params = []
             self.particles = []
+            self.exclusions = []
             self.interaction_groups = []
             self.nonbonded_method = None
             self.cutoff_distance = None
@@ -131,6 +132,9 @@ def _install_fake_openmm(
 
         def addParticle(self, params):
             self.particles.append(list(params))
+
+        def addExclusion(self, p1, p2):
+            self.exclusions.append((int(p1), int(p2)))
 
         def addInteractionGroup(self, g1, g2):
             self.interaction_groups.append((set(g1), set(g2)))
@@ -653,8 +657,24 @@ def test_c02_custom_gb_force_hetatm_obstacle_non_zero_or(monkeypatch):
         def addParticle(self, params):
             self.added_particles.append(list(params))
 
+    class NonbondedForce:
+        def __init__(self, exceptions):
+            self._exceptions = list(exceptions)
+            self.added_particles = []
+
+        def getNumExceptions(self):
+            return len(self._exceptions)
+
+        def getExceptionParameters(self, idx):
+            p1, p2 = self._exceptions[idx]
+            return (p1, p2, 0.0, 0.1, 0.0)
+
+        def addParticle(self, q, sigma, eps):
+            self.added_particles.append((q, sigma, eps))
+
+    nb_force = NonbondedForce([(0, 1), (1, 2), (0, 2)])
     gb_gbn2 = CustomGBForce(["charge", "or", "sr", "alpha", "beta", "gamma"])
-    _install_fake_openmm(monkeypatch, system_forces=[gb_gbn2])
+    recorded = _install_fake_openmm(monkeypatch, system_forces=[nb_force, gb_gbn2])
 
     sys_het = _two_cys_system()
     sys_het.hetatm_records = [
@@ -668,6 +688,16 @@ def test_c02_custom_gb_force_hetatm_obstacle_non_zero_or(monkeypatch):
     assert params[0] == pytest.approx(0.0)
     assert params[1] == pytest.approx(0.15)
     assert params[2:] == [0.0, 0.0, 0.0, 0.0]
+    # CustomNonbondedForce obstacle force must mirror all NonbondedForce exceptions as exclusions
+    obs_forces = [f for f in recorded["added_forces"] if hasattr(f, "exclusions")]
+    assert len(obs_forces) == 1
+    assert obs_forces[0].exclusions == [(0, 1), (1, 2), (0, 2)]
+
+    # CustomGBForce using "radius" parameter naming also gets non-zero radius
+    gb_radius = CustomGBForce(["q", "radius", "scale"])
+    _install_fake_openmm(monkeypatch, system_forces=[gb_radius])
+    minimize_energy(sys_het, hetatm_obstacles=True, device="cpu")
+    assert gb_radius.added_particles == [[0.0, 0.15, 0.0]]
 
     # Fallback when getPerParticleParameterName is absent sets index 1 ("or") to 0.15
     class LegacyCustomGBForce:

@@ -147,23 +147,34 @@ def _add_hetatm_obstacle_force(
     for _ in range(n_obs):
         openmm_system.addParticle(0.0 * dalton)
 
+    nb_exclusions: list[tuple[int, int]] = []
+    custom_gb_cls = getattr(openmm_mod, "CustomGBForce", ())
     if hasattr(openmm_system, "getForces"):
         for force in openmm_system.getForces():
             cls_name = type(force).__name__
             if cls_name == "NonbondedForce" and hasattr(force, "addParticle"):
+                if hasattr(force, "getNumExceptions") and hasattr(force, "getExceptionParameters"):
+                    for exc_idx in range(force.getNumExceptions()):
+                        p1, p2, *_ = force.getExceptionParameters(exc_idx)
+                        nb_exclusions.append((int(p1), int(p2)))
                 for _ in range(n_obs):
                     force.addParticle(0.0, 0.1, 0.0)
             elif cls_name == "GBSAOBCForce" and hasattr(force, "addParticle"):
                 for _ in range(n_obs):
                     force.addParticle(0.0, 0.15, 0.0)
-            elif cls_name == "CustomGBForce" and hasattr(force, "addParticle"):
+            elif (
+                cls_name == "CustomGBForce"
+                or (isinstance(custom_gb_cls, type) and isinstance(force, custom_gb_cls))
+            ) and hasattr(force, "addParticle"):
                 n_params = force.getNumPerParticleParameters()
                 params = [0.0] * n_params
+                matched_radius = False
                 if hasattr(force, "getPerParticleParameterName"):
                     for p_idx in range(n_params):
-                        if force.getPerParticleParameterName(p_idx) == "or":
+                        if force.getPerParticleParameterName(p_idx) in ("or", "radius"):
                             params[p_idx] = 0.15
-                elif n_params > 1:
+                            matched_radius = True
+                if not matched_radius and n_params > 1:
                     params[1] = 0.15
                 for _ in range(n_obs):
                     force.addParticle(list(params))
@@ -177,6 +188,9 @@ def _add_hetatm_obstacle_force(
         obs_force.addParticle([r_nm])
     for r_nm in obstacle_radii_nm:
         obs_force.addParticle([r_nm])
+    if nb_exclusions and hasattr(obs_force, "addExclusion"):
+        for p1, p2 in nb_exclusions:
+            obs_force.addExclusion(p1, p2)
 
     obs_force.addInteractionGroup(set(range(n_prot)), set(range(n_prot, n_prot + n_obs)))
     method = (

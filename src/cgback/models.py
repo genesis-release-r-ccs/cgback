@@ -9,10 +9,12 @@ import importlib.util
 import logging
 import pickle
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 import torch
+from torch import nn
 
 from cgback.config import MODEL_CONFIGS, CustomModelConfig
 from cgback.diffuser import Diffuser
@@ -104,6 +106,57 @@ def _load_checkpoint_file(
         raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {exc}") from exc
 
 
+def _is_compile_backend_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` originates from a torch.compile / Inductor backend failure."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        mod = type(cur).__module__ or ""
+        if mod.startswith(("torch._inductor", "torch._dynamo")):
+            return True
+        if isinstance(cur, (ModuleNotFoundError, FileNotFoundError, PermissionError)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+class _SafeCompiledModule(nn.Module):
+    """Wrap a torch.compile'd module with safe eager fallback on compiler-backend failures."""
+
+    def __init__(self, eager_mod: nn.Module, compiled_mod: Any, logger: logging.Logger) -> None:
+        super().__init__()
+        self._eager_mod = eager_mod
+        self._compiled_mod: Any = compiled_mod
+        self._logger = logger
+        self._lock = threading.Lock()
+        self._warned = False
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self._eager_mod, name)
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        compiled = self._compiled_mod
+        if compiled is None:
+            return self._eager_mod(*args, **kwargs)
+        try:
+            return compiled(*args, **kwargs)
+        except Exception as exc:
+            if not _is_compile_backend_error(exc):
+                raise
+            with self._lock:
+                self._compiled_mod = None
+                if not self._warned:
+                    self._warned = True
+                    self._logger.warning(
+                        f"torch.compile execution failed ({exc}); falling back to eager mode."
+                    )
+            return self._eager_mod(*args, **kwargs)
+
+
 def load_diffuser_model(
     model_name: str,
     device: torch.device,
@@ -172,7 +225,8 @@ def load_diffuser_model(
 
     if compile_model and hasattr(torch, "compile"):
         try:
-            model.egnn = torch.compile(model.egnn, dynamic=True)  # type: ignore[assignment]
+            compiled_egnn = torch.compile(model.egnn, dynamic=True)
+            model.egnn = _SafeCompiledModule(model.egnn, compiled_egnn, log)  # type: ignore[assignment]
             log.info("Compiled CompleteLocalFrameEGNN with torch.compile")
         except Exception as exc:
             log.warning(f"torch.compile failed ({exc}); falling back to eager mode.")

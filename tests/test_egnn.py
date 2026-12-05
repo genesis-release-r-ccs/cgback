@@ -272,23 +272,35 @@ def test_complete_local_frame_egnn_dynamo_no_graph_breaks_and_exact_mask(clf_egn
     explanation = torch._dynamo.explain(clf_egnn_instance)(h, x, e, target_mask=mask)
     assert explanation.graph_break_count == 0, explanation.break_reasons
 
-    # Verify torch.compile(dynamic=True) across varying node/edge shapes
+    # Verify torch.compile(dynamic=True) across varying node/edge shapes.
+    # Always verify full Dynamo + AOTAutograd symbolic tracing via aot_eager (cross-platform),
+    # and also verify inductor when setuptools + POSIX C++ toolchain are available.
+    import importlib.util
+    import sys
+
     cache_dir = tmp_path / "inductor_cache"
     triton_dir = tmp_path / "triton_cache"
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(cache_dir))
     monkeypatch.setenv("TRITON_CACHE_DIR", str(triton_dir))
-    compiled = torch.compile(clf_egnn_instance, dynamic=True)
-    with torch.inference_mode():
-        h_comp, x_comp = compiled(h, x, e, target_mask=mask)
-        assert torch.allclose(h_comp, h_eager, atol=1e-5)
-        assert torch.allclose(x_comp, x_eager, atol=1e-5)
 
-        # Varying graph size should run cleanly under dynamic=True
-        h2 = torch.randn(10, 8)
-        x2 = torch.randn(10, 3)
-        e2 = torch.tensor([[0, 1, 2, 8, 9], [1, 2, 0, 9, 8]], dtype=torch.int64)
-        mask2 = torch.tensor([[1], [0], [1], [0], [0], [0], [0], [0], [1], [0]], dtype=torch.int64)
+    backends = ["aot_eager"]
+    if sys.platform != "win32" and importlib.util.find_spec("setuptools") is not None:
+        backends.append("inductor")
+
+    h2 = torch.randn(10, 8)
+    x2 = torch.randn(10, 3)
+    e2 = torch.tensor([[0, 1, 2, 8, 9], [1, 2, 0, 9, 8]], dtype=torch.int64)
+    mask2 = torch.tensor([[1], [0], [1], [0], [0], [0], [0], [0], [1], [0]], dtype=torch.int64)
+    with torch.inference_mode():
         h2_e, x2_e = clf_egnn_instance(h2, x2, e2, target_mask=mask2)
-        h2_c, x2_c = compiled(h2, x2, e2, target_mask=mask2)
-        assert torch.allclose(h2_c, h2_e, atol=1e-5)
-        assert torch.allclose(x2_c, x2_e, atol=1e-5)
+
+    for backend in backends:
+        compiled = torch.compile(clf_egnn_instance, dynamic=True, backend=backend)
+        with torch.inference_mode():
+            h_comp, x_comp = compiled(h, x, e, target_mask=mask)
+            assert torch.allclose(h_comp, h_eager, atol=1e-5)
+            assert torch.allclose(x_comp, x_eager, atol=1e-5)
+
+            h2_c, x2_c = compiled(h2, x2, e2, target_mask=mask2)
+            assert torch.allclose(h2_c, h2_e, atol=1e-5)
+            assert torch.allclose(x2_c, x2_e, atol=1e-5)

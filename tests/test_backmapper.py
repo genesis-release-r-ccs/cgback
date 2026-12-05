@@ -424,6 +424,22 @@ def test_c05_compile_model_varying_batch_sizes(monkeypatch, tmp_path):
     assert out_larger.check_quality().is_clean
 
 
+def test_c05_compile_model_backend_error_falls_back_to_eager(monkeypatch, caplog):
+    def _failing_compile(mod, **_kwargs):
+        def _boom(*_args, **_kw):
+            raise ModuleNotFoundError("No module named 'setuptools'")
+
+        return _boom
+
+    monkeypatch.setattr(torch, "compile", _failing_compile)
+    logger = logging.getLogger("cgback.test.compile_fallback")
+    bm = Backmapper(model="S", device="cpu", seed=42, compile_model=True, logger=logger)
+    with caplog.at_level(logging.WARNING, logger="cgback.test.compile_fallback"):
+        out = bm.backmap(cgback.load(DATA_DIR / "cg_partial.pdb"))
+    assert out.check_quality().is_clean
+    assert "falling back to eager mode" in caplog.text
+
+
 def test_c07_post_minimization_check_quality_fresh_ca_tree(monkeypatch):
     monkeypatch.setattr(backmapper_mod, "_resolve_openmm_enabled", lambda: True)
     monkeypatch.setattr(
