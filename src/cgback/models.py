@@ -1,0 +1,204 @@
+"""Checkpoint resolution, model loading, and lifecycle helpers for CGBack."""
+
+from __future__ import annotations
+
+import collections
+import gc
+import importlib.resources as resources
+import importlib.util
+import logging
+import pickle
+import sys
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from cgback.config import MODEL_CONFIGS, CustomModelConfig
+from cgback.diffuser import Diffuser
+from cgback.exceptions import (
+    CheckpointNotFoundError,
+    DeviceError,
+    ModelLoadError,
+)
+
+NUM_NODE_FEATURES = 60
+
+
+def is_openmm_available() -> bool:
+    if "openmm" in sys.modules:
+        return sys.modules["openmm"] is not None
+    try:
+        return importlib.util.find_spec("openmm") is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
+def builtin_checkpoint_filename(
+    num_timesteps: int, num_layers: int, dim_hidden: int, cutoff: float
+) -> str:
+    return (
+        f"protein-carbon-alpha-cutoff-{int(cutoff):03}"
+        f"-steps-{num_timesteps:03}-layers-{num_layers:03}-hidden-{dim_hidden:03}.pt"
+    )
+
+
+def extract_state_dict(checkpoint: Any) -> collections.OrderedDict[str, torch.Tensor]:
+    raw_state_dict: Any = None
+    if isinstance(checkpoint, dict):
+        if (
+            "model" in checkpoint
+            and isinstance(checkpoint["model"], dict)
+            and "state_dict" in checkpoint["model"]
+        ):
+            raw_state_dict = checkpoint["model"]["state_dict"]
+        elif "model_state_dict" in checkpoint and isinstance(checkpoint["model_state_dict"], dict):
+            raw_state_dict = checkpoint["model_state_dict"]
+        elif "state_dict" in checkpoint and isinstance(checkpoint["state_dict"], dict):
+            raw_state_dict = checkpoint["state_dict"]
+        elif checkpoint and all(isinstance(v, torch.Tensor) for v in checkpoint.values()):
+            raw_state_dict = checkpoint
+
+    if not isinstance(raw_state_dict, dict):
+        raise ModelLoadError("Checkpoint does not contain a valid model state_dict.")
+
+    cleaned: collections.OrderedDict[str, torch.Tensor] = collections.OrderedDict()
+    for key, value in raw_state_dict.items():
+        clean_key = key[7:] if key.startswith("module.") else key
+        cleaned[clean_key] = value
+    return cleaned
+
+
+def _load_checkpoint_file(
+    checkpoint_path: Path,
+    device: torch.device,
+    *,
+    allow_legacy_fallback: bool,
+    logger: logging.Logger,
+) -> Any:
+    if not checkpoint_path.is_file():
+        raise CheckpointNotFoundError(f"Checkpoint file not found: '{checkpoint_path}'")
+
+    try:
+        return torch.load(str(checkpoint_path), map_location=device, weights_only=True)
+    except FileNotFoundError as exc:
+        raise CheckpointNotFoundError(f"Checkpoint file not found: '{checkpoint_path}'") from exc
+    except (pickle.UnpicklingError, RuntimeError) as exc:
+        if not allow_legacy_fallback:
+            raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {exc}") from exc
+        logger.warning(
+            "Loading custom checkpoint with weights_only=False (legacy format fallback); "
+            "only load checkpoints from trusted sources."
+        )
+        try:
+            return torch.load(str(checkpoint_path), map_location=device, weights_only=False)
+        except FileNotFoundError as fb_exc:
+            raise CheckpointNotFoundError(
+                f"Checkpoint file not found: '{checkpoint_path}'"
+            ) from fb_exc
+        except Exception as fb_exc:
+            raise ModelLoadError(
+                f"Failed to load custom checkpoint '{checkpoint_path}': {fb_exc}"
+            ) from fb_exc
+    except (EOFError, ValueError, OSError) as exc:
+        raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {exc}") from exc
+
+
+def load_diffuser_model(
+    model_name: str,
+    device: torch.device,
+    *,
+    custom_model: CustomModelConfig | None = None,
+    requested_timesteps: int | None = None,
+    compile_model: bool = False,
+    logger: logging.Logger | None = None,
+) -> tuple[Diffuser, float, int]:
+    """Instantiate and load a Diffuser model onto ``device``.
+
+    Returns ``(model, cutoff, default_timesteps)``.
+    """
+    log = logger if logger is not None else logging.getLogger(__name__)
+
+    if model_name == "C":
+        if custom_model is None:
+            raise ModelLoadError("Custom model 'C' requires a CustomModelConfig.")
+        default_steps = custom_model.num_timesteps
+        num_layers = custom_model.num_layers
+        dim_hidden = custom_model.dim_hidden
+        cutoff = custom_model.cutoff
+        allow_legacy = True
+        ckpt_path: Path | None = custom_model.checkpoint_path
+    else:
+        default_steps, num_layers, dim_hidden, cutoff = MODEL_CONFIGS[model_name]
+        allow_legacy = False
+        ckpt_path = None
+
+    # Isolate nn.Module random weight init so lazy model loading never mutates caller's global RNG
+    with torch.random.fork_rng(devices=[]):
+        model = Diffuser(default_steps, NUM_NODE_FEATURES, dim_hidden, num_layers, "cosine")
+    try:
+        model = model.to(device)
+    except (RuntimeError, AssertionError, ValueError) as exc:
+        raise DeviceError(f"Device '{device}' is not available: {exc}") from exc
+
+    if ckpt_path is not None:
+        checkpoint = _load_checkpoint_file(
+            ckpt_path, device, allow_legacy_fallback=allow_legacy, logger=log
+        )
+    else:
+        filename = builtin_checkpoint_filename(default_steps, num_layers, dim_hidden, cutoff)
+        traversable = resources.files("cgback").joinpath("checkpoints").joinpath(filename)
+        with resources.as_file(traversable) as resolved_path:
+            checkpoint = _load_checkpoint_file(
+                resolved_path, device, allow_legacy_fallback=False, logger=log
+            )
+
+    state_dict = extract_state_dict(checkpoint)
+    try:
+        model.load_state_dict(state_dict)
+    except RuntimeError as exc:
+        raise ModelLoadError(
+            f"Model checkpoint is incompatible with the current version of CGBack: {exc}"
+        ) from exc
+
+    if requested_timesteps is not None and requested_timesteps != default_steps:
+        model.num_timesteps = int(requested_timesteps)
+        try:
+            model = model.to(device)
+        except (RuntimeError, AssertionError, ValueError) as exc:
+            raise DeviceError(f"Device '{device}' is not available: {exc}") from exc
+
+    model.eval()
+
+    if compile_model and hasattr(torch, "compile"):
+        try:
+            model.egnn = torch.compile(model.egnn)  # type: ignore[assignment]
+            log.info("Compiled CompleteLocalFrameEGNN with torch.compile")
+        except Exception as exc:
+            log.warning(f"torch.compile failed ({exc}); falling back to eager mode.")
+
+    log.info(f"Loaded model {model_name} on {device}")
+    return model, cutoff, default_steps
+
+
+def release_device_memory(device: torch.device) -> None:
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif (
+        device.type == "mps"
+        and hasattr(torch, "mps")
+        and hasattr(torch.mps, "empty_cache")
+        and torch.mps.is_available()
+    ):
+        torch.mps.empty_cache()
+    gc.collect()
+
+
+__all__ = [
+    "NUM_NODE_FEATURES",
+    "builtin_checkpoint_filename",
+    "extract_state_dict",
+    "is_openmm_available",
+    "load_diffuser_model",
+    "release_device_memory",
+]

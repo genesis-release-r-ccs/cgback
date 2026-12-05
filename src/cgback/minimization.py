@@ -1,55 +1,183 @@
+"""Optional in-memory OpenMM energy minimization bridge for CGBack."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
 from logging import Logger
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
 
+from cgback.config import parse_ca_restraint
+from cgback.exceptions import MinimizationError
 from cgback.system import System
 from cgback.topology import (
     BACKBONE_ATOM_TYPE_ENCODER,
+    ELEMENT_VDW_RADII,
     HEAVY_ATOM_ELEMENTS,
     HEAVY_ATOM_TYPE_DECODER,
     HEAVY_ATOM_TYPE_ENCODER,
     HYDROGEN_ATOM_TYPE_DECODER,
+    LOC_TYPE_ENCODER,
     RESIDUE_HEAVY_HEAVY_BOND_INDEXES,
     RESIDUE_HEAVY_HYDROGEN_BOND_INDEXES,
     RESIDUE_TYPE_DECODER,
     detect_disulfide_bonds,
+    parse_cryst1_box,
 )
 
+_N_SLOT = BACKBONE_ATOM_TYPE_ENCODER["N"]
+_C_SLOT = BACKBONE_ATOM_TYPE_ENCODER["C"]
+_SG_SLOT = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+_CYS_HG_SLOT = 7
+_NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
+_CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
+_SINGLE_RES_FLAGS = _NTER_FLAG | _CTER_FLAG
 
-class MinimizationError(RuntimeError):
-    """Raised when OpenMM minimization cannot be configured or fails."""
+_OBSTACLE_VDW_SCALE = 0.85
+_OBSTACLE_K_KJ_NM2 = 5000.0
+_OBSTACLE_CUTOFF_NM = 0.5  # 5.0 A covers max scaled VdW pair sum
 
 
-def _create_reporter(
-    reporter_base: type, epsilon: float, interval: int, logger: Logger | None
-) -> Any:
+@dataclass(frozen=True)
+class MinimizationResult:
+    initial_energy_kj: float | None = None
+    final_energy_kj: float | None = None
+    platform: str = "CPU"
+    skipped_single_residues: int = 0
+
+
+def _resolve_forcefield_files(force_field: str, solvent: str) -> tuple[str, ...]:
+    ff = force_field.lower()
+    solv = solvent.lower()
+    if ff == "amber14":
+        ff_xml = "amber14/protein.ff14SB.xml"
+        if solv == "gbn2":
+            return (ff_xml, "implicit/gbn2.xml")
+        if solv == "obc":
+            return (ff_xml, "implicit/obc2.xml")
+        if solv == "vacuum":
+            return (ff_xml,)
+    elif ff == "amber99sbildn":
+        ff_xml = "amber99sbildn.xml"
+        if solv == "obc":
+            return (ff_xml, "amber99_obc.xml")
+        if solv == "gbn2":
+            return (ff_xml, "implicit/gbn2.xml")
+        if solv == "vacuum":
+            return (ff_xml,)
+    else:
+        raise MinimizationError(f"Unsupported force field: '{force_field}'.")
+    raise MinimizationError(f"Unsupported solvent model: '{solvent}'.")
+
+
+def _create_reporter(reporter_base: type, interval: int, logger: Logger | None) -> Any:
     class CustomMinimizationReporter(reporter_base):
         def __init__(self) -> None:
             super().__init__()
             self.interval = interval
-            self.epsilon = epsilon
             self.logger = logger
 
-        def report(self, iteration, x, grad, args=None):
-            e_kj = args["system energy"]
+        def report(self, iteration: int, x: Any, grad: Any, args: dict[str, Any] | None = None) -> bool:
             if (
                 self.interval > 0
-                and iteration % self.interval == 0
                 and iteration > 0
+                and iteration % self.interval == 0
                 and self.logger is not None
             ):
-                gnorm = np.sqrt(np.mean(np.square(grad)))
-                xnorm = np.sqrt(np.mean(np.square(x)))
-                xnorm = 1.0 if xnorm < 1.0 else xnorm
-                judge = gnorm / xnorm
+                e_kj = args.get("system energy", float("nan")) if isinstance(args, dict) else float("nan")
+                rms_force = float(np.sqrt(np.mean(np.square(grad)))) if grad is not None else float("nan")
                 self.logger.info(
-                    f"Iteration: {iteration:6d} | Energy: {e_kj:12.3f} kJ/mol | Judge: {judge:9.3f}"
+                    f"Iteration: {iteration:6d} | Energy: {e_kj:12.3f} kJ/mol | "
+                    f"RMS force: {rms_force:9.3f} kJ/(mol*nm)"
                 )
             return False
 
     return CustomMinimizationReporter()
+
+
+def _extract_obstacle_atoms(cgback_system: System) -> tuple[NDArray[np.float64], list[float]]:
+    """Collect heavy HETATM / passthrough obstacle positions (Å) and scaled VdW radii (nm)."""
+    coords: list[list[float]] = []
+    radii_nm: list[float] = []
+    if cgback_system.hetatm_records:
+        for rec in cgback_system.hetatm_records:
+            elem = (rec.element.strip() or (rec.atom_name[0] if rec.atom_name else "C")).upper()
+            if elem in ("H", "D"):
+                continue
+            if not (np.isfinite(rec.x) and np.isfinite(rec.y) and np.isfinite(rec.z)):
+                continue
+            coords.append([float(rec.x), float(rec.y), float(rec.z)])
+            vdw_ang = ELEMENT_VDW_RADII.get(elem, 1.70)
+            radii_nm.append(vdw_ang * _OBSTACLE_VDW_SCALE * 0.1)
+    elif cgback_system.hetatm_coordinates is not None and len(cgback_system.hetatm_coordinates) > 0:
+        arr = cgback_system.hetatm_coordinates
+        valid = np.isfinite(arr).all(axis=1)
+        for pt in arr[valid]:
+            coords.append([float(pt[0]), float(pt[1]), float(pt[2])])
+            radii_nm.append(1.70 * _OBSTACLE_VDW_SCALE * 0.1)
+
+    if not coords:
+        return np.empty((0, 3), dtype=np.float64), []
+    return np.asarray(coords, dtype=np.float64), radii_nm
+
+
+def _add_hetatm_obstacle_force(
+    openmm_mod: Any,
+    openmm_system: Any,
+    protein_radii_nm: list[float],
+    obstacle_radii_nm: list[float],
+    pbc: bool,
+    dalton: Any,
+) -> None:
+    """Add frozen neutral obstacle particles + smooth repulsive CustomNonbondedForce."""
+    if not obstacle_radii_nm:
+        return
+    if not hasattr(openmm_mod, "CustomNonbondedForce"):
+        return
+
+    n_prot = len(protein_radii_nm)
+    n_obs = len(obstacle_radii_nm)
+
+    # Register frozen particles on the OpenMM system and keep every per-particle Force in sync
+    for _ in range(n_obs):
+        openmm_system.addParticle(0.0 * dalton)
+
+    if hasattr(openmm_system, "getForces"):
+        for force in openmm_system.getForces():
+            cls_name = type(force).__name__
+            if cls_name == "NonbondedForce" and hasattr(force, "addParticle"):
+                for _ in range(n_obs):
+                    force.addParticle(0.0, 0.1, 0.0)
+            elif cls_name == "GBSAOBCForce" and hasattr(force, "addParticle"):
+                for _ in range(n_obs):
+                    force.addParticle(0.0, 0.15, 0.0)
+            elif cls_name == "CustomGBForce" and hasattr(force, "addParticle"):
+                n_params = force.getNumPerParticleParameters()
+                zeros = [0.0] * n_params
+                for _ in range(n_obs):
+                    force.addParticle(zeros)
+
+    obs_force = openmm_mod.CustomNonbondedForce(
+        "0.5 * k_obs * step(r_cut - r) * (r_cut - r)^2; r_cut = r_vdw1 + r_vdw2"
+    )
+    obs_force.addGlobalParameter("k_obs", _OBSTACLE_K_KJ_NM2)
+    obs_force.addPerParticleParameter("r_vdw")
+    for r_nm in protein_radii_nm:
+        obs_force.addParticle([r_nm])
+    for r_nm in obstacle_radii_nm:
+        obs_force.addParticle([r_nm])
+
+    obs_force.addInteractionGroup(set(range(n_prot)), set(range(n_prot, n_prot + n_obs)))
+    method = (
+        obs_force.CutoffPeriodic
+        if pbc and hasattr(obs_force, "CutoffPeriodic")
+        else getattr(obs_force, "CutoffNonPeriodic", 1)
+    )
+    obs_force.setNonbondedMethod(method)
+    obs_force.setCutoffDistance(_OBSTACLE_CUTOFF_NM)
+    openmm_system.addForce(obs_force)
 
 
 def minimize_energy(
@@ -61,13 +189,36 @@ def minimize_energy(
     ignore_existing: bool = False,
     device: str = "auto",
     logger: Logger | None = None,
-) -> None:
+    *,
+    force_field: str = "amber14",
+    solvent: str = "gbn2",
+    ca_restraint: str | float = "frozen",
+    pbc: bool = False,
+    hetatm_obstacles: bool = True,
+) -> MinimizationResult:
+    """Minimize ``cgback_system`` in memory using OpenMM.
+
+    Parameters
+    ----------
+    ignore_existing:
+        When ``False`` (default), atoms belonging to already-complete input
+        residues (``heavy_mask == False``) are pinned (mass 0). When ``True``,
+        existing non-CA atoms are allowed to relax freely.
+    ca_restraint:
+        Controls CA atoms independently of ``ignore_existing``:
+        ``"frozen"`` (default, mass 0), ``"free"`` / ``0.0`` (unrestrained), or
+        a positive float ``K`` in ``kJ/(mol*nm^2)`` for harmonic position restraints.
+    """
     if len(cgback_system) == 0:
         raise MinimizationError("Cannot minimize an empty system.")
 
+    parsed_ca = parse_ca_restraint(ca_restraint)
+    ff_files = _resolve_forcefield_files(force_field, solvent)
+
     try:
+        import openmm
         from openmm import OpenMMException
-        from openmm.app import CutoffNonPeriodic, Element, ForceField, Topology
+        from openmm.app import CutoffNonPeriodic, CutoffPeriodic, Element, ForceField, Topology
         from openmm.openmm import (
             Context,
             LocalEnergyMinimizer,
@@ -79,21 +230,62 @@ def minimize_energy(
     except ImportError as exc:
         raise MinimizationError("OpenMM is required for energy minimization.") from exc
 
+    # Resolve periodic box if PBC requested
+    box_vectors_ang: NDArray[np.float64] | None = None
+    effective_cutoff = float(cutoff)
+    if pbc:
+        box_vectors_ang = (
+            cgback_system.box_vectors
+            if cgback_system.box_vectors is not None
+            else parse_cryst1_box(cgback_system.cryst1)
+        )
+        if box_vectors_ang is None:
+            raise MinimizationError(
+                "PBC energy minimization requested, but System has no CRYST1 or box vectors."
+            )
+        min_box_ang = float(min(np.linalg.norm(box_vectors_ang[i]) for i in range(3)))
+        max_allowed = 0.49 * min_box_ang
+        if max_allowed <= 1.0:
+            raise MinimizationError(f"Periodic box is too small for minimization ({min_box_ang:.2f} Å).")
+        if effective_cutoff > max_allowed:
+            if logger is not None:
+                logger.warning(
+                    f"Non-bonded cutoff {effective_cutoff:.1f} Å exceeds half the minimum periodic "
+                    f"box length ({min_box_ang:.2f} Å); clamping cutoff to {max_allowed:.2f} Å."
+                )
+            effective_cutoff = max_allowed
+
     topology = Topology()
     elem_cache = {sym: Element.getBySymbol(sym) for sym in ("C", "N", "O", "S", "H")}
 
-    positions_ang: list[NDArray] = []
+    positions_ang: list[NDArray[np.float32]] = []
+    protein_radii_nm: list[float] = []
     atom_mapping: list[tuple[int, bool, int]] = []
-    res_heavy_atoms: list[dict[int, Any]] = []
-    omm_residues: list[Any] = []
+    res_heavy_atoms: dict[int, dict[int, Any]] = {}
+    omm_residues: list[tuple[int, Any]] = []
+    ca_atom_indices: list[tuple[int, NDArray[np.float32]]] = []
 
-    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
-    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
     current_chain = None
     prev_c_atom = None
+    prev_res_idx = -1
+    skipped_single_res: list[int] = []
 
     for idx in range(len(cgback_system)):
-        if idx == 0 or cgback_system.chain_ids[idx] != cgback_system.chain_ids[idx - 1]:
+        loc = int(cgback_system.loc_types[idx])
+        # AMBER XML templates lack single-residue zwitterion templates (NTER | CTER)
+        if (loc & _SINGLE_RES_FLAGS) == _SINGLE_RES_FLAGS:
+            skipped_single_res.append(idx)
+            prev_c_atom = None
+            prev_res_idx = -1
+            continue
+
+        new_chain = (
+            current_chain is None
+            or prev_res_idx < 0
+            or cgback_system.chain_ids[idx] != cgback_system.chain_ids[prev_res_idx]
+            or (loc & _NTER_FLAG) != 0
+        )
+        if new_chain:
             chain_label = (
                 str(cgback_system.chain_names[idx])
                 if cgback_system.chain_names is not None
@@ -115,21 +307,25 @@ def minimize_energy(
             else ""
         )
         omm_res = topology.addResidue(res_name, current_chain, id=res_id_str, insertionCode=ins_code)
-        omm_residues.append(omm_res)
+        omm_residues.append((idx, omm_res))
 
         heavy_atoms: dict[int, Any] = {}
         heavy_names = HEAVY_ATOM_TYPE_DECODER[res_type]
         heavy_elems = HEAVY_ATOM_ELEMENTS[res_type]
         res_heavy_coords = cgback_system.heavy_coordinates[idx]
-        for slot_idx, (atom_name, elem_sym) in enumerate(zip(heavy_names, heavy_elems)):
+        for slot_idx, (atom_name, elem_sym) in enumerate(zip(heavy_names, heavy_elems, strict=True)):
             coord = res_heavy_coords[slot_idx]
             if not np.isfinite(coord).all():
                 continue
             elem = elem_cache.get(elem_sym) or Element.getBySymbol(elem_sym)
             omm_atom = topology.addAtom(atom_name, elem, omm_res)
+            atom_idx = len(positions_ang)
             heavy_atoms[slot_idx] = omm_atom
             positions_ang.append(coord)
+            protein_radii_nm.append(ELEMENT_VDW_RADII.get(elem_sym, 1.70) * _OBSTACLE_VDW_SCALE * 0.1)
             atom_mapping.append((idx, False, slot_idx))
+            if atom_name == "CA":
+                ca_atom_indices.append((atom_idx, coord))
 
         h_atoms: dict[int, Any] = {}
         h_names = HYDROGEN_ATOM_TYPE_DECODER[res_type]
@@ -141,6 +337,7 @@ def minimize_energy(
             omm_atom = topology.addAtom(atom_name, elem_cache["H"], omm_res)
             h_atoms[slot_idx] = omm_atom
             positions_ang.append(coord)
+            protein_radii_nm.append(ELEMENT_VDW_RADII["H"] * _OBSTACLE_VDW_SCALE * 0.1)
             atom_mapping.append((idx, True, slot_idx))
 
         for s1, s2 in RESIDUE_HEAVY_HEAVY_BOND_INDEXES[res_name]:
@@ -155,120 +352,220 @@ def minimize_energy(
             if ha is not None and ya is not None:
                 topology.addBond(ha, ya)
 
+        # Gate inter-residue peptide bond on both chain_ids AND loc_types (matching penetration.py)
         if (
-            idx > 0
-            and cgback_system.chain_ids[idx] == cgback_system.chain_ids[idx - 1]
+            prev_res_idx >= 0
+            and idx == prev_res_idx + 1
+            and cgback_system.chain_ids[idx] == cgback_system.chain_ids[prev_res_idx]
+            and (int(cgback_system.loc_types[prev_res_idx]) & _CTER_FLAG) == 0
+            and (loc & _NTER_FLAG) == 0
             and prev_c_atom is not None
-            and n_slot in heavy_atoms
+            and _N_SLOT in heavy_atoms
         ):
-            topology.addBond(prev_c_atom, heavy_atoms[n_slot])
+            topology.addBond(prev_c_atom, heavy_atoms[_N_SLOT])
 
-        prev_c_atom = heavy_atoms.get(c_slot)
-        res_heavy_atoms.append(heavy_atoms)
+        prev_c_atom = heavy_atoms.get(_C_SLOT)
+        prev_res_idx = idx
+        res_heavy_atoms[idx] = heavy_atoms
 
-    sg_slot = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+    if skipped_single_res and logger is not None:
+        logger.warning(
+            f"Excluded {len(skipped_single_res)} isolated single-residue fragment(s) from "
+            "OpenMM minimization (no single-residue AMBER template); their coordinates remain fixed."
+        )
+
+    # Wire disulfide bonds ONLY when both CYS residues are in Topology and lack HG (CYX)
     for res_i, res_j in detect_disulfide_bonds(cgback_system):
-        sg_i = res_heavy_atoms[res_i].get(sg_slot)
-        sg_j = res_heavy_atoms[res_j].get(sg_slot)
+        if res_i not in res_heavy_atoms or res_j not in res_heavy_atoms:
+            continue
+        hg_i = np.isfinite(cgback_system.hydrogen_coordinates[res_i, _CYS_HG_SLOT]).all()
+        hg_j = np.isfinite(cgback_system.hydrogen_coordinates[res_j, _CYS_HG_SLOT]).all()
+        if hg_i or hg_j:
+            continue
+        sg_i = res_heavy_atoms[res_i].get(_SG_SLOT)
+        sg_j = res_heavy_atoms[res_j].get(_SG_SLOT)
         if sg_i is not None and sg_j is not None:
             topology.addBond(sg_i, sg_j)
 
     if not positions_ang:
-        raise MinimizationError("Cannot minimize a system with no finite atomic coordinates.")
+        raise MinimizationError("Cannot minimize a system with no parameterizable residues.")
 
-    positions_nm = np.asarray(positions_ang, dtype=np.float64) * 0.1
-    positions_qty = positions_nm * nanometers
+    if box_vectors_ang is not None and hasattr(topology, "setPeriodicBoxVectors"):
+        if hasattr(openmm, "Vec3"):
+            vecs = tuple(
+                openmm.Vec3(float(v[0]) * 0.1, float(v[1]) * 0.1, float(v[2]) * 0.1) * nanometers
+                for v in box_vectors_ang
+            )
+            topology.setPeriodicBoxVectors(vecs)
+        else:
+            box_nm = (box_vectors_ang * 0.1) * nanometers
+            topology.setPeriodicBoxVectors(box_nm)
 
-    force_field = ForceField("amber99sbildn.xml", "amber99_obc.xml")
+    force_field_obj = ForceField(*ff_files)
+    nonbonded_method = CutoffPeriodic if pbc else CutoffNonPeriodic
     try:
-        openmm_system = force_field.createSystem(
+        openmm_system = force_field_obj.createSystem(
             topology,
-            nonbondedMethod=CutoffNonPeriodic,
-            nonbondedCutoff=cutoff * angstroms,
+            nonbondedMethod=nonbonded_method,
+            nonbondedCutoff=effective_cutoff * angstroms,
             constraints=None,
         )
     except OpenMMException as exc:
         if logger is not None:
-            logger.error(f"Failed to create OpenMM system ({str(exc)})")
+            logger.error(f"Failed to create OpenMM system ({exc})")
         raise MinimizationError(f"Failed to create OpenMM system: {exc}") from exc
 
+    # Add frozen steric obstacle spheres for HETATM / non-protein atoms
+    obs_coords_ang: NDArray[np.float64] = np.empty((0, 3), dtype=np.float64)
+    if hetatm_obstacles:
+        obs_coords_ang, obs_radii_nm = _extract_obstacle_atoms(cgback_system)
+        if len(obs_radii_nm) > 0:
+            _add_hetatm_obstacle_force(
+                openmm, openmm_system, protein_radii_nm, obs_radii_nm, pbc, dalton
+            )
+
     if logger is not None:
-        logger.info("Performing energy minimization with force fields 'AMBER99SB-ILDN' and 'AMBER99 OBC'")
-        logger.info(f"Performing energy minimization with a non-bonded cutoff of {cutoff:.1f} Å")
-        logger.info("Performing energy minimization without PBC")
+        logger.info(f"Energy minimization force field: {force_field} + {solvent} ({', '.join(ff_files)})")
+        logger.info(f"Non-bonded cutoff: {effective_cutoff:.1f} Å | PBC: {pbc} | CA: {parsed_ca}")
 
+    # Option B pinning: existing non-CA atoms controlled by ignore_existing; CA by ca_restraint
     if not ignore_existing:
-        for atom in topology.atoms():
-            if atom.name == "CA":
-                openmm_system.setParticleMass(atom.index, 0 * dalton)
-
-        for omm_res, system_heavy_mask, system_hydrogen_mask in zip(
-            omm_residues, cgback_system.heavy_mask, cgback_system.hydrogen_mask
-        ):
-            if system_heavy_mask:
+        for res_idx, omm_res in omm_residues:
+            if cgback_system.heavy_mask[res_idx]:
                 continue
+            h_mask = bool(cgback_system.hydrogen_mask[res_idx])
             for atom in omm_res.atoms():
-                if atom.name.startswith("H") and system_hydrogen_mask:
+                if atom.name == "CA":
+                    continue
+                if atom.name.startswith("H") and h_mask:
                     continue
                 openmm_system.setParticleMass(atom.index, 0 * dalton)
+
+    if parsed_ca == "frozen":
+        for atom_idx, _ in ca_atom_indices:
+            openmm_system.setParticleMass(atom_idx, 0 * dalton)
+    elif isinstance(parsed_ca, float) and parsed_ca > 0.0 and hasattr(openmm, "CustomExternalForce"):
+        expr = (
+            "0.5 * k_ca * periodicdistance(x, y, z, x0, y0, z0)^2"
+            if pbc
+            else "0.5 * k_ca * ((x - x0)^2 + (y - y0)^2 + (z - z0)^2)"
+        )
+        restraint = openmm.CustomExternalForce(expr)
+        restraint.addGlobalParameter("k_ca", float(parsed_ca))
+        restraint.addPerParticleParameter("x0")
+        restraint.addPerParticleParameter("y0")
+        restraint.addPerParticleParameter("z0")
+        for atom_idx, coord_ang in ca_atom_indices:
+            restraint.addParticle(
+                atom_idx,
+                [float(coord_ang[0]) * 0.1, float(coord_ang[1]) * 0.1, float(coord_ang[2]) * 0.1],
+            )
+        openmm_system.addForce(restraint)
+
+    # Combine protein + obstacle coordinates into nanometers
+    all_positions_ang = (
+        np.concatenate((np.asarray(positions_ang, dtype=np.float64), obs_coords_ang), axis=0)
+        if len(obs_coords_ang) > 0
+        else np.asarray(positions_ang, dtype=np.float64)
+    )
+    positions_qty = (all_positions_ang * 0.1) * nanometers
 
     platform_names = [
         Platform.getPlatform(i).getName() for i in range(Platform.getNumPlatforms())
     ]
-    if device == "auto":
-        platform_name = (
-            "CUDA" if "CUDA" in platform_names else "OpenCL" if "OpenCL" in platform_names else "CPU"
-        )
-    elif device == "opencl":
-        platform_name = "OpenCL" if "OpenCL" in platform_names else "CPU"
-        if platform_name == "CPU" and logger is not None:
+    dev_l = device.lower()
+    if dev_l == "auto":
+        candidates = [p for p in ("CUDA", "OpenCL", "CPU") if p in platform_names] or ["CPU"]
+    elif dev_l == "opencl":
+        candidates = ["OpenCL", "CPU"] if "OpenCL" in platform_names else ["CPU"]
+        if candidates[0] == "CPU" and logger is not None:
             logger.warning("OpenCL not supported in OpenMM. Setting device to CPU.")
-    elif device == "cuda":
-        platform_name = "CUDA" if "CUDA" in platform_names else "CPU"
-        if platform_name == "CPU" and logger is not None:
+    elif dev_l == "cuda":
+        candidates = ["CUDA", "CPU"] if "CUDA" in platform_names else ["CPU"]
+        if candidates[0] == "CPU" and logger is not None:
             logger.warning("CUDA not supported in OpenMM. Setting device to CPU.")
-    elif device == "cpu":
-        platform_name = "CPU"
+    elif dev_l == "cpu":
+        candidates = ["CPU"]
     else:
         raise MinimizationError(f"Unsupported minimization device: '{device}'")
 
-    platform = Platform.getPlatformByName(platform_name)
+    context = None
+    chosen_platform = candidates[-1]
+    last_exc: Exception | None = None
+    for cand_name in candidates:
+        try:
+            platform = Platform.getPlatformByName(cand_name)
+            integrator = VerletIntegrator(1.0 * femtoseconds)
+            context = Context(openmm_system, integrator, platform)
+            context.setPositions(positions_qty)
+            chosen_platform = cand_name
+            break
+        except OpenMMException as exc:
+            last_exc = exc
+            if dev_l == "auto" and cand_name != "CPU":
+                if logger is not None:
+                    logger.warning(
+                        f"OpenMM platform '{cand_name}' failed to initialize ({exc}); falling back."
+                    )
+                continue
+            if logger is not None:
+                logger.error(f"Failed to initialize OpenMM context ({exc})")
+            raise MinimizationError(f"Failed to initialize OpenMM context: {exc}") from exc
+
+    if context is None:
+        raise MinimizationError(f"Failed to initialize OpenMM context: {last_exc}")
+
     if logger is not None:
-        logger.info(f"Performing energy minimization with platform '{platform_name}'")
+        logger.info(f"Performing energy minimization with platform '{chosen_platform}'")
+        logger.info(
+            f"Max iterations: {iterations} | Tolerance: {tolerance} kJ/(mol*nm)"
+        )
 
+    initial_energy_kj: float | None = None
+    final_energy_kj: float | None = None
     try:
-        integrator = VerletIntegrator(1.0 * femtoseconds)
-        context = Context(openmm_system, integrator, platform)
-        context.setPositions(positions_qty)
-        if logger is not None:
-            logger.info(
-                f"Performing energy minimization with {iterations} max iterations and a tolerance of {tolerance} kJ/mol"
-            )
-
-        positions = context.getState(getPositions=True).getPositions(asNumpy=True) / nanometers
-        mean = np.mean(np.sum(np.square(positions), axis=1))
-        norm = 1.0 if mean < 1.0 else np.sqrt(mean)
-        epsilon = float(tolerance / norm)
-        if logger is not None:
-            logger.info(f"Performing energy minimization with epsilon {epsilon:.3f}")
+        try:
+            st0 = context.getState(getEnergy=True)
+            if hasattr(st0, "getPotentialEnergy"):
+                initial_energy_kj = float(st0.getPotentialEnergy() / kilojoules_per_mole)
+        except Exception:
+            initial_energy_kj = None
 
         tol_qty = tolerance * kilojoules_per_mole / nanometers
-        reporter = _create_reporter(MinimizationReporter, epsilon, log_interval, logger)
+        reporter = _create_reporter(MinimizationReporter, log_interval, logger)
         LocalEnergyMinimizer.minimize(context, tol_qty, iterations, reporter=reporter)
+
+        state = context.getState(getPositions=True, getEnergy=True)
+        try:
+            if hasattr(state, "getPotentialEnergy"):
+                final_energy_kj = float(state.getPotentialEnergy() / kilojoules_per_mole)
+        except Exception:
+            final_energy_kj = None
     except OpenMMException as exc:
         if logger is not None:
-            logger.error(f"Failed to initialize OpenMM context ({str(exc)})")
-        raise MinimizationError(f"Failed to initialize OpenMM context: {exc}") from exc
+            logger.error(f"OpenMM energy minimization failed ({exc})")
+        raise MinimizationError(f"OpenMM energy minimization failed: {exc}") from exc
 
-    state = context.getState(getPositions=True)
     minimized_positions = state.getPositions(asNumpy=True) / angstroms
-
     for omm_idx, (res_idx, is_hydrogen, atom_slot) in enumerate(atom_mapping):
         if is_hydrogen:
             cgback_system.hydrogen_coordinates[res_idx, atom_slot] = minimized_positions[omm_idx]
         else:
             cgback_system.heavy_coordinates[res_idx, atom_slot] = minimized_positions[omm_idx]
 
+    return MinimizationResult(
+        initial_energy_kj=initial_energy_kj,
+        final_energy_kj=final_energy_kj,
+        platform=chosen_platform,
+        skipped_single_residues=len(skipped_single_res),
+    )
+
 
 energy_minimization = minimize_energy
 
+__all__ = [
+    "MinimizationError",
+    "MinimizationResult",
+    "energy_minimization",
+    "minimize_energy",
+]

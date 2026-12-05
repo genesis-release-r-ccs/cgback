@@ -142,15 +142,15 @@ def test_add_noise_edge_cases(linear_scheduler):
 
 
 def test_add_noise_invalid_timestep(linear_scheduler):
-    """Verify that `add_noise` raises an error if given an invalid timestep."""
+    """Verify that `add_noise` raises ValueError if given an invalid timestep on CPU."""
     scheduler = linear_scheduler
     x = torch.ones((4, 4), dtype=torch.float32)
     noise = torch.randn_like(x)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="Timesteps must lie"):
         scheduler.add_noise(x, torch.tensor([0]), noise)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="Timesteps must lie"):
         scheduler.add_noise(x, torch.tensor([scheduler._num_timesteps + 1]), noise)
 
 
@@ -168,16 +168,16 @@ def test_remove_noise_edge_cases(linear_scheduler):
 
 
 def test_remove_noise_invalid_timestep(linear_scheduler):
-    """Verify that `remove_noise` raises an error if given an invalid timestep."""
+    """Verify that `remove_noise` raises ValueError if given an invalid timestep on CPU."""
     scheduler = linear_scheduler
     x = torch.ones((4, 4), dtype=torch.float32)
     noise_inference = torch.randn_like(x)
     noise_sampling = torch.randn_like(x)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="Timesteps must lie"):
         scheduler.remove_noise(x, torch.tensor([0]), noise_inference, noise_sampling)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="Timesteps must lie"):
         scheduler.remove_noise(x, torch.tensor([scheduler._num_timesteps + 1]), noise_inference, noise_sampling)
 
 
@@ -235,3 +235,29 @@ def test_cosine_scheduler_remove_noise_t_1():
     x_noisy = scheduler.add_noise(x, t, noise_inf)
     x_rec = scheduler.remove_noise(x_noisy, t, noise_inf, torch.full_like(x, 999.0))
     assert torch.allclose(x_rec, x, atol=1e-5)
+
+
+def test_precomputed_step_methods_and_non_persistent_buffers():
+    torch.manual_seed(0)
+    scheduler = CosineScheduler(num_timesteps=20, max_beta=0.999)
+    # Derived reverse-step buffers must NOT pollute state_dict (preserves checkpoint compat)
+    sd_keys = set(scheduler.state_dict().keys())
+    assert sd_keys == {"_betas", "_alphas", "_alpha_bars"}
+
+    x0 = torch.randn((8, 3), dtype=torch.float32)
+    eps = torch.randn_like(x0)
+    z = torch.randn_like(x0)
+    mask = torch.tensor([[1], [1], [1], [1], [0], [0], [0], [0]], dtype=torch.int64)
+
+    for step in (1, 5, 20):
+        t = torch.full((8,), step, dtype=torch.int64)
+        noisy_t = scheduler.add_noise(x0, t, eps, mask=mask)
+        noisy_s = scheduler.add_noise_step(x0, step, eps, mask=mask)
+        assert torch.allclose(noisy_s, noisy_t, atol=1e-6)
+
+        den_t = scheduler.remove_noise(noisy_t, t, eps, z, mask=mask)
+        den_s = scheduler.remove_noise_step(noisy_t, step, eps, z if step > 1 else None, mask=mask)
+        assert torch.allclose(den_s, den_t, atol=1e-6)
+
+        x0_hat = scheduler.predict_x0_step(noisy_t, step, eps)
+        assert torch.allclose(x0_hat[:4], x0[:4], atol=1e-4)

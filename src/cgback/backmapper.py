@@ -1,135 +1,72 @@
-import collections
-import gc
-import getpass
-import importlib.metadata as metadata
-import importlib.resources as resources
-import importlib.util
+"""Reusable, thread-safe Backmapper engine for CGBack."""
+
+from __future__ import annotations
+
 import logging
-import pathlib
-import pickle
-import random
+import os
 import socket
-import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 from torch.utils.data import DataLoader
 
-from cgback.clash import (
-    build_clash_neighbor_list,
-    build_hetatm_tree,
-    find_clashes,
-    update_clashes,
+from cgback.config import (
+    BackmapConfig,
+    CustomModelConfig,
+    MinimizationConfig,
+    RefinementConfig,
+    structure_format_from_path,
+    validate_input_path,
+    validate_output_path,
 )
-from cgback.dataloader import collate_fn
-from cgback.dataset import ProteinDataset
-from cgback.diffuser import Diffuser
-from cgback.hydrogen import (
-    calculate_num_chiral_centers,
-    find_incorrect_chiral_centers,
-    update_hydrogen_coordinates,
+from cgback.dataloader import GraphDataloaderItem, collate_fn
+from cgback.dataset import EdgeBudgetBatchSampler, ProteinDataset
+from cgback.diffuser import Diffuser, GuidanceFn
+from cgback.exceptions import (
+    CGBackError,
+    CheckpointLoadError,
+    CheckpointNotFoundError,
+    ConfigurationError,
+    DeviceError,
+    EnergyMinimizationError,
+    InputFileError,
+    InputFormatError,
+    MinimizationError,
+    ModelLoadError,
+    OutputFormatError,
+    RefinementError,
+    UnsupportedFormatError,
 )
-from cgback.minimization import MinimizationError as _BaseMinimizationError
-from cgback.minimization import minimize_energy
+from cgback.hydrogen import place_oxt_atoms, update_hydrogen_coordinates
+from cgback.minimization import MinimizationResult, minimize_energy
+from cgback.models import is_openmm_available, load_diffuser_model, release_device_memory
 from cgback.parser import (
     BACKBONE_ATOM_TYPE_ENCODER,
-    RESIDUE_TYPE_DECODER,
     make_intermediate_path,
     system_from_cif_path,
     system_from_pdb_path,
     write_cif_from_system,
+    write_cif_models,
     write_pdb_from_system,
+    write_pdb_models,
 )
-from cgback.penetration import (
-    RingDescriptor,
-    build_ring_neighbor_list,
-    find_penetrations,
-    find_residues_with_rings,
-    initialize_ring_descriptors,
-    update_penetrations,
-    update_ring_descriptors,
-)
+from cgback.refinement import BackmapReport, QualityReport, check_quality, run_refinement
 from cgback.system import System
+from cgback.trajectory import align_previous_frame_to_ca, iter_trajectory_frames
 
-
-class CGBackError(Exception):
-    """Base exception for all CGBack errors."""
-
-
-class ConfigurationError(CGBackError, ValueError):
-    """Invalid configuration, model selection, device, or custom model parameters."""
-
-
-class UnsupportedFormatError(CGBackError, ValueError):
-    """Unsupported input or output structure file format."""
-
-
-class InputFormatError(UnsupportedFormatError):
-    """Unsupported input structure file format."""
-
-
-class OutputFormatError(UnsupportedFormatError):
-    """Unsupported output structure file format."""
-
-
-class InputFileError(CGBackError, FileNotFoundError):
-    """Missing, unreadable, or empty input structure file."""
-
-
-class ModelLoadError(CGBackError, RuntimeError):
-    """Failed to load checkpoint or initialize model on target device."""
-
-
-CheckpointLoadError = ModelLoadError
-
-
-class CheckpointNotFoundError(ModelLoadError, FileNotFoundError):
-    """Checkpoint file was not found on disk."""
-
-
-class DeviceError(ModelLoadError):
-    """Requested PyTorch device is invalid or unavailable."""
-
-
-class EnergyMinimizationError(CGBackError, _BaseMinimizationError):
-    """OpenMM minimization is unavailable or failed."""
-
-
-MinimizationError = EnergyMinimizationError
-
-_SUPPORTED_EXTENSIONS = frozenset({".pdb", ".cif"})
-_MODEL_CONFIGS: dict[str, tuple[int, int, int, float]] = {
-    "S": (20, 2, 128, 8.0),
-    "M": (20, 3, 128, 8.0),
-    "L": (20, 4, 128, 8.0),
-}
 _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
-_NUM_NODE_FEATURES = 60
-
-
-def _get_package_version() -> str:
-    try:
-        return metadata.version(__package__ or "cgback")
-    except metadata.PackageNotFoundError:
-        return "0.0.0+unknown"
-
-
-def is_openmm_available() -> bool:
-    if "openmm" in sys.modules:
-        return sys.modules["openmm"] is not None
-    try:
-        return importlib.util.find_spec("openmm") is not None
-    except (ModuleNotFoundError, ValueError):
-        return False
-
-
 _INITIAL_OPENMM_ENABLED = is_openmm_available()
 openmm_enabled = _INITIAL_OPENMM_ENABLED
+
+BatchStepCallback = Callable[[int, int, int, int], None]
+StageCallback = Callable[[str, dict[str, Any]], None]
 
 
 def _resolve_openmm_enabled() -> bool:
@@ -138,640 +75,168 @@ def _resolve_openmm_enabled() -> bool:
     return is_openmm_available()
 
 
-def validate_input_path(input_path: str | pathlib.Path) -> pathlib.Path:
-    if input_path is None or str(input_path).strip() == "":
-        raise InputFormatError(
-            f"Unsupported input file format: {input_path!r}. Expected '.pdb' or '.cif'."
-        )
-    path = pathlib.Path(input_path)
-    if path.suffix.lower() not in _SUPPORTED_EXTENSIONS:
-        raise InputFormatError(
-            f"Unsupported input file format: '{path}'. Expected '.pdb' or '.cif'."
-        )
-    return path
+def _safe_user() -> str:
+    for key in ("USER", "LOGNAME", "USERNAME"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    try:
+        import getpass
+
+        return getpass.getuser()
+    except Exception:
+        return f"uid-{os.getuid()}" if hasattr(os, "getuid") else "unknown"
 
 
-def validate_output_path(output_path: str | pathlib.Path) -> pathlib.Path:
-    if output_path is None or str(output_path).strip() == "":
-        raise OutputFormatError(
-            f"Unsupported output file format: {output_path!r}. Expected '.pdb' or '.cif'."
-        )
-    path = pathlib.Path(output_path)
-    if path.suffix.lower() not in _SUPPORTED_EXTENSIONS:
-        raise OutputFormatError(
-            f"Unsupported output file format: '{path}'. Expected '.pdb' or '.cif'."
-        )
-    return path
-
-
-def _is_positive_int(value: Any) -> bool:
-    return isinstance(value, (int, np.integer)) and not isinstance(value, bool) and int(value) > 0
-
-
-def _is_non_negative_int(value: Any) -> bool:
-    return isinstance(value, (int, np.integer)) and not isinstance(value, bool) and int(value) >= 0
-
-
-def _is_positive_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float, np.number))
-        and not isinstance(value, bool)
-        and np.isfinite(float(value))
-        and float(value) > 0.0
-    )
+def _safe_hostname() -> str:
+    try:
+        return socket.gethostname()
+    except Exception:
+        return "unknown"
 
 
 class Backmapper:
+    """Reusable, thread-safe coarse-grained to all-atom backmapping engine.
+
+    Library-safe by default: does not mutate global RNGs or attach handlers to
+    root/package loggers. Pass a :class:`BackmapConfig` or keyword arguments.
+    """
+
     def __init__(
         self,
-        model: str | Any = "M",
+        config: BackmapConfig | None = None,
         *,
+        model: str = "M",
         num_timesteps: int | None = None,
-        device: str | torch.device | None = "cpu",
-        batch: int = 1024,
-        batch_size: int | None = None,
+        device: str | torch.device = "cpu",
+        batch_size: int = 1024,
+        max_edges: int | None = None,
+        precision: str = "fp32",
+        compile_model: bool = False,
         seed: int | None = 42,
-        keep: bool = False,
-        keep_intermediate_files: bool | None = None,
-        energy_minimization: bool = False,
         ignore_existing: bool = False,
-        verbose: bool = False,
-        debug: bool = False,
-        fix_structure: bool = True,
-        fix_structure_model: str = "M",
-        fix_structure_max_iterations: int = 1000,
-        energy_minimization_device: str = "auto",
-        energy_minimization_cutoff: float = 30.0,
-        energy_minimization_tolerance: float = 10.0,
-        energy_minimization_max_iterations: int = 0,
-        energy_minimization_log_interval: int = 50,
-        energy_minimization_ignore_existing: bool = False,
         skip_sampling: bool = False,
         skip_add_hydrogen: bool = False,
-        skip_fix_structure: bool = False,
-        skip_fix_structure_clashes: bool = False,
-        custom_model_checkpoint_path: str | pathlib.Path | None = None,
-        custom_model_num_timesteps: int | None = None,
-        custom_model_num_layers: int | None = None,
-        custom_model_dim_hidden: int | None = None,
-        custom_model_cutoff: float | None = None,
+        keep_intermediate_files: bool = False,
+        chain_break_cutoff: float = 4.5,
+        refinement: RefinementConfig | None = None,
+        minimization: MinimizationConfig | None = None,
+        custom_model: CustomModelConfig | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
-        self._legacy_input: str | pathlib.Path | None = None
-        self._legacy_output: str | pathlib.Path | None = None
-
-        if not isinstance(model, str) and hasattr(model, "model"):
-            args = model
-            model = getattr(args, "model")
-            num_timesteps = getattr(args, "num_timesteps", num_timesteps)
-            device = getattr(args, "device", device)
-            batch = getattr(args, "batch", batch)
-            seed = getattr(args, "seed", seed)
-            keep = getattr(args, "keep", keep)
-            energy_minimization = getattr(args, "energy_minimization", energy_minimization)
-            ignore_existing = getattr(args, "ignore_existing", ignore_existing)
-            verbose = getattr(args, "verbose", verbose)
-            debug = getattr(args, "debug", debug)
-            fix_structure_model = getattr(args, "fix_structure_model", fix_structure_model)
-            fix_structure_max_iterations = getattr(
-                args, "fix_structure_max_iterations", fix_structure_max_iterations
-            )
-            energy_minimization_device = getattr(
-                args, "energy_minimization_device", energy_minimization_device
-            )
-            energy_minimization_cutoff = getattr(
-                args, "energy_minimization_cutoff", energy_minimization_cutoff
-            )
-            energy_minimization_tolerance = getattr(
-                args, "energy_minimization_tolerance", energy_minimization_tolerance
-            )
-            energy_minimization_max_iterations = getattr(
-                args, "energy_minimization_max_iterations", energy_minimization_max_iterations
-            )
-            energy_minimization_log_interval = getattr(
-                args, "energy_minimization_log_interval", energy_minimization_log_interval
-            )
-            energy_minimization_ignore_existing = getattr(
-                args,
-                "energy_minimization_ignore_existing",
-                energy_minimization_ignore_existing,
-            )
-            skip_sampling = getattr(args, "skip_sampling", skip_sampling)
-            skip_add_hydrogen = getattr(args, "skip_add_hydrogen", skip_add_hydrogen)
-            skip_fix_structure = getattr(args, "skip_fix_structure", skip_fix_structure)
-            skip_fix_structure_clashes = getattr(
-                args, "skip_fix_structure_clashes", skip_fix_structure_clashes
-            )
-            custom_model_checkpoint_path = getattr(
-                args, "custom_model_checkpoint_path", custom_model_checkpoint_path
-            )
-            custom_model_num_timesteps = getattr(
-                args, "custom_model_num_timesteps", custom_model_num_timesteps
-            )
-            custom_model_num_layers = getattr(
-                args, "custom_model_num_layers", custom_model_num_layers
-            )
-            custom_model_dim_hidden = getattr(
-                args, "custom_model_dim_hidden", custom_model_dim_hidden
-            )
-            custom_model_cutoff = getattr(args, "custom_model_cutoff", custom_model_cutoff)
-            self._legacy_input = getattr(args, "INPUT", None)
-            self._legacy_output = getattr(args, "output", None)
-            if self._legacy_output is not None:
-                validate_output_path(self._legacy_output)
-
-        resolved_batch = batch_size if batch_size is not None else batch
-        resolved_keep = bool(keep_intermediate_files) if keep_intermediate_files is not None else bool(keep)
-        resolved_skip_fix = bool(skip_fix_structure) or (not bool(fix_structure))
-
-        # Up-front configuration validation (before loading weights)
-        if not isinstance(model, str) or model not in {"S", "M", "L", "C"}:
-            raise ConfigurationError(
-                f"Unsupported model '{model}'. Expected one of 'S', 'M', 'L', or 'C'."
-            )
-        if not isinstance(fix_structure_model, str) or fix_structure_model not in _MODEL_CONFIGS:
-            raise ConfigurationError(
-                f"Unsupported fix_structure_model '{fix_structure_model}'. Expected one of 'S', 'M', or 'L'."
-            )
-        if not _is_positive_int(resolved_batch):
-            raise ConfigurationError(
-                f"Batch size must be a positive integer, got {resolved_batch!r}."
-            )
-        if not _is_non_negative_int(fix_structure_max_iterations):
-            raise ConfigurationError(
-                f"fix_structure_max_iterations must be >= 0, got {fix_structure_max_iterations!r}."
-            )
-        if num_timesteps is not None and not _is_positive_int(num_timesteps):
-            raise ConfigurationError(
-                f"Number of timesteps must be a positive integer, got {num_timesteps!r}."
+        if config is None:
+            config = BackmapConfig(
+                model=model,
+                num_timesteps=num_timesteps,
+                device=device,
+                batch_size=batch_size,
+                max_edges=max_edges,
+                precision=precision,
+                compile_model=compile_model,
+                seed=seed,
+                ignore_existing=ignore_existing,
+                skip_sampling=skip_sampling,
+                skip_add_hydrogen=skip_add_hydrogen,
+                keep_intermediate_files=keep_intermediate_files,
+                chain_break_cutoff=chain_break_cutoff,
+                refinement=refinement if refinement is not None else RefinementConfig(),
+                minimization=minimization if minimization is not None else MinimizationConfig(),
+                custom_model=custom_model,
             )
 
-        if model == "C":
-            missing_or_invalid: list[str] = []
-            if custom_model_checkpoint_path is None or str(custom_model_checkpoint_path).strip() == "":
-                missing_or_invalid.append("custom_model_checkpoint_path")
-            if not _is_positive_int(custom_model_num_timesteps):
-                missing_or_invalid.append("custom_model_num_timesteps")
-            if not _is_positive_int(custom_model_num_layers):
-                missing_or_invalid.append("custom_model_num_layers")
-            if not _is_positive_int(custom_model_dim_hidden):
-                missing_or_invalid.append("custom_model_dim_hidden")
-            if not _is_positive_number(custom_model_cutoff):
-                missing_or_invalid.append("custom_model_cutoff")
-            if missing_or_invalid:
-                raise ConfigurationError(
-                    "Model 'C' requires valid positive custom model parameters: "
-                    + ", ".join(missing_or_invalid)
-                )
-
-        try:
-            resolved_device = torch.device(device or "cpu")
-        except (RuntimeError, ValueError, TypeError) as exc:
-            raise ConfigurationError(f"Invalid device '{device}': {exc}") from exc
-
-        # Store validated configuration
-        self.model_name = model
-        self.requested_num_timesteps = int(num_timesteps) if num_timesteps is not None else None
-        self.device = resolved_device
-        self.batch = int(resolved_batch)
-        self.seed = seed
-        self.keep = resolved_keep
-        self.energy_minimization_enabled = bool(energy_minimization)
-        self.ignore_existing = bool(ignore_existing)
-        self.verbose = bool(verbose)
-        self.debug = bool(debug)
-        self.fix_structure_model = fix_structure_model
-        self.fix_structure_max_iterations = int(fix_structure_max_iterations)
-        self.energy_minimization_device = energy_minimization_device
-        self.energy_minimization_cutoff = float(energy_minimization_cutoff)
-        self.energy_minimization_tolerance = float(energy_minimization_tolerance)
-        self.energy_minimization_max_iterations = int(energy_minimization_max_iterations)
-        self.energy_minimization_log_interval = int(energy_minimization_log_interval)
-        self.energy_minimization_ignore_existing = bool(energy_minimization_ignore_existing)
-        self.skip_sampling = bool(skip_sampling)
-        self.skip_add_hydrogen = bool(skip_add_hydrogen)
-        self.skip_fix_structure = resolved_skip_fix
-        self.skip_fix_structure_clashes = bool(skip_fix_structure_clashes)
-
-        self.custom_model_checkpoint_path = (
-            pathlib.Path(custom_model_checkpoint_path)
-            if custom_model_checkpoint_path is not None
-            else None
+        self.config: BackmapConfig = config
+        self.device: torch.device = (
+            config.device if isinstance(config.device, torch.device) else torch.device(config.device)
         )
-        self.custom_model_num_timesteps = (
-            int(custom_model_num_timesteps) if custom_model_num_timesteps is not None else None
-        )
-        self.custom_model_num_layers = (
-            int(custom_model_num_layers) if custom_model_num_layers is not None else None
-        )
-        self.custom_model_dim_hidden = (
-            int(custom_model_dim_hidden) if custom_model_dim_hidden is not None else None
-        )
-        self.custom_model_cutoff = (
-            float(custom_model_cutoff) if custom_model_cutoff is not None else None
-        )
+        self.logger: logging.Logger = logger if logger is not None else logging.getLogger(__name__)
 
-        # Setup logger
-        self.logger: logging.Logger
-        self.console_handler: logging.Handler | None = None
-        self.logger_formatter: logging.Formatter | None = None
-        self.setup_logger(logger=logger)
+        # Fail fast if minimization is enabled but OpenMM is not installed
+        if config.minimization.enabled and not _resolve_openmm_enabled():
+            raise MinimizationError(
+                "Please install cgback with OpenMM support to perform energy minimization."
+            )
 
-        self.log_run_info()
-
-        # Setup RNGs if seed provided
-        if self.seed is not None:
-            self.setup_rng_seed(self.seed)
-
-        # Setup primary model (never store self.checkpoint)
-        self.dim_hidden: int | None = None
-        self.num_timesteps: int | None = None
-        self.num_layers: int | None = None
-        self.cutoff: float | None = None
-        self.checkpoint_path: pathlib.Path | None = None
+        # Lazily loaded models (skip loading weights completely if sampling & refinement disabled)
         self.model: Diffuser | None = None
-
-        # Cached fix-structure model when fix_structure_model != model_name
+        self.cutoff: float | None = None
+        self._default_timesteps: int | None = None
         self._fix_model: Diffuser | None = None
         self._fix_model_name: str | None = None
         self._fix_cutoff: float | None = None
 
-        self._load_primary_model()
+        self.last_report: BackmapReport | None = None
+        self._generator: torch.Generator | None = self._make_generator(config.seed)
 
-        if self.requested_num_timesteps is not None:
-            self.set_model_timesteps(self.requested_num_timesteps)
+        self.logger.debug(
+            f"Backmapper initialized ({_safe_user()}@{_safe_hostname()} "
+            f"{datetime.now().strftime('%Y-%m-%d@%H:%M:%S')})"
+        )
 
-        # Initialize timer variables
-        self.setup_time: float = 0.0
-        self.sampling_time: float = 0.0
-        self.add_hydrogen_time: float = 0.0
-        self.fix_structure_time: float = 0.0
-        self.write_time: float = 0.0
-        self.minimization_time: float = 0.0
+    @staticmethod
+    def _make_generator(seed: int | None) -> torch.Generator | None:
+        if seed is None:
+            return None
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(int(seed))
+        return gen
 
-    def log_run_info(self) -> None:
-        self.logger.info(f"cgback {_get_package_version()}")
-        self.logger.info(f"User: {getpass.getuser()}@{socket.gethostname()}")
-        self.logger.info(f"Time: {datetime.now().strftime('%Y-%m-%d@%H:%M:%S')}")
-        if self._legacy_input is not None:
-            self.logger.info(f"Input: '{self._legacy_input}'")
-        if self._legacy_output is not None:
-            self.logger.info(f"Output: '{self._legacy_output}'")
-        self.logger.info(f"Batch size: {self.batch}")
-        self.logger.info(f"Seed: {self.seed}")
-        self.logger.info(f"Ignore existing atoms: {self.ignore_existing}")
-        if self.skip_sampling:
-            self.logger.info(f"Skip sampling: {self.skip_sampling}")
-        if self.skip_add_hydrogen:
-            self.logger.info(f"Skip adding hydrogen atoms: {self.skip_add_hydrogen}")
-        if self.skip_fix_structure:
-            self.logger.info(f"Skip fixing structure artifacts: {self.skip_fix_structure}")
+    def _effective_fix_model_name(self) -> str:
+        return (
+            self.config.refinement.model
+            if self.config.refinement.model is not None
+            else self.config.model
+        )
 
-    def setup_logger(self, logger: logging.Logger | None = None) -> None:
-        if logger is not None:
-            self.logger = logger
-            self.console_handler = None
-            self.logger_formatter = None
-            return
+    def _ensure_primary_model(self) -> tuple[Diffuser, float]:
+        if self.model is None or self.cutoff is None:
+            model, cutoff, default_steps = load_diffuser_model(
+                self.config.model,
+                self.device,
+                custom_model=self.config.custom_model,
+                requested_timesteps=self.config.num_timesteps,
+                compile_model=self.config.compile_model,
+                logger=self.logger,
+            )
+            self.model = model
+            self.cutoff = cutoff
+            self._default_timesteps = default_steps
+        return self.model, self.cutoff
 
-        self.logger = logging.getLogger(__name__)
-        formatter = logging.Formatter(fmt="[{levelname}] {message}", style="{")
-        managed = [h for h in self.logger.handlers if getattr(h, "_cgback_managed", False)]
-        for extra in managed[1:]:
-            self.logger.removeHandler(extra)
+    def _ensure_fix_model(self) -> tuple[Diffuser, float, int]:
+        fix_name = self._effective_fix_model_name()
+        # Reuse primary model cleanly whenever fix_name matches primary model
+        if fix_name == self.config.model:
+            model, cutoff = self._ensure_primary_model()
+            assert self._default_timesteps is not None
+            return model, cutoff, self._default_timesteps
 
-        handler: logging.Handler | None = managed[0] if managed else None
-        if isinstance(handler, logging.StreamHandler):
-            try:
-                if getattr(handler.stream, "closed", False):
-                    self.logger.removeHandler(handler)
-                    handler = None
-                else:
-                    handler.setStream(sys.stdout)
-            except ValueError:
-                self.logger.removeHandler(handler)
-                handler = None
-        elif handler is not None:
-            self.logger.removeHandler(handler)
-            handler = None
+        if self._fix_model is None or self._fix_model_name != fix_name:
+            model, cutoff, fix_steps = load_diffuser_model(
+                fix_name,
+                self.device,
+                custom_model=self.config.custom_model if fix_name == "C" else None,
+                requested_timesteps=None,
+                compile_model=self.config.compile_model,
+                logger=self.logger,
+            )
+            self._fix_model = model
+            self._fix_model_name = fix_name
+            self._fix_cutoff = cutoff
+            self._fix_default_timesteps = fix_steps
 
-        if handler is None:
-            handler = logging.StreamHandler(sys.stdout)
-            handler._cgback_managed = True  # type: ignore[attr-defined]
-            self.logger.addHandler(handler)
-        handler.setFormatter(formatter)
-        self.console_handler = handler
-        self.logger_formatter = formatter
-
-        if self.debug:
-            self.logger.setLevel("DEBUG")
-        elif self.verbose:
-            self.logger.setLevel("INFO")
-        else:
-            self.logger.setLevel("WARNING")
-
-    def setup_rng_seed(self, seed: int | None = None) -> None:
-        resolved_seed = self.seed if seed is None else seed
-        if resolved_seed is None:
-            return
-
-        random.seed(resolved_seed)
-        self.logger.debug(f"random seed set to {resolved_seed}")
-
-        np.random.seed(resolved_seed)
-        self.logger.debug(f"numpy seed set to {resolved_seed}")
-
-        torch.manual_seed(resolved_seed)
-        self.logger.debug(f"torch seed set to {resolved_seed}")
-
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed(resolved_seed)
-        self.logger.debug(f"cuda seed set to {resolved_seed}")
+        assert self._fix_model is not None and self._fix_cutoff is not None
+        return self._fix_model, self._fix_cutoff, getattr(self, "_fix_default_timesteps", self._fix_model.num_timesteps)
 
     def unload_model(self) -> None:
-        if self.model is not None:
-            del self.model
-        if self.device.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        gc.collect()
-
-        self.num_timesteps = None
-        self.num_layers = None
-        self.cutoff = None
-        self.checkpoint_path = None
+        """Unload primary and refinement diffusion models and release accelerator caches."""
         self.model = None
-        self.logger.debug("Diffusion model unloaded")
-        self.logger.info("Unloaded model")
-
-    @staticmethod
-    def _builtin_checkpoint_path(
-        num_timesteps: int, num_layers: int, dim_hidden: int, cutoff: float
-    ) -> pathlib.Path:
-        filename = (
-            f"protein-carbon-alpha-cutoff-{int(cutoff):03}"
-            f"-steps-{num_timesteps:03}-layers-{num_layers:03}-hidden-{dim_hidden:03}.pt"
-        )
-        return pathlib.Path(str(resources.files(__package__).joinpath("checkpoints").joinpath(filename)))
-
-    @staticmethod
-    def _extract_state_dict(checkpoint: Any) -> collections.OrderedDict[str, torch.Tensor]:
-        raw_state_dict: Any = None
-        if isinstance(checkpoint, dict):
-            if "model" in checkpoint and isinstance(checkpoint["model"], dict) and "state_dict" in checkpoint["model"]:
-                raw_state_dict = checkpoint["model"]["state_dict"]
-            elif "model_state_dict" in checkpoint and isinstance(checkpoint["model_state_dict"], dict):
-                raw_state_dict = checkpoint["model_state_dict"]
-            elif "state_dict" in checkpoint and isinstance(checkpoint["state_dict"], dict):
-                raw_state_dict = checkpoint["state_dict"]
-            elif checkpoint and all(isinstance(v, torch.Tensor) for v in checkpoint.values()):
-                raw_state_dict = checkpoint
-
-        if not isinstance(raw_state_dict, dict):
-            raise ModelLoadError("Checkpoint does not contain a valid model state_dict.")
-
-        cleaned: collections.OrderedDict[str, torch.Tensor] = collections.OrderedDict()
-        for key, value in raw_state_dict.items():
-            clean_key = key[7:] if key.startswith("module.") else key
-            cleaned[clean_key] = value
-        return cleaned
-
-    def _fork_rng_context(self) -> Any:
-        if self.device.type == "cuda" and torch.cuda.is_available():
-            cuda_idx = (
-                torch.cuda.current_device() if self.device.index is None else self.device.index
-            )
-            if 0 <= cuda_idx < torch.cuda.device_count():
-                return torch.random.fork_rng(devices=[cuda_idx], device_type="cuda")
-        elif (
-            self.device.type == "mps"
-            and hasattr(torch, "mps")
-            and torch.mps.is_available()
-        ):
-            return torch.random.fork_rng(devices=[0], device_type="mps")
-        return torch.random.fork_rng(devices=[])
-
-    def _build_and_load_model(
-        self,
-        num_timesteps: int,
-        num_layers: int,
-        dim_hidden: int,
-        cutoff: float,
-        checkpoint_path: pathlib.Path,
-        *,
-        allow_legacy_fallback: bool,
-    ) -> Diffuser:
-        with self._fork_rng_context():
-            model = Diffuser(num_timesteps, _NUM_NODE_FEATURES, dim_hidden, num_layers, "cosine")
-            self.logger.debug("Diffuser model initialized")
-
-            try:
-                model = model.to(self.device)
-                self.logger.info(f"Using device: {self.device}")
-                self.logger.debug(f"model sent to device {self.device}")
-            except (RuntimeError, AssertionError, ValueError) as exc:
-                self.logger.error(f"Device '{self.device}' is not available")
-                raise DeviceError(f"Device '{self.device}' is not available: {exc}") from exc
-
-            if not checkpoint_path.is_file():
-                self.logger.error(f"Checkpoint file not found: '{checkpoint_path}'")
-                raise CheckpointNotFoundError(f"Checkpoint file not found: '{checkpoint_path}'")
-
-            if not allow_legacy_fallback:
-                try:
-                    checkpoint = torch.load(
-                        str(checkpoint_path), map_location=self.device, weights_only=True
-                    )
-                except FileNotFoundError as exc:
-                    self.logger.error(f"Checkpoint file not found: '{checkpoint_path}'")
-                    raise CheckpointNotFoundError(
-                        f"Checkpoint file not found: '{checkpoint_path}'"
-                    ) from exc
-                except (pickle.UnpicklingError, RuntimeError, EOFError, ValueError, OSError) as exc:
-                    self.logger.error(f"Failed to load checkpoint '{checkpoint_path}': {exc}")
-                    raise ModelLoadError(
-                        f"Failed to load checkpoint '{checkpoint_path}': {exc}"
-                    ) from exc
-            else:
-                try:
-                    checkpoint = torch.load(
-                        str(checkpoint_path), map_location=self.device, weights_only=True
-                    )
-                except FileNotFoundError as exc:
-                    self.logger.error(f"Checkpoint file not found: '{checkpoint_path}'")
-                    raise CheckpointNotFoundError(
-                        f"Checkpoint file not found: '{checkpoint_path}'"
-                    ) from exc
-                except (pickle.UnpicklingError, RuntimeError):
-                    self.logger.warning(
-                        "Loading custom checkpoint with weights_only=False (legacy format fallback); "
-                        "only load checkpoints from trusted sources."
-                    )
-                    try:
-                        checkpoint = torch.load(
-                            str(checkpoint_path), map_location=self.device, weights_only=False
-                        )
-                    except FileNotFoundError as exc:
-                        self.logger.error(f"Checkpoint file not found: '{checkpoint_path}'")
-                        raise CheckpointNotFoundError(
-                            f"Checkpoint file not found: '{checkpoint_path}'"
-                        ) from exc
-                    except Exception as fallback_exc:
-                        self.logger.error(
-                            f"Failed to load custom checkpoint '{checkpoint_path}': {fallback_exc}"
-                        )
-                        raise ModelLoadError(
-                            f"Failed to load custom checkpoint '{checkpoint_path}': {fallback_exc}"
-                        ) from fallback_exc
-                except Exception as exc:
-                    self.logger.error(f"Failed to load custom checkpoint '{checkpoint_path}': {exc}")
-                    raise ModelLoadError(
-                        f"Failed to load custom checkpoint '{checkpoint_path}': {exc}"
-                    ) from exc
-
-            self.logger.debug("checkpoint loaded")
-            model_state_dict = self._extract_state_dict(checkpoint)
-            self.logger.debug("checkpoint state dict reformatted")
-
-            try:
-                model.load_state_dict(model_state_dict)
-                self.logger.debug("checkpoint state dict loaded")
-            except RuntimeError as exc:
-                self.logger.error("Model checkpoint is incompatible with the current version of CGBack")
-                raise ModelLoadError(
-                    f"Model checkpoint is incompatible with the current version of CGBack: {exc}"
-                ) from exc
-
-            model.eval()
-            return model
-
-    def _load_primary_model(self) -> None:
-        if self.model_name == "C":
-            assert self.custom_model_num_timesteps is not None
-            assert self.custom_model_num_layers is not None
-            assert self.custom_model_dim_hidden is not None
-            assert self.custom_model_cutoff is not None
-            assert self.custom_model_checkpoint_path is not None
-            self.num_timesteps = self.custom_model_num_timesteps
-            self.num_layers = self.custom_model_num_layers
-            self.dim_hidden = self.custom_model_dim_hidden
-            self.cutoff = self.custom_model_cutoff
-            self.checkpoint_path = self.custom_model_checkpoint_path
-            self.model = self._build_and_load_model(
-                self.num_timesteps,
-                self.num_layers,
-                self.dim_hidden,
-                self.cutoff,
-                self.checkpoint_path,
-                allow_legacy_fallback=True,
-            )
-            self.logger.info(f"Custom model checkpoint path: {self.checkpoint_path}")
-            self.logger.info(f"Custom model number of time steps: {self.num_timesteps}")
-            self.logger.info(f"Custom model number of layers: {self.num_layers}")
-            self.logger.info(f"Custom model dimension of hidden layers: {self.dim_hidden}")
-            self.logger.info(f"Custom model cutoff: {self.cutoff:.2f}")
-            self.logger.info("Loaded model C")
-        else:
-            num_timesteps, num_layers, dim_hidden, cutoff = _MODEL_CONFIGS[self.model_name]
-            self.num_timesteps = num_timesteps
-            self.num_layers = num_layers
-            self.dim_hidden = dim_hidden
-            self.cutoff = cutoff
-            self.checkpoint_path = self._builtin_checkpoint_path(
-                num_timesteps, num_layers, dim_hidden, cutoff
-            )
-            self.model = self._build_and_load_model(
-                num_timesteps,
-                num_layers,
-                dim_hidden,
-                cutoff,
-                self.checkpoint_path,
-                allow_legacy_fallback=False,
-            )
-            self.logger.info(f"Loaded model {self.model_name}")
-
-    def set_model_timesteps(self, num_timesteps: int) -> None:
-        if not _is_positive_int(num_timesteps):
-            self.logger.error("Number of steps must be positive")
-            raise ConfigurationError("Number of steps must be positive")
-        if self.model is None:
-            raise ModelLoadError("Primary model is not loaded.")
-
-        self.model.num_timesteps = int(num_timesteps)
-        self.num_timesteps = int(num_timesteps)
-        self.logger.debug(f"number of timesteps set to {self.model.num_timesteps}")
-
-        try:
-            self.model = self.model.to(self.device)
-        except (RuntimeError, AssertionError, ValueError) as exc:
-            self.logger.error(f"Device '{self.device}' is not available")
-            raise DeviceError(f"Device '{self.device}' is not available: {exc}") from exc
-        self.logger.debug(f"model sent to device {self.device}")
-
-    def initialize_system(self, input_path: str | pathlib.Path | None = None) -> System:
-        resolved_input = input_path if input_path is not None else self._legacy_input
-        path = validate_input_path(resolved_input)  # type: ignore[arg-type]
-        try:
-            if path.suffix.lower() == ".pdb":
-                system = system_from_pdb_path(path, self.logger)
-            else:
-                system = system_from_cif_path(path, self.logger)
-        except FileNotFoundError as exc:
-            self.logger.error(f"No such file or directory: '{path}'")
-            raise InputFileError(f"No such file or directory: '{path}'") from exc
-
-        if len(system) == 0:
-            self.logger.error(f"Input file contains no valid residues: '{path}'")
-            raise InputFileError(f"Input file contains no valid residues: '{path}'")
-
-        self.logger.debug(f"system initialized from {path}")
-        return system
-
-    def denoise_graphs(self, dataloader: DataLoader, *, model: Diffuser | None = None) -> list[Any]:
-        active_model = self.model if model is None else model
-        if active_model is None:
-            raise ModelLoadError("Diffusion model is not loaded.")
-        batches = []
-        total_batches = len(dataloader)
-        for idx, data in enumerate(dataloader):
-            bar_description = f"[INFO] Denoising graphs [BATCH {idx + 1}/{total_batches}]"
-            data = active_model.sample(
-                data,
-                device=self.device,
-                bar_description=bar_description,
-                verbose=self.verbose,
-            )
-            data.xw = data.xw.detach().cpu()
-            data.num_h = data.num_h.detach().cpu()
-            data.num_u = data.num_u.detach().cpu()
-            batches.append(data)
-
-        return batches
-
-    @staticmethod
-    def coordinates_from_batches(batches: Sequence[Any], dataset: ProteinDataset | int) -> np.ndarray:
-        num_residues = dataset if isinstance(dataset, int) else len(dataset)
-        coordinates = np.full((num_residues, 15, 3), np.nan, dtype=np.float32)
-        res_idx = 0
-        for batch in batches:
-            xw_np = batch.xw.detach().cpu().numpy()
-            num_h_list = batch.num_h.detach().cpu().tolist()
-            num_u_list = batch.num_u.detach().cpu().tolist()
-            offset = 0
-            for n_h, n_u in zip(num_h_list, num_u_list):
-                lower = offset
-                upper = offset + n_h
-                ca_pos = xw_np[upper]
-                # OXT (slot 4) is kept as NaN because it is added in later steps
-                coordinates[res_idx, 0] = xw_np[lower] - ca_pos
-                coordinates[res_idx, 1] = 0.0
-                coordinates[res_idx, 2:4] = xw_np[lower + 1 : lower + 3] - ca_pos
-                sidechain_len = n_h - 3
-                if sidechain_len > 0:
-                    coordinates[res_idx, 5 : 5 + sidechain_len] = xw_np[lower + 3 : upper] - ca_pos
-                res_idx += 1
-                offset += n_h + n_u
-
-        return coordinates
+        self.cutoff = None
+        self._default_timesteps = None
+        self._fix_model = None
+        self._fix_model_name = None
+        self._fix_cutoff = None
+        release_device_memory(self.device)
+        self.logger.info("Unloaded diffusion model(s)")
 
     @staticmethod
     def _build_ca_tree(system: System) -> cKDTree | None:
@@ -790,494 +255,452 @@ class Backmapper:
         system.heavy_mask.fill(True)
         system.hydrogen_mask.fill(True)
 
-    def setup_system(
-        self,
-        input_path: str | pathlib.Path | None = None,
-        *,
-        ignore_existing: bool | None = None,
-    ) -> System:
-        system = self.initialize_system(input_path)
-        eff_ignore = self.ignore_existing if ignore_existing is None else ignore_existing
-        if eff_ignore:
-            self._apply_ignore_existing(system)
-        return system
-
-    def setup_data(
-        self,
-        system: System,
-        *,
-        ca_tree: cKDTree | None = None,
-        indexes: Sequence[int] | np.ndarray | None = None,
-    ) -> tuple[ProteinDataset, DataLoader]:
-        sampling_indexes = np.flatnonzero(system.heavy_mask) if indexes is None else indexes
-        dataset = self.build_dataset(system, indexes=sampling_indexes, ca_tree=ca_tree)
-        dataloader = self.build_dataloader(dataset)
-        return dataset, dataloader
-
-    def sampling(
-        self,
-        system: System,
-        dataset: ProteinDataset | None = None,
-        dataloader: DataLoader | None = None,
-        suffix: str | None = "#1-SAMPLING",
-        *,
-        ca_tree: cKDTree | None = None,
-        output_path: str | pathlib.Path | None = None,
-        keep: bool | None = None,
-    ) -> None:
-        sampling_indexes = np.flatnonzero(system.heavy_mask)
-        if len(sampling_indexes) > 0:
-            if dataset is None or dataloader is None:
-                tree = ca_tree if ca_tree is not None else self._build_ca_tree(system)
-                dataset, dataloader = self.setup_data(
-                    system, ca_tree=tree, indexes=sampling_indexes
-                )
-            batches = self.denoise_graphs(dataloader, model=self.model)
-            new_coordinates = self.coordinates_from_batches(batches, dataset)
-            new_coordinates += system.heavy_coordinates[sampling_indexes, 1:2, :]
-            system.heavy_coordinates[sampling_indexes] = new_coordinates
-
-        self.logger.info("Sampling finished")
-
-        eff_keep = self.keep if keep is None else keep
-        if eff_keep and suffix is not None and output_path is not None:
-            self.write_system(system, output_path=output_path, suffix=suffix)
-
-    def add_hydrogen_atoms(
-        self,
-        system: System,
-        suffix: str | None = "#2-ADD-HYDROGEN",
-        *,
-        residue_indexes: Sequence[int] | np.ndarray | None = None,
-        output_path: str | pathlib.Path | None = None,
-        keep: bool | None = None,
-    ) -> None:
-        update_hydrogen_coordinates(system, residue_indexes=residue_indexes)
-        self.logger.info("Adding hydrogen atoms finished")
-
-        eff_keep = self.keep if keep is None else keep
-        if eff_keep and suffix is not None and output_path is not None:
-            self.write_system(system, output_path=output_path, suffix=suffix)
-
-    def _acquire_fix_model(self) -> tuple[Diffuser, float, bool, int | None]:
-        fix_model_name = self.fix_structure_model
-        default_steps, num_layers, dim_hidden, default_cutoff = _MODEL_CONFIGS[fix_model_name]
-
-        if fix_model_name == self.model_name and self.model is not None and self.cutoff is not None:
-            fix_model = self.model
-            fix_cutoff = self.cutoff
-            orig_timesteps: int | None = None
-            if fix_model.num_timesteps != default_steps:
-                orig_timesteps = fix_model.num_timesteps
-                fix_model.num_timesteps = default_steps
-                fix_model = fix_model.to(self.device)
-            return fix_model, fix_cutoff, True, orig_timesteps
-
-        if self._fix_model is None or self._fix_model_name != fix_model_name:
-            ckpt_path = self._builtin_checkpoint_path(
-                default_steps, num_layers, dim_hidden, default_cutoff
+    def _build_dataloader(self, dataset: ProteinDataset) -> DataLoader:
+        pin = self.device.type == "cuda"
+        # Pass an isolated Generator so PyTorch DataLoader never mutates the global torch RNG
+        dl_gen = torch.Generator(device="cpu").manual_seed(0)
+        if self.config.max_edges is not None:
+            sampler = EdgeBudgetBatchSampler(
+                dataset.edge_counts(),
+                max_graphs=self.config.batch_size,
+                max_edges=self.config.max_edges,
             )
-            self._fix_model = self._build_and_load_model(
-                default_steps,
-                num_layers,
-                dim_hidden,
-                default_cutoff,
-                ckpt_path,
-                allow_legacy_fallback=False,
+            return DataLoader(
+                dataset,
+                batch_sampler=sampler,
+                collate_fn=collate_fn,
+                pin_memory=pin,
+                generator=dl_gen,
             )
-            self._fix_model_name = fix_model_name
-            self._fix_cutoff = default_cutoff
-            self.logger.info(f"Loaded model {fix_model_name}")
-
-        assert self._fix_model is not None
-        assert self._fix_cutoff is not None
-        return self._fix_model, self._fix_cutoff, False, None
-
-    def fix_structure(
-        self,
-        system: System,
-        *,
-        ca_tree: cKDTree | None = None,
-        skip_add_hydrogen: bool | None = None,
-        skip_fix_structure_clashes: bool | None = None,
-        keep: bool | None = None,
-        output_path: str | pathlib.Path | None = None,
-    ) -> None:
-        if len(system) == 0:
-            return
-
-        eff_skip_h = self.skip_add_hydrogen if skip_add_hydrogen is None else skip_add_hydrogen
-        eff_skip_clashes = (
-            self.skip_fix_structure_clashes
-            if skip_fix_structure_clashes is None
-            else skip_fix_structure_clashes
+        return DataLoader(
+            dataset,
+            batch_size=self.config.batch_size,
+            shuffle=False,
+            drop_last=False,
+            collate_fn=collate_fn,
+            pin_memory=pin,
+            generator=dl_gen,
         )
-        eff_keep = self.keep if keep is None else keep
-        max_iters = self.fix_structure_max_iterations
-        hydrogens_active = not (eff_skip_h or bool(np.isnan(system.hydrogen_coordinates).all()))
 
-        fix_model, fix_cutoff, reused_primary, orig_timesteps = self._acquire_fix_model()
-        try:
-            tree = ca_tree if ca_tree is not None else self._build_ca_tree(system)
+    @staticmethod
+    def _scatter_batch_coordinates(
+        batch: GraphDataloaderItem,
+        out_coords: NDArray[np.float32],
+        start_idx: int,
+    ) -> int:
+        xw_np = batch.xw.detach().cpu().numpy()
+        num_h_list = batch.num_h.detach().cpu().tolist()
+        num_u_list = batch.num_u.detach().cpu().tolist()
+        res_idx = start_idx
+        offset = 0
+        for n_h, n_u in zip(num_h_list, num_u_list, strict=True):
+            lower = offset
+            upper = offset + n_h
+            ca_pos = xw_np[upper]
+            out_coords[res_idx, 0] = xw_np[lower] - ca_pos
+            out_coords[res_idx, 1] = 0.0
+            out_coords[res_idx, 2:4] = xw_np[lower + 1 : lower + 3] - ca_pos
+            sidechain_len = n_h - 3
+            if sidechain_len > 0:
+                out_coords[res_idx, 5 : 5 + sidechain_len] = xw_np[lower + 3 : upper] - ca_pos
+            res_idx += 1
+            offset += n_h + n_u
+        return res_idx
 
-            ring_residue_idxs = find_residues_with_rings(system)
-            self.logger.info(f"Number of residues with rings: {len(ring_residue_idxs)}")
-
-            num_chiral_centers = calculate_num_chiral_centers(system)
-            self.logger.info(f"Number of chiral centers: {num_chiral_centers}")
-
-            neighbor_clash_list: np.ndarray | None = None
-            hetatm_tree = None
-            if not eff_skip_clashes:
-                neighbor_clash_list = build_clash_neighbor_list(system)
-                hetatm_tree = build_hetatm_tree(system)
-
-            ring_neighbor_list = build_ring_neighbor_list(system, ring_residue_idxs)
-            ring_descriptors = initialize_ring_descriptors(system, ring_residue_idxs)
-
-            num_residues = len(system)
-            fix_mask = np.zeros(num_residues, dtype=bool)
-            iterations = 0
-
-            if eff_keep and output_path is not None:
-                self.write_system(
-                    system,
-                    output_path=output_path,
-                    suffix=f"#3-FIX-STRUCTURE-ITERATION-{iterations}",
-                )
-
-            penetrations: list[tuple[int, int]] = []
-            incorrect_chiral_centers: list[tuple[int, str]] = []
-            num_chiral_centers_with_wrong_chirality = 0
-            clashes: list[tuple[int, int]] | None = None
-            masked_bad_indexes: list[int] = []
-            dirty_indexes: list[int] = []
-
-            while True:
-                if iterations == 0:
-                    penetrations = find_penetrations(system, ring_descriptors, ring_neighbor_list)
-                    incorrect_chiral_centers, num_chiral_centers_with_wrong_chirality = (
-                        find_incorrect_chiral_centers(system)
-                    )
-                    if not eff_skip_clashes:
-                        assert neighbor_clash_list is not None
-                        clashes = find_clashes(
-                            system,
-                            neighbor_clash_list,
-                            check_hetatm=True,
-                            hetatm_tree=hetatm_tree,
-                        )
-                else:
-                    penetrations = update_penetrations(
-                        system,
-                        ring_descriptors,
-                        ring_neighbor_list,
-                        penetrations,
-                        dirty_indexes,
-                    )
-                    dirty_chiral_set = set(masked_bad_indexes)
-                    kept_chiral = [
-                        item for item in incorrect_chiral_centers if item[0] not in dirty_chiral_set
-                    ]
-                    rechecked_chiral, _ = find_incorrect_chiral_centers(
-                        system, residue_indexes=masked_bad_indexes
-                    )
-                    incorrect_chiral_centers = sorted(
-                        kept_chiral + rechecked_chiral, key=lambda item: item[0]
-                    )
-                    num_chiral_centers_with_wrong_chirality = len(incorrect_chiral_centers)
-
-                    if not eff_skip_clashes:
-                        assert neighbor_clash_list is not None
-                        assert clashes is not None
-                        clashes = update_clashes(
-                            system,
-                            neighbor_clash_list,
-                            clashes,
-                            dirty_indexes,
-                            check_hetatm=True,
-                            hetatm_tree=hetatm_tree,
-                        )
-
-                self.report_penetrations(system, ring_descriptors, penetrations)
-                for p0, p1 in penetrations:
-                    fix_mask[ring_descriptors[p0].residue_index] = True
-                    if p1 >= 0:
-                        fix_mask[p1] = True
-
-                incorrect_chiral_centers_indexes = [index for index, _ in incorrect_chiral_centers]
-                self.report_incorrect_chiral_centers(system, incorrect_chiral_centers)
-                for idx in incorrect_chiral_centers_indexes:
-                    fix_mask[idx] = True
-
-                if not eff_skip_clashes:
-                    assert clashes is not None
-                    self.report_clashes(system, clashes)
-                    for idx0, idx1 in clashes:
-                        if idx0 >= 0:
-                            fix_mask[idx0] = True
-                        if idx1 >= 0:
-                            fix_mask[idx1] = True
-
-                num_residues_with_ring_penetration = len(
-                    {ring_descriptors[item[0]].residue_index for item in penetrations}
-                )
-                num_residues_with_clashes: int | None = None
-                if not eff_skip_clashes:
-                    assert clashes is not None
-                    num_residues_with_clashes = len(
-                        {idx for pair in clashes for idx in pair if idx >= 0}
-                    )
-
-                num_residues_with_ring = len(ring_residue_idxs)
-                ring_score = (
-                    num_residues_with_ring_penetration / num_residues_with_ring * 100.0
-                    if num_residues_with_ring > 0
-                    else 0.0
-                )
-                clash_score: float | None = None
-                if not eff_skip_clashes:
-                    assert num_residues_with_clashes is not None
-                    clash_score = (
-                        num_residues_with_clashes / num_residues * 100.0
-                        if num_residues > 0
-                        else 0.0
-                    )
-                chirality_score = (
-                    num_chiral_centers_with_wrong_chirality / num_chiral_centers * 100.0
-                    if num_chiral_centers > 0
-                    else 0.0
-                )
-
-                line = f"Iteration: {iterations:6} | Ring score: {ring_score:6.2f}%"
-                if not eff_skip_clashes:
-                    line += f" | Clash score: {clash_score:6.2f}%"
-                line += f" | Chirality score: {chirality_score:6.2f}%"
-                line += f" | Bad rings: {num_residues_with_ring_penetration:7}"
-                if not eff_skip_clashes:
-                    line += f" | Bad residues: {num_residues_with_clashes:7}"
-                line += f" | Bad centers: {num_chiral_centers_with_wrong_chirality:7}"
-                self.logger.info(line)
-
-                bad_indexes = np.flatnonzero(fix_mask).tolist()
-
-                if len(bad_indexes) == 0:
-                    self.logger.info("Fixing structure artifacts finished")
-                    break
-
-                if iterations == max_iters:
-                    self.logger.warning("Maximum number of iterations reached")
-                    self.logger.warning(f"Number of unsolved penetrations: {len(penetrations)}")
-                    if not eff_skip_clashes:
-                        assert clashes is not None
-                        self.logger.warning(f"Number of unsolved clashes: {len(clashes)}")
-                    self.logger.warning(
-                        f"Number of unsolved chirality centers: {len(incorrect_chiral_centers_indexes)}"
-                    )
-                    break
-
-                masked_bad_indexes = [idx for idx in bad_indexes if system.heavy_mask[idx]]
-                if len(masked_bad_indexes) == 0:
-                    masked_bad_indexes = bad_indexes
-                    system.heavy_mask[masked_bad_indexes] = True
-                    self.report_regeneration_of_existing_residues(system, masked_bad_indexes)
-
-                self.logger.info(f"Regenerating {len(masked_bad_indexes)} residues")
-
-                # Draw fresh x_T noise on every iteration for masked_bad_indexes only
-                try:
-                    new_dataset = ProteinDataset(
-                        system, fix_cutoff, indexes=masked_bad_indexes, noise=True, tree=tree
-                    )
-                except ValueError as exc:
-                    self.logger.error(str(exc))
-                    raise InputFileError(str(exc)) from exc
-                new_dataloader = DataLoader(
-                    new_dataset, self.batch, shuffle=False, drop_last=False, collate_fn=collate_fn
-                )
-                batches = self.denoise_graphs(new_dataloader, model=fix_model)
-                new_coordinates = self.coordinates_from_batches(batches, new_dataset)
-                new_coordinates += system.heavy_coordinates[masked_bad_indexes, 1:2, :]
-                system.heavy_coordinates[masked_bad_indexes] = new_coordinates
-
-                if hydrogens_active:
-                    update_hydrogen_coordinates(system, residue_indexes=masked_bad_indexes)
-                    self.logger.info("Adding hydrogen atoms finished")
-
-                update_ring_descriptors(system, ring_descriptors, residue_indexes=masked_bad_indexes)
-
-                if hydrogens_active:
-                    dirty_indexes = sorted(
-                        set(masked_bad_indexes)
-                        | {i + 1 for i in masked_bad_indexes if i + 1 < num_residues}
-                    )
-                else:
-                    dirty_indexes = sorted(set(masked_bad_indexes))
-
-                fix_mask.fill(False)
-                iterations += 1
-
-                if eff_keep and output_path is not None:
-                    if max_iters < 10:
-                        suffix = f"#3-FIX-STRUCTURE-ITERATION-{iterations:01}"
-                    elif max_iters < 100:
-                        suffix = f"#3-FIX-STRUCTURE-ITERATION-{iterations:02}"
-                    elif max_iters < 1000:
-                        suffix = f"#3-FIX-STRUCTURE-ITERATION-{iterations:03}"
-                    elif max_iters < 10000:
-                        suffix = f"#3-FIX-STRUCTURE-ITERATION-{iterations:04}"
-                    else:
-                        suffix = f"#3-FIX-STRUCTURE-ITERATION-{iterations}"
-                    self.write_system(system, output_path=output_path, suffix=suffix)
-        finally:
-            if reused_primary and orig_timesteps is not None and self.model is not None:
-                self.model.num_timesteps = orig_timesteps
-                self.model = self.model.to(self.device)
-
-    def report_penetrations(
+    def _denoise_dataset_streaming(
         self,
-        system: System,
-        ring_descriptors: list[RingDescriptor],
-        penetration_residues: list[tuple[int, int]],
-    ) -> None:
-        for idx1, idx2 in penetration_residues:
-            res_idx1 = ring_descriptors[idx1].residue_index
-            seq1 = RESIDUE_TYPE_DECODER[system.residue_types[res_idx1]]
-            seq2 = RESIDUE_TYPE_DECODER[system.residue_types[idx2]]
-            self.logger.info(f"Penetration found between {seq1}:{res_idx1} and {seq2}:{idx2}")
+        dataset: ProteinDataset,
+        *,
+        model: Diffuser,
+        generator: torch.Generator | None = None,
+        start_timestep: int | None = None,
+        warm_start_noise: bool = False,
+        guidance_factory: Callable[[Sequence[int], GraphDataloaderItem], GuidanceFn | None] | None = None,
+        on_batch_step: BatchStepCallback | None = None,
+    ) -> NDArray[np.float32]:
+        """Denoise ``dataset`` streaming batch-by-batch into an ``O(N_masked)`` array (O(batch) graph RAM)."""
+        n_items = len(dataset)
+        out_coords = np.full((n_items, 15, 3), np.nan, dtype=np.float32)
+        if n_items == 0:
+            return out_coords
 
-    def report_clashes(self, system: System, clashes: list[tuple[int, int]]) -> None:
-        for idx0, idx1 in clashes:
-            seq0 = RESIDUE_TYPE_DECODER[system.residue_types[idx0]]
-            if idx1 < 0:
-                self.logger.info(f"Clash between {seq0}:{idx0} and HETATM")
-            else:
-                seq1 = RESIDUE_TYPE_DECODER[system.residue_types[idx1]]
-                self.logger.info(f"Clash between {seq0}:{idx0} and {seq1}:{idx1}")
+        dataloader = self._build_dataloader(dataset)
+        total_batches = len(dataloader)
+        cursor = 0
+        all_indexes = dataset.indexes.tolist()
 
-    def report_incorrect_chiral_centers(
-        self, system: System, incorrect_chiral_centers: list[tuple[int, str]]
-    ) -> None:
-        for idx, center in incorrect_chiral_centers:
-            seq = RESIDUE_TYPE_DECODER[system.residue_types[idx]]
-            self.logger.info(f"Incorrect chirality in {seq}:{idx}:{center}")
+        for batch_idx, batch in enumerate(dataloader, start=1):
+            batch_len = int(batch.num_h.shape[0])
+            batch_res_indices = all_indexes[cursor : cursor + batch_len]
 
-    def report_regeneration_of_existing_residues(
-        self, system: System, indexes: Sequence[int]
-    ) -> None:
-        for index in indexes:
-            seq = RESIDUE_TYPE_DECODER[system.residue_types[index]]
-            self.logger.info(f"Regenerating existing residue {seq}:{index}")
+            if warm_start_noise and start_timestep is not None:
+                # Forward-noise aligned previous-frame coordinates to start_timestep (SDEdit)
+                if generator is not None:
+                    eps = torch.randn(batch.xw.shape, dtype=batch.xw.dtype, generator=generator)
+                else:
+                    eps = torch.randn_like(batch.xw)
+                batch.xw = model.scheduler.add_noise_step(
+                    batch.xw.to(self.device),
+                    start_timestep,
+                    eps.to(self.device),
+                    batch.mask.to(self.device),
+                )
 
-    def energy_minimization(
-        self, system: System, *, skip_add_hydrogen: bool | None = None
-    ) -> None:
-        eff_skip_h = self.skip_add_hydrogen if skip_add_hydrogen is None else skip_add_hydrogen
-        if eff_skip_h:
-            self.logger.warning("Energy minimization requires hydrogen atoms to be added")
-            return
-        if not _resolve_openmm_enabled():
-            msg = "Please install cgback with OpenMM support to perform energy minimization"
-            self.logger.error(msg)
-            raise EnergyMinimizationError(msg)
-
-        self.logger.info("Performing energy minimization")
-        try:
-            minimize_energy(
-                system,
-                self.energy_minimization_cutoff,
-                self.energy_minimization_max_iterations,
-                self.energy_minimization_tolerance,
-                self.energy_minimization_log_interval,
-                self.energy_minimization_ignore_existing,
-                self.energy_minimization_device,
-                self.logger,
+            guidance_fn = (
+                guidance_factory(batch_res_indices, batch) if guidance_factory is not None else None
             )
-        except _BaseMinimizationError as exc:
-            self.logger.error(f"Energy minimization failed: {exc}")
-            raise EnergyMinimizationError(str(exc)) from exc
-        except Exception as exc:
-            self.logger.error(f"Energy minimization failed: {exc}")
-            raise EnergyMinimizationError(f"Energy minimization failed: {exc}") from exc
-        self.logger.info("Energy minimization finished")
+            step_cb = (
+                (lambda cur_s, tot_s, b=batch_idx: on_batch_step(b, total_batches, cur_s, tot_s))
+                if on_batch_step is not None
+                else None
+            )
+
+            denoised = model.sample(
+                batch,
+                device=self.device,
+                start_timestep=start_timestep,
+                generator=generator,
+                precision=self.config.precision,
+                guidance_fn=guidance_fn,
+                progress_callback=step_cb,
+            )
+            cursor = self._scatter_batch_coordinates(denoised, out_coords, cursor)
+
+        return out_coords
+
+    def load_system(self, input_path: str | Path) -> System:
+        path = validate_input_path(input_path)
+        fmt = structure_format_from_path(path)
+        try:
+            if fmt == "pdb":
+                system = system_from_pdb_path(
+                    path,
+                    logger=self.logger,
+                    chain_break_cutoff=self.config.chain_break_cutoff,
+                )
+            else:
+                system = system_from_cif_path(
+                    path,
+                    logger=self.logger,
+                    chain_break_cutoff=self.config.chain_break_cutoff,
+                )
+        except FileNotFoundError as exc:
+            raise InputFileError(f"No such file or directory: '{path}'") from exc
+
+        if len(system) == 0:
+            raise InputFileError(f"Input file contains no valid residues: '{path}'")
+        return system
 
     def write_system(
         self,
         system: System,
-        output_path: str | pathlib.Path | None = None,
+        output_path: str | Path,
         suffix: str = "",
-    ) -> pathlib.Path:
-        resolved_out = output_path if output_path is not None else self._legacy_output
-        out_path = validate_output_path(resolved_out)  # type: ignore[arg-type]
+    ) -> Path:
+        out_path = validate_output_path(output_path)
         target = make_intermediate_path(out_path, suffix)
-        if target.suffix.lower() == ".pdb":
+        fmt = structure_format_from_path(target)
+        if fmt == "pdb":
             write_pdb_from_system(target, system)
-        elif target.suffix.lower() == ".cif":
-            write_cif_from_system(target, system)
         else:
-            raise OutputFormatError(f"Unknown output file format: {out_path}")
+            write_cif_from_system(target, system)
         return target
 
-    def build_dataset(
+    def backmap_with_report(
         self,
         system: System,
         *,
-        indexes: Sequence[int] | np.ndarray | None = None,
-        ca_tree: cKDTree | None = None,
-    ) -> ProteinDataset:
-        if self.model is None or self.cutoff is None:
-            raise ModelLoadError("Primary model is not loaded.")
-        self.logger.info("Building dataset")
-        try:
-            dataset = ProteinDataset(system, self.cutoff, indexes=indexes, noise=True, tree=ca_tree)
-        except ValueError as exc:
-            self.logger.error(str(exc))
-            raise InputFileError(str(exc)) from exc
-        self.logger.info("Dataset built")
-        self.logger.info(f"Number of graphs in the dataset: {len(dataset)}")
-        return dataset
-
-    def build_dataloader(self, dataset: ProteinDataset) -> DataLoader:
-        self.logger.info("Building dataloader")
-        dataloader = DataLoader(
-            dataset, self.batch, shuffle=False, drop_last=False, collate_fn=collate_fn
-        )
-        self.logger.info("Dataloader built")
-        return dataloader
-
-    def write_profiler(self) -> None:
-        setup_time = self.setup_time or 0.0
-        sampling_time = self.sampling_time or 0.0
-        add_hydrogen_time = self.add_hydrogen_time or 0.0
-        fix_structure_time = self.fix_structure_time or 0.0
-        write_time = self.write_time or 0.0
-        minimization_time = self.minimization_time or 0.0
-        total_time = (
-            setup_time
-            + sampling_time
-            + add_hydrogen_time
-            + fix_structure_time
-            + write_time
-            + minimization_time
-        )
-        if total_time > 0.0:
-            setup_pct = setup_time / total_time * 100.0
-            sampling_pct = sampling_time / total_time * 100.0
-            add_h_pct = add_hydrogen_time / total_time * 100.0
-            fix_pct = fix_structure_time / total_time * 100.0
-            write_pct = write_time / total_time * 100.0
-            min_pct = minimization_time / total_time * 100.0
+        inplace: bool = False,
+        seed: int | None = None,
+        ignore_existing: bool | None = None,
+        skip_sampling: bool | None = None,
+        skip_add_hydrogen: bool | None = None,
+        refinement: RefinementConfig | None = None,
+        minimization: MinimizationConfig | None = None,
+        keep_intermediate_files: bool | None = None,
+        output_path: str | Path | None = None,
+        warm_start_from: System | None = None,
+        warm_start_step: int | None = None,
+        on_stage: StageCallback | None = None,
+        on_batch_step: BatchStepCallback | None = None,
+        on_refine_iter: Callable[[dict[str, Any]], None] | None = None,
+    ) -> tuple[System, BackmapReport]:
+        if output_path is not None:
+            out_path: Path | None = validate_output_path(output_path)
         else:
-            setup_pct = sampling_pct = add_h_pct = fix_pct = write_pct = min_pct = 0.0
+            out_path = None
+        if len(system) == 0:
+            raise ConfigurationError("Input system contains no residues.")
 
-        self.logger.info(f"Time for setup:            {setup_time:>9.2f} s ({setup_pct:>6.2f}%)")
-        self.logger.info(f"Time for sampling:         {sampling_time:>9.2f} s ({sampling_pct:>6.2f}%)")
-        self.logger.info(f"Time for add hydrogen:     {add_hydrogen_time:>9.2f} s ({add_h_pct:>6.2f}%)")
-        self.logger.info(f"Time for fixing structure: {fix_structure_time:>9.2f} s ({fix_pct:>6.2f}%)")
-        if self.energy_minimization_enabled:
-            self.logger.info(f"Time for minimization:     {minimization_time:>9.2f} s ({min_pct:>6.2f}%)")
-        self.logger.info(f"Time for writing output:   {write_time:>9.2f} s ({write_pct:>6.2f}%)")
-        self.logger.info(f"Total time:                {total_time:>9.2f} s ({100.0:>6.2f}%)")
+        eff_ignore = self.config.ignore_existing if ignore_existing is None else bool(ignore_existing)
+        eff_skip_sampling = self.config.skip_sampling if skip_sampling is None else bool(skip_sampling)
+        eff_skip_h = self.config.skip_add_hydrogen if skip_add_hydrogen is None else bool(skip_add_hydrogen)
+        eff_ref = self.config.refinement if refinement is None else refinement
+        eff_min = self.config.minimization if minimization is None else minimization
+        eff_keep = (
+            self.config.keep_intermediate_files
+            if keep_intermediate_files is None
+            else bool(keep_intermediate_files)
+        )
+
+        # Upfront OpenMM availability check before spending time on sampling
+        if eff_min.enabled and not _resolve_openmm_enabled():
+            raise MinimizationError(
+                "Please install cgback with OpenMM support to perform energy minimization."
+            )
+
+        # Local per-call or instance generator (zero global RNG mutation!)
+        if seed is not None:
+            gen: torch.Generator | None = self._make_generator(seed)
+            used_seed: int | None = int(seed)
+        else:
+            gen = self._generator
+            used_seed = self.config.seed
+
+        working_system = system if inplace else system.clone()
+        timings: dict[str, float] = {
+            "setup": 0.0,
+            "sample": 0.0,
+            "hydrogens": 0.0,
+            "refine": 0.0,
+            "minimize": 0.0,
+            "write": 0.0,
+        }
+        warnings_list: list[str] = []
+        intermediate_files: list[str] = []
+
+        # 1. Setup
+        t0 = time.perf_counter()
+        if eff_ignore:
+            self._apply_ignore_existing(working_system)
+
+        ca_tree: cKDTree | None = None
+        if not eff_skip_sampling or eff_ref.enabled:
+            ca_tree = self._build_ca_tree(working_system)
+        timings["setup"] = time.perf_counter() - t0
+
+        def _write_inter(sys_obj: System, suffix: str) -> None:
+            if eff_keep and out_path is not None:
+                written_p = self.write_system(sys_obj, out_path, suffix=suffix)
+                intermediate_files.append(str(written_p))
+
+        # 2. Sampling
+        t0 = time.perf_counter()
+        sampling_indexes = np.flatnonzero(working_system.heavy_mask)
+        if not eff_skip_sampling and len(sampling_indexes) > 0:
+            primary_model, primary_cutoff = self._ensure_primary_model()
+            init_local = None
+            eff_start_step: int | None = None
+            warm_noise = False
+            if warm_start_from is not None and warm_start_step is not None:
+                aligned = align_previous_frame_to_ca(warm_start_from, working_system, sampling_indexes)
+                if aligned is not None and np.isfinite(aligned[:, 0, :]).all():
+                    init_local = aligned
+                    eff_start_step = max(1, min(int(warm_start_step), primary_model.num_timesteps))
+                    warm_noise = True
+            try:
+                dataset = ProteinDataset(
+                    working_system,
+                    primary_cutoff,
+                    indexes=sampling_indexes,
+                    noise=init_local is None,
+                    tree=ca_tree,
+                    generator=gen,
+                    init_coords=init_local,
+                )
+            except ValueError as exc:
+                raise InputFileError(str(exc)) from exc
+
+            new_coords = self._denoise_dataset_streaming(
+                dataset,
+                model=primary_model,
+                generator=gen,
+                start_timestep=eff_start_step,
+                warm_start_noise=warm_noise,
+                on_batch_step=on_batch_step,
+            )
+            new_coords += working_system.heavy_coordinates[sampling_indexes, 1:2, :]
+            working_system.heavy_coordinates[sampling_indexes] = new_coords
+            # Always place C-terminal OXT heavy atoms right after heavy sampling
+            place_oxt_atoms(working_system, residue_indexes=sampling_indexes)
+            _write_inter(working_system, "#1-SAMPLING")
+        elif not eff_skip_sampling:
+            # Ensure missing OXT on C-termini is still placed cleanly
+            place_oxt_atoms(working_system)
+            _write_inter(working_system, "#1-SAMPLING")
+
+        timings["sample"] = time.perf_counter() - t0
+        if on_stage is not None:
+            on_stage(
+                "sample",
+                {
+                    "sampled_residues": int(len(sampling_indexes)) if not eff_skip_sampling else 0,
+                    "elapsed": timings["sample"],
+                    "model": self.config.model,
+                    "device": str(self.device),
+                    "warm_started": warm_start_from is not None and warm_start_step is not None,
+                },
+            )
+
+        # 3. Hydrogen & OXT placement
+        t0 = time.perf_counter()
+        if not eff_skip_h:
+            update_hydrogen_coordinates(working_system, place_oxt=True)
+            _write_inter(working_system, "#2-ADD-HYDROGEN")
+        else:
+            place_oxt_atoms(working_system)
+        timings["hydrogens"] = time.perf_counter() - t0
+        if on_stage is not None:
+            on_stage(
+                "hydrogens",
+                {
+                    "skipped": eff_skip_h,
+                    "num_hydrogens": working_system.num_hydrogen_atoms,
+                    "elapsed": timings["hydrogens"],
+                },
+            )
+
+        # 4. Iterative structure fixing
+        t0 = time.perf_counter()
+        refine_iters = 0
+        refine_converged = True
+        quality: QualityReport
+        if eff_ref.enabled:
+            fix_model, fix_cutoff, fix_default_steps = self._ensure_fix_model()
+            prev_steps = fix_model.num_timesteps
+            if prev_steps != fix_default_steps:
+                fix_model.num_timesteps = fix_default_steps
+            try:
+                refine_iters, refine_converged, quality = run_refinement(
+                    working_system,
+                    config=eff_ref,
+                    fix_model=fix_model,
+                    fix_cutoff=fix_cutoff,
+                    device=self.device,
+                    batch_size=self.config.batch_size,
+                    max_edges=self.config.max_edges,
+                    precision=self.config.precision,
+                    generator=gen,
+                    ca_tree=ca_tree,
+                    skip_add_hydrogen=eff_skip_h,
+                    keep_intermediate=eff_keep,
+                    output_path=out_path,
+                    write_intermediate=_write_inter if (eff_keep and out_path is not None) else None,
+                    denoise_fn=lambda ds, model, guidance_factory=None: self._denoise_dataset_streaming(
+                        ds,
+                        model=model,
+                        generator=gen,
+                        guidance_factory=guidance_factory,
+                    ),
+                    logger=self.logger,
+                    on_iteration=on_refine_iter,
+                )
+            finally:
+                if fix_model.num_timesteps != prev_steps:
+                    fix_model.num_timesteps = prev_steps
+            if not refine_converged:
+                warnings_list.append(
+                    f"Refinement reached max_iterations={eff_ref.max_iterations} with "
+                    f"{quality.total_artifacts} unresolved artifact(s)."
+                )
+        else:
+            quality = check_quality(
+                working_system,
+                check_clashes=eff_ref.check_clashes,
+                check_hetatm=eff_ref.check_hetatm,
+                check_peptide_geometry=eff_ref.check_peptide_geometry,
+                ca_tree=ca_tree,
+            )
+        timings["refine"] = time.perf_counter() - t0
+        if on_stage is not None:
+            on_stage(
+                "refine",
+                {
+                    "skipped": not eff_ref.enabled,
+                    "iterations": refine_iters,
+                    "converged": refine_converged,
+                    "quality": quality,
+                    "elapsed": timings["refine"],
+                },
+            )
+
+        # 5. OpenMM energy minimization
+        t0 = time.perf_counter()
+        min_ran = False
+        min_result: MinimizationResult | None = None
+        if eff_min.enabled:
+            has_hydrogens = working_system.num_hydrogen_atoms > 0
+            if not has_hydrogens:
+                msg = "Energy minimization skipped because structure contains no hydrogen atoms."
+                self.logger.warning(msg)
+                warnings_list.append(msg)
+            else:
+                min_result = minimize_energy(
+                    working_system,
+                    cutoff=eff_min.cutoff,
+                    iterations=eff_min.max_iterations,
+                    tolerance=eff_min.tolerance,
+                    log_interval=eff_min.log_interval,
+                    ignore_existing=eff_min.ignore_existing,
+                    device=eff_min.device,
+                    logger=self.logger,
+                    force_field=eff_min.force_field,
+                    solvent=eff_min.solvent,
+                    ca_restraint=eff_min.ca_restraint,
+                    pbc=eff_min.pbc,
+                    hetatm_obstacles=eff_min.hetatm_obstacles,
+                )
+                min_ran = True
+                # Refresh quality metrics after minimization
+                quality = check_quality(
+                    working_system,
+                    check_clashes=eff_ref.check_clashes,
+                    check_hetatm=eff_ref.check_hetatm,
+                    check_peptide_geometry=eff_ref.check_peptide_geometry,
+                    ca_tree=ca_tree,
+                )
+        timings["minimize"] = time.perf_counter() - t0
+        if on_stage is not None and eff_min.enabled:
+            on_stage(
+                "minimize",
+                {
+                    "ran": min_ran,
+                    "force_field": eff_min.force_field,
+                    "solvent": eff_min.solvent,
+                    "initial_energy_kj": min_result.initial_energy_kj if min_result else None,
+                    "final_energy_kj": min_result.final_energy_kj if min_result else None,
+                    "platform": min_result.platform if min_result else None,
+                    "elapsed": timings["minimize"],
+                },
+            )
+
+        # 6. Write output
+        t0 = time.perf_counter()
+        if out_path is not None:
+            self.write_system(working_system, out_path)
+        timings["write"] = time.perf_counter() - t0
+        if on_stage is not None and out_path is not None:
+            on_stage("write", {"output_path": str(out_path), "elapsed": timings["write"]})
+
+        report = BackmapReport(
+            model=self.config.model,
+            fix_model=self._effective_fix_model_name(),
+            device=str(self.device),
+            precision=self.config.precision,
+            seed=used_seed,
+            num_frames=1,
+            refinement_iterations=refine_iters,
+            refinement_converged=refine_converged,
+            minimization_ran=min_ran,
+            minimization_initial_energy_kj=min_result.initial_energy_kj if min_result else None,
+            minimization_final_energy_kj=min_result.final_energy_kj if min_result else None,
+            timings_s={k: round(v, 4) for k, v in timings.items()},
+            quality=quality,
+            warnings=warnings_list,
+            intermediate_files=intermediate_files,
+        )
+        self.last_report = report
+        return working_system, report
 
     def backmap(
         self,
@@ -1288,149 +711,291 @@ class Backmapper:
         ignore_existing: bool | None = None,
         skip_sampling: bool | None = None,
         skip_add_hydrogen: bool | None = None,
-        skip_fix_structure: bool | None = None,
-        skip_fix_structure_clashes: bool | None = None,
-        energy_minimization: bool | None = None,
-        keep: bool | None = None,
-        output_path: str | pathlib.Path | None = None,
+        refinement: RefinementConfig | None = None,
+        minimization: MinimizationConfig | None = None,
+        keep_intermediate_files: bool | None = None,
+        output_path: str | Path | None = None,
     ) -> System:
-        if output_path is not None:
-            validate_output_path(output_path)
-        if len(system) == 0:
-            raise ConfigurationError("Input system contains no residues.")
-
-        eff_ignore_existing = self.ignore_existing if ignore_existing is None else bool(ignore_existing)
-        eff_skip_sampling = self.skip_sampling if skip_sampling is None else bool(skip_sampling)
-        eff_skip_add_hydrogen = (
-            self.skip_add_hydrogen if skip_add_hydrogen is None else bool(skip_add_hydrogen)
+        result, _ = self.backmap_with_report(
+            system,
+            inplace=inplace,
+            seed=seed,
+            ignore_existing=ignore_existing,
+            skip_sampling=skip_sampling,
+            skip_add_hydrogen=skip_add_hydrogen,
+            refinement=refinement,
+            minimization=minimization,
+            keep_intermediate_files=keep_intermediate_files,
+            output_path=output_path,
         )
-        eff_skip_fix_structure = (
-            self.skip_fix_structure if skip_fix_structure is None else bool(skip_fix_structure)
-        )
-        eff_skip_clashes = (
-            self.skip_fix_structure_clashes
-            if skip_fix_structure_clashes is None
-            else bool(skip_fix_structure_clashes)
-        )
-        eff_minimization = (
-            self.energy_minimization_enabled
-            if energy_minimization is None
-            else bool(energy_minimization)
-        )
-        eff_keep = self.keep if keep is None else bool(keep)
-
-        if seed is not None:
-            self.setup_rng_seed(seed)
-
-        working_system = system if inplace else system.clone()
-
-        setup_start = time.time()
-        if eff_ignore_existing:
-            self._apply_ignore_existing(working_system)
-
-        ca_tree: cKDTree | None = None
-        if not eff_skip_sampling or not eff_skip_fix_structure:
-            ca_tree = self._build_ca_tree(working_system)
-
-        dataset: ProteinDataset | None = None
-        dataloader: DataLoader | None = None
-        sampling_indexes = np.flatnonzero(working_system.heavy_mask)
-        if not eff_skip_sampling and len(sampling_indexes) > 0:
-            dataset, dataloader = self.setup_data(
-                working_system, ca_tree=ca_tree, indexes=sampling_indexes
-            )
-        self.setup_time = time.time() - setup_start
-
-        s = time.time()
-        if not eff_skip_sampling:
-            self.sampling(
-                working_system,
-                dataset,
-                dataloader,
-                ca_tree=ca_tree,
-                output_path=output_path,
-                keep=eff_keep,
-            )
-        self.sampling_time = time.time() - s
-
-        s = time.time()
-        if not eff_skip_add_hydrogen:
-            self.add_hydrogen_atoms(
-                working_system,
-                output_path=output_path,
-                keep=eff_keep,
-            )
-        self.add_hydrogen_time = time.time() - s
-
-        s = time.time()
-        if not eff_skip_fix_structure:
-            self.fix_structure(
-                working_system,
-                ca_tree=ca_tree,
-                skip_add_hydrogen=eff_skip_add_hydrogen,
-                skip_fix_structure_clashes=eff_skip_clashes,
-                keep=eff_keep,
-                output_path=output_path,
-            )
-        self.fix_structure_time = time.time() - s
-
-        s = time.time()
-        if eff_minimization:
-            self.energy_minimization(working_system, skip_add_hydrogen=eff_skip_add_hydrogen)
-        self.minimization_time = time.time() - s
-
-        s = time.time()
-        if output_path is not None:
-            self.write_system(working_system, output_path=output_path)
-        self.write_time = time.time() - s
-
-        return working_system
+        return result
 
     def backmap_file(
         self,
-        input_path: str | pathlib.Path,
-        output_path: str | pathlib.Path,
+        input_path: str | Path,
+        output_path: str | Path,
         *,
         seed: int | None = None,
         ignore_existing: bool | None = None,
         skip_sampling: bool | None = None,
         skip_add_hydrogen: bool | None = None,
-        skip_fix_structure: bool | None = None,
-        skip_fix_structure_clashes: bool | None = None,
-        energy_minimization: bool | None = None,
-        keep: bool | None = None,
+        refinement: RefinementConfig | None = None,
+        minimization: MinimizationConfig | None = None,
+        keep_intermediate_files: bool | None = None,
+        num_samples: int = 1,
+        on_stage: StageCallback | None = None,
+        on_batch_step: BatchStepCallback | None = None,
+        on_refine_iter: Callable[[dict[str, Any]], None] | None = None,
+        on_sample: Callable[[int, int, BackmapReport], None] | None = None,
     ) -> System:
-        validated_out = validate_output_path(output_path)
-        validated_in = validate_input_path(input_path)
+        out_path = validate_output_path(output_path)
+        in_path = validate_input_path(input_path)
+        if num_samples < 1:
+            raise ConfigurationError(f"num_samples must be >= 1, got {num_samples}")
 
-        io_start = time.time()
-        system = self.initialize_system(validated_in)
-        io_elapsed = time.time() - io_start
+        io_t0 = time.perf_counter()
+        system = self.load_system(in_path)
+        io_elapsed = time.perf_counter() - io_t0
 
-        result = self.backmap(
-            system,
-            inplace=True,
-            seed=seed,
-            ignore_existing=ignore_existing,
-            skip_sampling=skip_sampling,
-            skip_add_hydrogen=skip_add_hydrogen,
-            skip_fix_structure=skip_fix_structure,
-            skip_fix_structure_clashes=skip_fix_structure_clashes,
-            energy_minimization=energy_minimization,
-            keep=keep,
-            output_path=validated_out,
+        if on_stage is not None:
+            on_stage(
+                "load",
+                {
+                    "input_path": str(in_path),
+                    "chains": system.num_chains,
+                    "residues": len(system),
+                    "hetatms": len(system.hetatm_records) if system.hetatm_records else 0,
+                    "elapsed": io_elapsed,
+                },
+            )
+
+        if num_samples == 1:
+            result, report = self.backmap_with_report(
+                system,
+                inplace=True,
+                seed=seed,
+                ignore_existing=ignore_existing,
+                skip_sampling=skip_sampling,
+                skip_add_hydrogen=skip_add_hydrogen,
+                refinement=refinement,
+                minimization=minimization,
+                keep_intermediate_files=keep_intermediate_files,
+                output_path=out_path,
+                on_stage=on_stage,
+                on_batch_step=on_batch_step,
+                on_refine_iter=on_refine_iter,
+            )
+            report.timings_s["setup"] = round(report.timings_s.get("setup", 0.0) + io_elapsed, 4)
+            self.last_report = report
+            return result
+
+        # Ensemble generation: K distinct samples into a multi-MODEL output file
+        eff_keep_ens = (
+            self.config.keep_intermediate_files
+            if keep_intermediate_files is None
+            else bool(keep_intermediate_files)
         )
-        self.setup_time += io_elapsed
-        self.write_profiler()
-        return result
+        if eff_keep_ens:
+            self.logger.warning(
+                "Intermediate files (-k/--keep) are not written in multi-sample (--num-samples > 1) mode."
+            )
+        samples: list[System] = []
+        last_report: BackmapReport | None = None
+        worst_quality: QualityReport | None = None
+        base_seed = seed if seed is not None else self.config.seed
+        total_timings: dict[str, float] = {
+            "setup": io_elapsed,
+            "sample": 0.0,
+            "hydrogens": 0.0,
+            "refine": 0.0,
+            "minimize": 0.0,
+            "write": 0.0,
+        }
+        total_iters = 0
+        all_converged = True
+        for k in range(num_samples):
+            sample_seed = (base_seed + k) if base_seed is not None else None
+            sys_k, rep_k = self.backmap_with_report(
+                system,
+                inplace=False,
+                seed=sample_seed,
+                ignore_existing=ignore_existing,
+                skip_sampling=skip_sampling,
+                skip_add_hydrogen=skip_add_hydrogen,
+                refinement=refinement,
+                minimization=minimization,
+                keep_intermediate_files=False,
+                output_path=None,
+                on_batch_step=on_batch_step,
+            )
+            samples.append(sys_k)
+            last_report = rep_k
+            if (
+                worst_quality is None
+                or rep_k.quality.total_artifacts >= worst_quality.total_artifacts
+            ):
+                worst_quality = rep_k.quality
+            total_iters += rep_k.refinement_iterations
+            all_converged = all_converged and rep_k.refinement_converged
+            for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
+                total_timings[tk] += rep_k.timings_s.get(tk, 0.0)
+            if on_sample is not None:
+                on_sample(k + 1, num_samples, rep_k)
 
-    def run(
+        w0 = time.perf_counter()
+        fmt = structure_format_from_path(out_path)
+        if fmt == "pdb":
+            write_pdb_models(out_path, samples)
+        else:
+            write_cif_models(out_path, samples)
+        total_timings["write"] = time.perf_counter() - w0
+
+        assert last_report is not None and worst_quality is not None
+        last_report.num_frames = num_samples
+        last_report.refinement_iterations = total_iters
+        last_report.refinement_converged = all_converged
+        last_report.quality = worst_quality
+        last_report.timings_s = {k: round(v, 4) for k, v in total_timings.items()}
+        self.last_report = last_report
+        return samples[-1]
+
+    def backmap_trajectory(
         self,
-        input_path: str | pathlib.Path | None = None,
-        output_path: str | pathlib.Path | None = None,
-    ) -> System:
-        resolved_input = input_path if input_path is not None else self._legacy_input
-        resolved_output = output_path if output_path is not None else self._legacy_output
-        if resolved_input is None or resolved_output is None:
-            raise ConfigurationError("Both input_path and output_path must be provided.")
-        return self.backmap_file(resolved_input, resolved_output)
+        topology_path: str | Path,
+        output_path: str | Path,
+        *,
+        trajectory_path: str | Path | None = None,
+        start: int = 0,
+        stop: int | None = None,
+        stride: int = 1,
+        temporal_coherence: bool = False,
+        warm_start_step: int = 8,
+        seed: int | None = None,
+        ignore_existing: bool | None = None,
+        skip_sampling: bool | None = None,
+        skip_add_hydrogen: bool | None = None,
+        refinement: RefinementConfig | None = None,
+        minimization: MinimizationConfig | None = None,
+        on_frame: Callable[[int, int, BackmapReport], None] | None = None,
+    ) -> tuple[list[System], BackmapReport]:
+        """Backmap all frames of a multi-MODEL structure or MD trajectory reusing loaded weights."""
+        out_path = validate_output_path(output_path)
+        t_start = time.perf_counter()
+        raw_frames = list(
+            iter_trajectory_frames(
+                topology_path,
+                trajectory_path=trajectory_path,
+                start=start,
+                stop=stop,
+                stride=stride,
+                chain_break_cutoff=self.config.chain_break_cutoff,
+                logger=self.logger,
+            )
+        )
+        if not raw_frames:
+            raise InputFileError("Selected trajectory slice contains zero frames.")
+
+        if self.config.keep_intermediate_files:
+            self.logger.warning(
+                "Intermediate files (-k/--keep) are not written in trajectory (--all-models / -t) mode."
+            )
+        io_elapsed = time.perf_counter() - t_start
+        results: list[System] = []
+        prev_sys: System | None = None
+        base_seed = seed if seed is not None else self.config.seed
+        total_timings: dict[str, float] = {
+            "setup": io_elapsed,
+            "sample": 0.0,
+            "hydrogens": 0.0,
+            "refine": 0.0,
+            "minimize": 0.0,
+            "write": 0.0,
+        }
+        total_iters = 0
+        all_converged = True
+        all_warnings: list[str] = []
+        last_rep: BackmapReport | None = None
+        worst_quality: QualityReport | None = None
+
+        n_frames = len(raw_frames)
+        for pos, (_frame_idx, frame_sys) in enumerate(raw_frames):
+            frame_seed = (base_seed + pos) if base_seed is not None else None
+            out_sys, rep = self.backmap_with_report(
+                frame_sys,
+                inplace=True,
+                seed=frame_seed,
+                ignore_existing=ignore_existing,
+                skip_sampling=skip_sampling,
+                skip_add_hydrogen=skip_add_hydrogen,
+                refinement=refinement,
+                minimization=minimization,
+                keep_intermediate_files=False,
+                output_path=None,
+                warm_start_from=prev_sys if temporal_coherence else None,
+                warm_start_step=warm_start_step if (temporal_coherence and prev_sys is not None) else None,
+            )
+            results.append(out_sys)
+            prev_sys = out_sys
+            last_rep = rep
+            if (
+                worst_quality is None
+                or rep.quality.total_artifacts >= worst_quality.total_artifacts
+            ):
+                worst_quality = rep.quality
+            total_iters += rep.refinement_iterations
+            all_converged = all_converged and rep.refinement_converged
+            all_warnings.extend(rep.warnings)
+            for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
+                total_timings[tk] += rep.timings_s.get(tk, 0.0)
+            if on_frame is not None:
+                on_frame(pos + 1, n_frames, rep)
+
+        w0 = time.perf_counter()
+        fmt = structure_format_from_path(out_path)
+        if fmt == "pdb":
+            write_pdb_models(out_path, results)
+        else:
+            write_cif_models(out_path, results)
+        total_timings["write"] = time.perf_counter() - w0
+
+        assert last_rep is not None and worst_quality is not None
+        agg_report = BackmapReport(
+            model=self.config.model,
+            fix_model=self._effective_fix_model_name(),
+            device=str(self.device),
+            precision=self.config.precision,
+            seed=base_seed,
+            num_frames=n_frames,
+            refinement_iterations=total_iters,
+            refinement_converged=all_converged,
+            minimization_ran=last_rep.minimization_ran,
+            minimization_initial_energy_kj=last_rep.minimization_initial_energy_kj,
+            minimization_final_energy_kj=last_rep.minimization_final_energy_kj,
+            timings_s={k: round(v, 4) for k, v in total_timings.items()},
+            quality=worst_quality,
+            warnings=all_warnings,
+        )
+        self.last_report = agg_report
+        return results, agg_report
+
+
+__all__ = [
+    "Backmapper",
+    "CGBackError",
+    "CheckpointLoadError",
+    "CheckpointNotFoundError",
+    "ConfigurationError",
+    "DeviceError",
+    "EnergyMinimizationError",
+    "InputFileError",
+    "InputFormatError",
+    "MinimizationError",
+    "ModelLoadError",
+    "OutputFormatError",
+    "RefinementError",
+    "UnsupportedFormatError",
+    "is_openmm_available",
+    "openmm_enabled",
+    "validate_input_path",
+    "validate_output_path",
+]

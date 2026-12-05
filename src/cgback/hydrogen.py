@@ -1,3 +1,7 @@
+"""Vectorized geometric hydrogen/OXT placement, chirality checks, and peptide geometry checks."""
+
+from __future__ import annotations
+
 import math
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
@@ -39,6 +43,13 @@ _CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
 _GLY_TYPE = RESIDUE_TYPE_ENCODER["GLY"]
 _PRO_TYPE = RESIDUE_TYPE_ENCODER["PRO"]
 _CYS_TYPE = RESIDUE_TYPE_ENCODER["CYS"]
+_HIS_TYPE = RESIDUE_TYPE_ENCODER["HIS"]
+_CYS_HG_SLOT = HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]
+
+# Default peptide geometry thresholds
+PEPTIDE_CN_MIN = 1.15
+PEPTIDE_CN_MAX = 1.55
+PEPTIDE_CIS_OMEGA_DEG = 90.0
 
 
 def _orthogonal_unit(u: NDArray) -> NDArray:
@@ -65,6 +76,112 @@ def _safe_normalize(vec: NDArray, fallback: NDArray | None = None) -> NDArray:
     return (vec / norm).astype(vec.dtype, copy=False)
 
 
+def _batch_orthogonal_unit(u: NDArray[np.float32]) -> NDArray[np.float32]:
+    axis = np.zeros_like(u)
+    use_x = np.abs(u[:, 0]) < 0.9
+    axis[use_x, 0] = 1.0
+    axis[~use_x, 1] = 1.0
+    perp = np.cross(u, axis)
+    norms = np.linalg.norm(perp, axis=-1, keepdims=True)
+    out = np.empty_like(u)
+    ok = norms[:, 0] > _NORM_EPS
+    out[ok] = perp[ok] / norms[ok]
+    out[~ok] = np.array([0.0, 0.0, 1.0], dtype=u.dtype)
+    return out
+
+
+def _batch_safe_normalize(
+    vec: NDArray[np.float32], fallback: NDArray[np.float32] | None = None
+) -> NDArray[np.float32]:
+    finite: NDArray[np.bool_] = np.asarray(np.isfinite(vec).all(axis=-1), dtype=bool)
+    norms = np.linalg.norm(np.where(finite[:, None], vec, 0.0), axis=-1, keepdims=True)
+    out = np.full_like(vec, np.nan)
+    ok = finite & (norms[:, 0] > _NORM_EPS)
+    deg = finite & ~ok
+    if np.any(ok):
+        out[ok] = vec[ok] / norms[ok]
+    if np.any(deg):
+        if fallback is not None:
+            out[deg] = fallback[deg]
+        else:
+            out[deg] = np.array([1.0, 0.0, 0.0], dtype=vec.dtype)
+    return out
+
+
+def _batch_u12(r1: NDArray[np.float32], r2: NDArray[np.float32]) -> NDArray[np.float32]:
+    return _batch_safe_normalize(r2 - r1)
+
+
+def _batch_cx3h1(
+    r1: NDArray[np.float32],
+    r2: NDArray[np.float32],
+    r3: NDArray[np.float32],
+    r4: NDArray[np.float32],
+    d: float,
+) -> NDArray[np.float32]:
+    u41 = _batch_safe_normalize(r1 - r4)
+    u42 = _batch_safe_normalize(r2 - r4)
+    u43 = _batch_safe_normalize(r3 - r4)
+    a1 = -(u41 + u42 + u43)
+    finite = np.isfinite(a1).all(axis=-1)
+    norms = np.linalg.norm(np.where(finite[:, None], a1, 0.0), axis=-1, keepdims=True)
+    u1 = np.full_like(a1, np.nan)
+    ok = finite & (norms[:, 0] > _NORM_EPS)
+    deg = finite & ~ok
+    if np.any(ok):
+        u1[ok] = a1[ok] / norms[ok]
+    if np.any(deg):
+        plane_n = np.cross(u42[deg] - u41[deg], u43[deg] - u41[deg])
+        u1[deg] = _batch_safe_normalize(plane_n, fallback=_batch_orthogonal_unit(u41[deg]))
+    return (r4 + d * u1).astype(np.float32, copy=False)
+
+
+def _batch_cx2h2(
+    r1: NDArray[np.float32],
+    r2: NDArray[np.float32],
+    r3: NDArray[np.float32],
+    d: float,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    u12 = _batch_safe_normalize(r2 - r1)
+    u13 = _batch_safe_normalize(r3 - r1)
+    finite = np.isfinite(u12).all(axis=-1) & np.isfinite(u13).all(axis=-1)
+    h1 = np.full_like(r1, np.nan)
+    h2 = np.full_like(r1, np.nan)
+    if not np.any(finite):
+        return h1, h2
+
+    u12_f = u12[finite]
+    u13_f = u13[finite]
+    r1_f = r1[finite]
+
+    u1 = _batch_safe_normalize(-(u12_f + u13_f), fallback=_batch_orthogonal_unit(u12_f))
+    u2 = _batch_safe_normalize(np.cross(u12_f, u13_f), fallback=_batch_orthogonal_unit(u1))
+
+    h1[finite] = r1_f + d * (COS5475 * u1 + SIN5475 * u2)
+    h2[finite] = r1_f + d * (COS5475 * u1 - SIN5475 * u2)
+    return h1, h2
+
+
+def _batch_cx2h1(
+    r1: NDArray[np.float32],
+    r2: NDArray[np.float32],
+    r3: NDArray[np.float32],
+    d: float,
+) -> NDArray[np.float32]:
+    u12 = _batch_safe_normalize(r2 - r1)
+    u13 = _batch_safe_normalize(r3 - r1)
+    finite = np.isfinite(u12).all(axis=-1) & np.isfinite(u13).all(axis=-1)
+    out = np.full_like(r1, np.nan)
+    if not np.any(finite):
+        return out
+    u12_f = u12[finite]
+    u13_f = u13[finite]
+    u1 = _batch_safe_normalize(-(u12_f + u13_f), fallback=_batch_orthogonal_unit(u12_f))
+    out[finite] = r1[finite] + d * u1
+    return out
+
+
+# Scalar public reference helpers (preserved for unit tests and direct callers)
 def calculate_u12(r1: NDArray, r2: NDArray) -> NDArray:
     return _safe_normalize(r2 - r1)
 
@@ -78,7 +195,6 @@ def calculate_cx3h1(
     a1 = -(u41 + u42 + u43)
     if not np.isfinite(a1).all():
         return np.full(3, np.nan, dtype=a1.dtype)
-
     norm = float(np.linalg.norm(a1))
     if norm <= _NORM_EPS:
         plane_normal = np.cross(u42 - u41, u43 - u41)
@@ -96,21 +212,12 @@ def calculate_cx2h2(
     if not (np.isfinite(u12).all() and np.isfinite(u13).all()):
         nan_vec = np.full(3, np.nan, dtype=u12.dtype)
         return nan_vec, nan_vec.copy()
-
     a1 = -(u12 + u13)
     norm1 = float(np.linalg.norm(a1))
-    if norm1 <= _NORM_EPS:
-        u1 = _orthogonal_unit(u12)
-    else:
-        u1 = a1 / norm1
-
+    u1 = _orthogonal_unit(u12) if norm1 <= _NORM_EPS else a1 / norm1
     a2 = np.cross(u12, u13)
     norm2 = float(np.linalg.norm(a2))
-    if norm2 <= _NORM_EPS:
-        u2 = _orthogonal_unit(u1)
-    else:
-        u2 = a2 / norm2
-
+    u2 = _orthogonal_unit(u1) if norm2 <= _NORM_EPS else a2 / norm2
     h1 = r1 + d * (COS5475 * u1 + SIN5475 * u2)
     h2 = r1 + d * (COS5475 * u1 - SIN5475 * u2)
     return h1, h2
@@ -123,531 +230,682 @@ def calculate_cx2h1(
     u13 = _safe_normalize(r3 - r1)
     if not (np.isfinite(u12).all() and np.isfinite(u13).all()):
         return np.full(3, np.nan, dtype=u12.dtype)
-
     a1 = -(u12 + u13)
     norm = float(np.linalg.norm(a1))
-    if norm <= _NORM_EPS:
-        u1 = _orthogonal_unit(u12)
-    else:
-        u1 = a1 / norm
+    u1 = _orthogonal_unit(u12) if norm <= _NORM_EPS else a1 / norm
     return r1 + d * u1
 
 
-def _place_residue_hydrogens(
-    system: System, idx: int, disulfide_set: AbstractSet[int]
+def place_oxt_atoms(
+    system: System,
+    residue_indexes: Sequence[int] | NDArray | None = None,
+) -> int:
+    """Place C-terminal OXT heavy atoms independently of hydrogen placement.
+
+    Places OXT on every C-terminal residue that was regenerated (``heavy_mask``)
+    or is missing a finite ``OXT`` coordinate (never overwriting existing ``OXT``
+    on unmasked residues). Returns the number of ``OXT`` atoms placed.
+    """
+    n = len(system)
+    if n == 0:
+        return 0
+
+    cand: NDArray[np.intp]
+    if residue_indexes is None:
+        cand = np.arange(n, dtype=np.intp)
+    else:
+        cand = np.asarray(
+            sorted({int(i) for i in residue_indexes if 0 <= int(i) < n}), dtype=np.intp
+        )
+        if len(cand) == 0:
+            return 0
+
+    is_cter = (system.loc_types[cand] & _CTER_FLAG) != 0
+    if not np.any(is_cter):
+        return 0
+    cter_idx = cand[is_cter]
+
+    oxt_missing = ~np.isfinite(system.heavy_coordinates[cter_idx, _OXT_SLOT]).all(axis=-1)
+    needs_oxt = system.heavy_mask[cter_idx] | oxt_missing
+    if not np.any(needs_oxt):
+        return 0
+    target = cter_idx[needs_oxt]
+
+    c = system.heavy_coordinates[target, _C_SLOT]
+    o = system.heavy_coordinates[target, _O_SLOT]
+    ca = system.heavy_coordinates[target, _CA_SLOT]
+    oxt = _batch_cx2h1(c, o, ca, _D_CO_OXT)
+    system.heavy_coordinates[target, _OXT_SLOT] = oxt
+    return int(np.count_nonzero(np.isfinite(oxt).all(axis=-1)))
+
+
+def _place_sidechain_hydrogens_for_type(
+    system: System,
+    res_name: str,
+    idxs: NDArray[np.intp],
+    disulfide_set: AbstractSet[int],
 ) -> None:
-    if not (system.heavy_mask[idx] or system.hydrogen_mask[idx]):
+    """Vectorized sidechain + HA hydrogen placement for all target residues of one amino-acid type."""
+    if len(idxs) == 0:
         return
 
-    residue_type = int(system.residue_types[idx])
-    loc_type = int(system.loc_types[idx])
-    heavy_coordinates = system.heavy_coordinates[idx]
-    hydrogen_coordinates = system.hydrogen_coordinates[idx]
-
-    residue_name = RESIDUE_TYPE_DECODER[residue_type]
-    heavy_enc = HEAVY_ATOM_TYPE_ENCODER[residue_name]
-    h_enc = HYDROGEN_ATOM_TYPE_ENCODER[residue_name]
-
-    n = heavy_coordinates[_N_SLOT]
-    ca = heavy_coordinates[_CA_SLOT]
-    c = heavy_coordinates[_C_SLOT]
-
-    # Histidine protonation flags (must be read before clearing)
-    if residue_name == "HIS":
-        his_hd1_flag = not np.isnan(hydrogen_coordinates[h_enc["HD1"]]).all()
-        his_he2_flag = not np.isnan(hydrogen_coordinates[h_enc["HE2"]]).all()
-        if not his_hd1_flag and not his_he2_flag:
-            his_hd1_flag = True
-    else:
-        his_hd1_flag = False
-        his_he2_flag = False
-
-    # Initialize positions
-    hydrogen_coordinates.fill(np.nan)
-
-    # Add HA
-    ha = None
-    cb = None
-    if residue_type != _GLY_TYPE:
-        cb = heavy_coordinates[heavy_enc["CB"]]
-        ha = calculate_cx3h1(cb, c, n, ca, _D_CH)
-        hydrogen_coordinates[h_enc["HA"]] = ha
-
-    if residue_name == "ALA":
-        hb3 = cb + _D_CH * calculate_u12(ha, ca)
-        hb1, hb2 = calculate_cx2h2(cb, hb3, ca, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB1"]] = hb1
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-
-    elif residue_name == "ARG":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd = heavy_coordinates[heavy_enc["CD"]]
-        ne = heavy_coordinates[heavy_enc["NE"]]
-        cz = heavy_coordinates[heavy_enc["CZ"]]
-        nh1 = heavy_coordinates[heavy_enc["NH1"]]
-        nh2 = heavy_coordinates[heavy_enc["NH2"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hg2, hg3 = calculate_cx2h2(cg, cb, cd, _D_CH)
-        hd2, hd3 = calculate_cx2h2(cd, cg, ne, _D_CH)
-        he = calculate_cx2h1(ne, cz, cd, _D_NH)
-        hh11 = nh1 + _D_NH * calculate_u12(nh2, cz)
-        hh12 = nh1 + _D_NH * calculate_u12(ne, cz)
-        hh21 = nh2 + _D_NH * calculate_u12(nh1, cz)
-        hh22 = nh2 + _D_NH * calculate_u12(ne, cz)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HG2"]] = hg2
-        hydrogen_coordinates[h_enc["HG3"]] = hg3
-        hydrogen_coordinates[h_enc["HD2"]] = hd2
-        hydrogen_coordinates[h_enc["HD3"]] = hd3
-        hydrogen_coordinates[h_enc["HE"]] = he
-        hydrogen_coordinates[h_enc["HH11"]] = hh11
-        hydrogen_coordinates[h_enc["HH12"]] = hh12
-        hydrogen_coordinates[h_enc["HH21"]] = hh21
-        hydrogen_coordinates[h_enc["HH22"]] = hh22
-
-    elif residue_name == "ASN":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        od1 = heavy_coordinates[heavy_enc["OD1"]]
-        nd2 = heavy_coordinates[heavy_enc["ND2"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hd21 = nd2 + _D_NH * calculate_u12(cb, cg)
-        hd22 = nd2 + _D_NH * calculate_u12(od1, cg)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HD21"]] = hd21
-        hydrogen_coordinates[h_enc["HD22"]] = hd22
-
-    elif residue_name == "ASP":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-
-    elif residue_name == "CYS":
-        sg = heavy_coordinates[heavy_enc["SG"]]
-        hb2, hb3 = calculate_cx2h2(cb, sg, ca, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        if idx not in disulfide_set:
-            hg = sg + _D_SH * calculate_u12(ca, cb)
-            hydrogen_coordinates[h_enc["HG"]] = hg
-
-    elif residue_name == "GLN":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd = heavy_coordinates[heavy_enc["CD"]]
-        oe1 = heavy_coordinates[heavy_enc["OE1"]]
-        ne2 = heavy_coordinates[heavy_enc["NE2"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hg2, hg3 = calculate_cx2h2(cg, cb, cd, _D_CH)
-        he21 = ne2 + _D_NH * calculate_u12(cg, cd)
-        he22 = ne2 + _D_NH * calculate_u12(oe1, cd)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HG2"]] = hg2
-        hydrogen_coordinates[h_enc["HG3"]] = hg3
-        hydrogen_coordinates[h_enc["HE21"]] = he21
-        hydrogen_coordinates[h_enc["HE22"]] = he22
-
-    elif residue_name == "GLU":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd = heavy_coordinates[heavy_enc["CD"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hg2, hg3 = calculate_cx2h2(cg, cb, cd, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HG2"]] = hg2
-        hydrogen_coordinates[h_enc["HG3"]] = hg3
-
-    elif residue_name == "GLY":
-        ha2, ha3 = calculate_cx2h2(ca, n, c, _D_CH)
-
-        hydrogen_coordinates[h_enc["HA2"]] = ha2
-        hydrogen_coordinates[h_enc["HA3"]] = ha3
-
-    elif residue_name == "HIS":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        nd1 = heavy_coordinates[heavy_enc["ND1"]]
-        ce1 = heavy_coordinates[heavy_enc["CE1"]]
-        ne2 = heavy_coordinates[heavy_enc["NE2"]]
-        cd2 = heavy_coordinates[heavy_enc["CD2"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hd1 = calculate_cx2h1(nd1, cg, ce1, _D_NH)
-        he1 = calculate_cx2h1(ce1, nd1, ne2, _D_CH)
-        hd2 = calculate_cx2h1(cd2, cg, ne2, _D_CH)
-        he2 = calculate_cx2h1(ne2, cd2, ce1, _D_NH)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HE1"]] = he1
-        hydrogen_coordinates[h_enc["HD2"]] = hd2
-        if his_hd1_flag:
-            hydrogen_coordinates[h_enc["HD1"]] = hd1
-        if his_he2_flag:
-            hydrogen_coordinates[h_enc["HE2"]] = he2
-
-    elif residue_name == "ILE":
-        cg1 = heavy_coordinates[heavy_enc["CG1"]]
-        cd1 = heavy_coordinates[heavy_enc["CD1"]]
-        cg2 = heavy_coordinates[heavy_enc["CG2"]]
-
-        hb = calculate_cx3h1(ca, cg2, cg1, cb, _D_CH)
-        hg12, hg13 = calculate_cx2h2(cg1, cd1, cb, _D_CH)
-        hg21 = cg2 + _D_CH * calculate_u12(hb, cb)
-        hg22, hg23 = calculate_cx2h2(cg2, cb, hg21, _D_CH)
-        hd11 = cd1 + _D_CH * calculate_u12(cb, cg1)
-        hd12, hd13 = calculate_cx2h2(cd1, cg1, hd11, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB"]] = hb
-        hydrogen_coordinates[h_enc["HG12"]] = hg12
-        hydrogen_coordinates[h_enc["HG13"]] = hg13
-        hydrogen_coordinates[h_enc["HG21"]] = hg21
-        hydrogen_coordinates[h_enc["HG22"]] = hg22
-        hydrogen_coordinates[h_enc["HG23"]] = hg23
-        hydrogen_coordinates[h_enc["HD11"]] = hd11
-        hydrogen_coordinates[h_enc["HD12"]] = hd12
-        hydrogen_coordinates[h_enc["HD13"]] = hd13
-
-    elif residue_name == "LEU":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd1 = heavy_coordinates[heavy_enc["CD1"]]
-        cd2 = heavy_coordinates[heavy_enc["CD2"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hg = calculate_cx3h1(cb, cd1, cd2, cg, _D_CH)
-        hd11 = cd1 + _D_CH * calculate_u12(hg, cg)
-        hd12, hd13 = calculate_cx2h2(cd1, hd11, cg, _D_CH)
-        hd21 = cd2 + _D_CH * calculate_u12(hg, cg)
-        hd22, hd23 = calculate_cx2h2(cd2, hd21, cg, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HG"]] = hg
-        hydrogen_coordinates[h_enc["HD11"]] = hd11
-        hydrogen_coordinates[h_enc["HD12"]] = hd12
-        hydrogen_coordinates[h_enc["HD13"]] = hd13
-        hydrogen_coordinates[h_enc["HD21"]] = hd21
-        hydrogen_coordinates[h_enc["HD22"]] = hd22
-        hydrogen_coordinates[h_enc["HD23"]] = hd23
-
-    elif residue_name == "LYS":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd = heavy_coordinates[heavy_enc["CD"]]
-        ce = heavy_coordinates[heavy_enc["CE"]]
-        nz = heavy_coordinates[heavy_enc["NZ"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hg2, hg3 = calculate_cx2h2(cg, cb, cd, _D_CH)
-        hd2, hd3 = calculate_cx2h2(cd, cg, ce, _D_CH)
-        he2, he3 = calculate_cx2h2(ce, cd, nz, _D_CH)
-        hz1 = nz + _D_NH * calculate_u12(cd, ce)
-        hz2, hz3 = calculate_cx2h2(nz, hz1, ce, _D_NH)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HG2"]] = hg2
-        hydrogen_coordinates[h_enc["HG3"]] = hg3
-        hydrogen_coordinates[h_enc["HD2"]] = hd2
-        hydrogen_coordinates[h_enc["HD3"]] = hd3
-        hydrogen_coordinates[h_enc["HE2"]] = he2
-        hydrogen_coordinates[h_enc["HE3"]] = he3
-        hydrogen_coordinates[h_enc["HZ1"]] = hz1
-        hydrogen_coordinates[h_enc["HZ2"]] = hz2
-        hydrogen_coordinates[h_enc["HZ3"]] = hz3
-
-    elif residue_name == "MET":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        sd = heavy_coordinates[heavy_enc["SD"]]
-        ce = heavy_coordinates[heavy_enc["CE"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hg2, hg3 = calculate_cx2h2(cg, cb, sd, _D_CH)
-        he1 = ce + _D_CH * calculate_u12(cg, sd)
-        he2, he3 = calculate_cx2h2(ce, he1, sd, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HG2"]] = hg2
-        hydrogen_coordinates[h_enc["HG3"]] = hg3
-        hydrogen_coordinates[h_enc["HE1"]] = he1
-        hydrogen_coordinates[h_enc["HE2"]] = he2
-        hydrogen_coordinates[h_enc["HE3"]] = he3
-
-    elif residue_name == "PHE":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd1 = heavy_coordinates[heavy_enc["CD1"]]
-        ce1 = heavy_coordinates[heavy_enc["CE1"]]
-        cz = heavy_coordinates[heavy_enc["CZ"]]
-        ce2 = heavy_coordinates[heavy_enc["CE2"]]
-        cd2 = heavy_coordinates[heavy_enc["CD2"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hd1 = cd1 + _D_CH * calculate_u12(cd2, cg)
-        hd2 = cd2 + _D_CH * calculate_u12(cd1, cg)
-        he1 = ce1 + _D_CH * calculate_u12(cg, cd1)
-        he2 = ce2 + _D_CH * calculate_u12(cg, cd2)
-        hz = cz + _D_CH * calculate_u12(cb, cg)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HD1"]] = hd1
-        hydrogen_coordinates[h_enc["HD2"]] = hd2
-        hydrogen_coordinates[h_enc["HE1"]] = he1
-        hydrogen_coordinates[h_enc["HE2"]] = he2
-        hydrogen_coordinates[h_enc["HZ"]] = hz
-
-    elif residue_name == "PRO":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd = heavy_coordinates[heavy_enc["CD"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hg2, hg3 = calculate_cx2h2(cg, cb, cd, _D_CH)
-        hd2, hd3 = calculate_cx2h2(cd, cg, n, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HG2"]] = hg2
-        hydrogen_coordinates[h_enc["HG3"]] = hg3
-        hydrogen_coordinates[h_enc["HD2"]] = hd2
-        hydrogen_coordinates[h_enc["HD3"]] = hd3
-
-    elif residue_name == "SER":
-        og = heavy_coordinates[heavy_enc["OG"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, og, ca, _D_CH)
-        hg = og + _D_OH * calculate_u12(ca, cb)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HG"]] = hg
-
-    elif residue_name == "THR":
-        og1 = heavy_coordinates[heavy_enc["OG1"]]
-        cg2 = heavy_coordinates[heavy_enc["CG2"]]
-
-        hb = calculate_cx3h1(ca, cg2, og1, cb, _D_CH)
-        hg1 = og1 + _D_OH * calculate_u12(ca, cb)
-        hg21 = cg2 + _D_CH * calculate_u12(ca, cb)
-        hg22, hg23 = calculate_cx2h2(cg2, hg21, cb, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB"]] = hb
-        hydrogen_coordinates[h_enc["HG1"]] = hg1
-        hydrogen_coordinates[h_enc["HG21"]] = hg21
-        hydrogen_coordinates[h_enc["HG22"]] = hg22
-        hydrogen_coordinates[h_enc["HG23"]] = hg23
-
-    elif residue_name == "TRP":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd1 = heavy_coordinates[heavy_enc["CD1"]]
-        ne1 = heavy_coordinates[heavy_enc["NE1"]]
-        ce2 = heavy_coordinates[heavy_enc["CE2"]]
-        cz2 = heavy_coordinates[heavy_enc["CZ2"]]
-        ch2 = heavy_coordinates[heavy_enc["CH2"]]
-        cz3 = heavy_coordinates[heavy_enc["CZ3"]]
-        ce3 = heavy_coordinates[heavy_enc["CE3"]]
-        cd2 = heavy_coordinates[heavy_enc["CD2"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hd1 = calculate_cx2h1(cd1, ne1, cg, _D_CH)
-        he1 = calculate_cx2h1(ne1, ce2, cd1, _D_NH)
-        he3 = ce3 + _D_CH * calculate_u12(ce2, cd2)
-        hz2 = cz2 + _D_CH * calculate_u12(cd2, ce2)
-        hz3 = cz3 + _D_CH * calculate_u12(cd2, ce3)
-        hh2 = ch2 + _D_CH * calculate_u12(ce3, cz3)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HD1"]] = hd1
-        hydrogen_coordinates[h_enc["HE1"]] = he1
-        hydrogen_coordinates[h_enc["HE3"]] = he3
-        hydrogen_coordinates[h_enc["HZ2"]] = hz2
-        hydrogen_coordinates[h_enc["HZ3"]] = hz3
-        hydrogen_coordinates[h_enc["HH2"]] = hh2
-
-    elif residue_name == "TYR":
-        cg = heavy_coordinates[heavy_enc["CG"]]
-        cd1 = heavy_coordinates[heavy_enc["CD1"]]
-        ce1 = heavy_coordinates[heavy_enc["CE1"]]
-        oh = heavy_coordinates[heavy_enc["OH"]]
-        ce2 = heavy_coordinates[heavy_enc["CE2"]]
-        cd2 = heavy_coordinates[heavy_enc["CD2"]]
-
-        hb2, hb3 = calculate_cx2h2(cb, cg, ca, _D_CH)
-        hd1 = cd1 + _D_CH * calculate_u12(cd2, cg)
-        hd2 = cd2 + _D_CH * calculate_u12(cd1, cg)
-        he1 = ce1 + _D_CH * calculate_u12(cg, cd1)
-        he2 = ce2 + _D_CH * calculate_u12(cg, cd2)
-        hh = oh + _D_OH * calculate_u12(cg, cd1)
-
-        hydrogen_coordinates[h_enc["HB2"]] = hb2
-        hydrogen_coordinates[h_enc["HB3"]] = hb3
-        hydrogen_coordinates[h_enc["HD1"]] = hd1
-        hydrogen_coordinates[h_enc["HD2"]] = hd2
-        hydrogen_coordinates[h_enc["HE1"]] = he1
-        hydrogen_coordinates[h_enc["HE2"]] = he2
-        hydrogen_coordinates[h_enc["HH"]] = hh
-
-    elif residue_name == "VAL":
-        cg1 = heavy_coordinates[heavy_enc["CG1"]]
-        cg2 = heavy_coordinates[heavy_enc["CG2"]]
-
-        hb = calculate_cx3h1(ca, cg1, cg2, cb, _D_CH)
-        hg11 = cg1 + _D_CH * calculate_u12(hb, cb)
-        hg12, hg13 = calculate_cx2h2(cg1, hg11, cb, _D_CH)
-        hg21 = cg2 + _D_CH * calculate_u12(hb, cb)
-        hg22, hg23 = calculate_cx2h2(cg2, cb, hg21, _D_CH)
-
-        hydrogen_coordinates[h_enc["HB"]] = hb
-        hydrogen_coordinates[h_enc["HG11"]] = hg11
-        hydrogen_coordinates[h_enc["HG12"]] = hg12
-        hydrogen_coordinates[h_enc["HG13"]] = hg13
-        hydrogen_coordinates[h_enc["HG21"]] = hg21
-        hydrogen_coordinates[h_enc["HG22"]] = hg22
-        hydrogen_coordinates[h_enc["HG23"]] = hg23
-
-    # Add H to N
-    if loc_type & _NTER_FLAG != 0:
-        if residue_name == "PRO":
-            cd = heavy_coordinates[heavy_enc["CD"]]
-            h1, h2 = calculate_cx2h2(n, ca, cd, _D_NH)
-
-            hydrogen_coordinates[h_enc["H1"]] = h1
-            hydrogen_coordinates[h_enc["H2"]] = h2
-
-        elif residue_name == "GLY":
-            ha2 = hydrogen_coordinates[h_enc["HA2"]]
-            h1 = n + _D_NH * calculate_u12(ha2, ca)
-            h2, h3 = calculate_cx2h2(n, h1, ca, _D_NH)
-
-            hydrogen_coordinates[h_enc["H1"]] = h1
-            hydrogen_coordinates[h_enc["H2"]] = h2
-            hydrogen_coordinates[h_enc["H3"]] = h3
-
+    heavy = system.heavy_coordinates[idxs]
+    hydro = system.hydrogen_coordinates[idxs]
+    he = HEAVY_ATOM_TYPE_ENCODER[res_name]
+    hy = HYDROGEN_ATOM_TYPE_ENCODER[res_name]
+
+    # Save HIS protonation state before clearing
+    his_hd1: NDArray[np.bool_] | None = None
+    his_he2: NDArray[np.bool_] | None = None
+    if res_name == "HIS":
+        hd1_present: NDArray[np.bool_] = np.asarray(
+            np.isfinite(hydro[:, hy["HD1"]]).all(axis=-1), dtype=bool
+        )
+        he2_present: NDArray[np.bool_] = np.asarray(
+            np.isfinite(hydro[:, hy["HE2"]]).all(axis=-1), dtype=bool
+        )
+        hd1_arr = hd1_present.copy()
+        he2_arr = he2_present.copy()
+        # Honor explicit protonation_states metadata when no hydrogens were present
+        neither = ~hd1_present & ~he2_present
+        if np.any(neither):
+            if system.protonation_states is not None:
+                for pos in np.flatnonzero(neither):
+                    tag = str(system.protonation_states[idxs[pos]] or "").upper()
+                    if tag == "HIE":
+                        he2_arr[pos] = True
+                    elif tag == "HIP":
+                        hd1_arr[pos] = True
+                        he2_arr[pos] = True
+                    else:
+                        hd1_arr[pos] = True
+            else:
+                hd1_arr[neither] = True
+        his_hd1 = hd1_arr
+        his_he2 = he2_arr
+
+    hydro.fill(np.nan)
+
+    n = heavy[:, _N_SLOT]
+    ca = heavy[:, _CA_SLOT]
+    c = heavy[:, _C_SLOT]
+
+    ha: NDArray[np.float32] | None = None
+    cb: NDArray[np.float32] | None = None
+    if res_name != "GLY":
+        cb = heavy[:, he["CB"]]
+        ha = _batch_cx3h1(cb, c, n, ca, _D_CH)
+        hydro[:, hy["HA"]] = ha
+
+    if res_name == "ALA":
+        assert cb is not None and ha is not None
+        hb3 = cb + _D_CH * _batch_u12(ha, ca)
+        hb1, hb2 = _batch_cx2h2(cb, hb3, ca, _D_CH)
+        hydro[:, hy["HB1"]] = hb1
+        hydro[:, hy["HB2"]] = hb2
+        hydro[:, hy["HB3"]] = hb3
+
+    elif res_name == "ARG":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd = heavy[:, he["CD"]]
+        ne = heavy[:, he["NE"]]
+        cz = heavy[:, he["CZ"]]
+        nh1 = heavy[:, he["NH1"]]
+        nh2 = heavy[:, he["NH2"]]
+
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HG2"]], hydro[:, hy["HG3"]] = _batch_cx2h2(cg, cb, cd, _D_CH)
+        hydro[:, hy["HD2"]], hydro[:, hy["HD3"]] = _batch_cx2h2(cd, cg, ne, _D_CH)
+        hydro[:, hy["HE"]] = _batch_cx2h1(ne, cz, cd, _D_NH)
+        hydro[:, hy["HH11"]] = nh1 + _D_NH * _batch_u12(nh2, cz)
+        hydro[:, hy["HH12"]] = nh1 + _D_NH * _batch_u12(ne, cz)
+        hydro[:, hy["HH21"]] = nh2 + _D_NH * _batch_u12(nh1, cz)
+        hydro[:, hy["HH22"]] = nh2 + _D_NH * _batch_u12(ne, cz)
+
+    elif res_name == "ASN":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        od1 = heavy[:, he["OD1"]]
+        nd2 = heavy[:, he["ND2"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HD21"]] = nd2 + _D_NH * _batch_u12(cb, cg)
+        hydro[:, hy["HD22"]] = nd2 + _D_NH * _batch_u12(od1, cg)
+
+    elif res_name == "ASP":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+
+    elif res_name == "CYS":
+        assert cb is not None
+        sg = heavy[:, he["SG"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, sg, ca, _D_CH)
+        hg_all = sg + _D_SH * _batch_u12(ca, cb)
+        keep_hg = np.ones(len(idxs), dtype=bool)
+        for pos, r_idx in enumerate(idxs.tolist()):
+            if r_idx in disulfide_set:
+                keep_hg[pos] = False
+            elif system.protonation_states is not None:
+                tag = str(system.protonation_states[r_idx] or "").upper()
+                if tag in ("CYX", "CYM"):
+                    keep_hg[pos] = False
+        hydro[keep_hg, hy["HG"]] = hg_all[keep_hg]
+
+    elif res_name == "GLN":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd = heavy[:, he["CD"]]
+        oe1 = heavy[:, he["OE1"]]
+        ne2 = heavy[:, he["NE2"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HG2"]], hydro[:, hy["HG3"]] = _batch_cx2h2(cg, cb, cd, _D_CH)
+        hydro[:, hy["HE21"]] = ne2 + _D_NH * _batch_u12(cg, cd)
+        hydro[:, hy["HE22"]] = ne2 + _D_NH * _batch_u12(oe1, cd)
+
+    elif res_name == "GLU":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd = heavy[:, he["CD"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HG2"]], hydro[:, hy["HG3"]] = _batch_cx2h2(cg, cb, cd, _D_CH)
+
+    elif res_name == "GLY":
+        hydro[:, hy["HA2"]], hydro[:, hy["HA3"]] = _batch_cx2h2(ca, n, c, _D_CH)
+
+    elif res_name == "HIS":
+        assert cb is not None and his_hd1 is not None and his_he2 is not None
+        cg = heavy[:, he["CG"]]
+        nd1 = heavy[:, he["ND1"]]
+        ce1 = heavy[:, he["CE1"]]
+        ne2 = heavy[:, he["NE2"]]
+        cd2 = heavy[:, he["CD2"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HE1"]] = _batch_cx2h1(ce1, nd1, ne2, _D_CH)
+        hydro[:, hy["HD2"]] = _batch_cx2h1(cd2, cg, ne2, _D_CH)
+        if np.any(his_hd1):
+            hydro[his_hd1, hy["HD1"]] = _batch_cx2h1(nd1[his_hd1], cg[his_hd1], ce1[his_hd1], _D_NH)
+        if np.any(his_he2):
+            hydro[his_he2, hy["HE2"]] = _batch_cx2h1(ne2[his_he2], cd2[his_he2], ce1[his_he2], _D_NH)
+
+    elif res_name == "ILE":
+        assert cb is not None
+        cg1 = heavy[:, he["CG1"]]
+        cd1 = heavy[:, he["CD1"]]
+        cg2 = heavy[:, he["CG2"]]
+        hb = _batch_cx3h1(ca, cg2, cg1, cb, _D_CH)
+        hg21 = cg2 + _D_CH * _batch_u12(hb, cb)
+        hd11 = cd1 + _D_CH * _batch_u12(cb, cg1)
+        hydro[:, hy["HB"]] = hb
+        hydro[:, hy["HG12"]], hydro[:, hy["HG13"]] = _batch_cx2h2(cg1, cd1, cb, _D_CH)
+        hydro[:, hy["HG21"]] = hg21
+        hydro[:, hy["HG22"]], hydro[:, hy["HG23"]] = _batch_cx2h2(cg2, cb, hg21, _D_CH)
+        hydro[:, hy["HD11"]] = hd11
+        hydro[:, hy["HD12"]], hydro[:, hy["HD13"]] = _batch_cx2h2(cd1, cg1, hd11, _D_CH)
+
+    elif res_name == "LEU":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd1 = heavy[:, he["CD1"]]
+        cd2 = heavy[:, he["CD2"]]
+        hg = _batch_cx3h1(cb, cd1, cd2, cg, _D_CH)
+        hd11 = cd1 + _D_CH * _batch_u12(hg, cg)
+        hd21 = cd2 + _D_CH * _batch_u12(hg, cg)
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HG"]] = hg
+        hydro[:, hy["HD11"]] = hd11
+        hydro[:, hy["HD12"]], hydro[:, hy["HD13"]] = _batch_cx2h2(cd1, hd11, cg, _D_CH)
+        hydro[:, hy["HD21"]] = hd21
+        hydro[:, hy["HD22"]], hydro[:, hy["HD23"]] = _batch_cx2h2(cd2, hd21, cg, _D_CH)
+
+    elif res_name == "LYS":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd = heavy[:, he["CD"]]
+        ce = heavy[:, he["CE"]]
+        nz = heavy[:, he["NZ"]]
+        hz1 = nz + _D_NH * _batch_u12(cd, ce)
+        hz2, hz3 = _batch_cx2h2(nz, hz1, ce, _D_NH)
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HG2"]], hydro[:, hy["HG3"]] = _batch_cx2h2(cg, cb, cd, _D_CH)
+        hydro[:, hy["HD2"]], hydro[:, hy["HD3"]] = _batch_cx2h2(cd, cg, ce, _D_CH)
+        hydro[:, hy["HE2"]], hydro[:, hy["HE3"]] = _batch_cx2h2(ce, cd, nz, _D_CH)
+        hydro[:, hy["HZ1"]] = hz1
+        hydro[:, hy["HZ2"]] = hz2
+        # Neutral LYS (LYN) omits HZ3
+        keep_hz3 = np.ones(len(idxs), dtype=bool)
+        if system.protonation_states is not None:
+            for pos, r_idx in enumerate(idxs.tolist()):
+                if str(system.protonation_states[r_idx] or "").upper() == "LYN":
+                    keep_hz3[pos] = False
+        hydro[keep_hz3, hy["HZ3"]] = hz3[keep_hz3]
+
+    elif res_name == "MET":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        sd = heavy[:, he["SD"]]
+        ce = heavy[:, he["CE"]]
+        he1 = ce + _D_CH * _batch_u12(cg, sd)
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HG2"]], hydro[:, hy["HG3"]] = _batch_cx2h2(cg, cb, sd, _D_CH)
+        hydro[:, hy["HE1"]] = he1
+        hydro[:, hy["HE2"]], hydro[:, hy["HE3"]] = _batch_cx2h2(ce, he1, sd, _D_CH)
+
+    elif res_name == "PHE":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd1 = heavy[:, he["CD1"]]
+        ce1 = heavy[:, he["CE1"]]
+        cz = heavy[:, he["CZ"]]
+        ce2 = heavy[:, he["CE2"]]
+        cd2 = heavy[:, he["CD2"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HD1"]] = _batch_cx2h1(cd1, cg, ce1, _D_CH)
+        hydro[:, hy["HD2"]] = _batch_cx2h1(cd2, cg, ce2, _D_CH)
+        hydro[:, hy["HE1"]] = _batch_cx2h1(ce1, cd1, cz, _D_CH)
+        hydro[:, hy["HE2"]] = _batch_cx2h1(ce2, cd2, cz, _D_CH)
+        hydro[:, hy["HZ"]] = _batch_cx2h1(cz, ce1, ce2, _D_CH)
+
+    elif res_name == "PRO":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd = heavy[:, he["CD"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HG2"]], hydro[:, hy["HG3"]] = _batch_cx2h2(cg, cb, cd, _D_CH)
+        hydro[:, hy["HD2"]], hydro[:, hy["HD3"]] = _batch_cx2h2(cd, cg, n, _D_CH)
+
+    elif res_name == "SER":
+        assert cb is not None
+        og = heavy[:, he["OG"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, og, ca, _D_CH)
+        hydro[:, hy["HG"]] = og + _D_OH * _batch_u12(ca, cb)
+
+    elif res_name == "THR":
+        assert cb is not None
+        og1 = heavy[:, he["OG1"]]
+        cg2 = heavy[:, he["CG2"]]
+        hg21 = cg2 + _D_CH * _batch_u12(ca, cb)
+        hydro[:, hy["HB"]] = _batch_cx3h1(ca, cg2, og1, cb, _D_CH)
+        hydro[:, hy["HG1"]] = og1 + _D_OH * _batch_u12(ca, cb)
+        hydro[:, hy["HG21"]] = hg21
+        hydro[:, hy["HG22"]], hydro[:, hy["HG23"]] = _batch_cx2h2(cg2, hg21, cb, _D_CH)
+
+    elif res_name == "TRP":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd1 = heavy[:, he["CD1"]]
+        ne1 = heavy[:, he["NE1"]]
+        ce2 = heavy[:, he["CE2"]]
+        cz2 = heavy[:, he["CZ2"]]
+        ch2 = heavy[:, he["CH2"]]
+        cz3 = heavy[:, he["CZ3"]]
+        ce3 = heavy[:, he["CE3"]]
+        cd2 = heavy[:, he["CD2"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HD1"]] = _batch_cx2h1(cd1, ne1, cg, _D_CH)
+        hydro[:, hy["HE1"]] = _batch_cx2h1(ne1, ce2, cd1, _D_NH)
+        hydro[:, hy["HE3"]] = _batch_cx2h1(ce3, cd2, cz3, _D_CH)
+        hydro[:, hy["HZ2"]] = _batch_cx2h1(cz2, ce2, ch2, _D_CH)
+        hydro[:, hy["HZ3"]] = _batch_cx2h1(cz3, ce3, ch2, _D_CH)
+        hydro[:, hy["HH2"]] = _batch_cx2h1(ch2, cz2, cz3, _D_CH)
+
+    elif res_name == "TYR":
+        assert cb is not None
+        cg = heavy[:, he["CG"]]
+        cd1 = heavy[:, he["CD1"]]
+        ce1 = heavy[:, he["CE1"]]
+        cz = heavy[:, he["CZ"]]
+        oh = heavy[:, he["OH"]]
+        ce2 = heavy[:, he["CE2"]]
+        cd2 = heavy[:, he["CD2"]]
+        hydro[:, hy["HB2"]], hydro[:, hy["HB3"]] = _batch_cx2h2(cb, cg, ca, _D_CH)
+        hydro[:, hy["HD1"]] = _batch_cx2h1(cd1, cg, ce1, _D_CH)
+        hydro[:, hy["HD2"]] = _batch_cx2h1(cd2, cg, ce2, _D_CH)
+        hydro[:, hy["HE1"]] = _batch_cx2h1(ce1, cd1, cz, _D_CH)
+        hydro[:, hy["HE2"]] = _batch_cx2h1(ce2, cd2, cz, _D_CH)
+        hydro[:, hy["HH"]] = oh + _D_OH * _batch_u12(cg, cd1)
+
+    elif res_name == "VAL":
+        assert cb is not None
+        cg1 = heavy[:, he["CG1"]]
+        cg2 = heavy[:, he["CG2"]]
+        hb = _batch_cx3h1(ca, cg1, cg2, cb, _D_CH)
+        hg11 = cg1 + _D_CH * _batch_u12(hb, cb)
+        hg21 = cg2 + _D_CH * _batch_u12(hb, cb)
+        hydro[:, hy["HB"]] = hb
+        hydro[:, hy["HG11"]] = hg11
+        hydro[:, hy["HG12"]], hydro[:, hy["HG13"]] = _batch_cx2h2(cg1, hg11, cb, _D_CH)
+        hydro[:, hy["HG21"]] = hg21
+        hydro[:, hy["HG22"]], hydro[:, hy["HG23"]] = _batch_cx2h2(cg2, cb, hg21, _D_CH)
+
+    # Backbone N-H / N-terminal hydrogens
+    is_nter = (system.loc_types[idxs] & _NTER_FLAG) != 0
+    if np.any(is_nter):
+        ni = np.flatnonzero(is_nter)
+        if res_name == "PRO":
+            cd = heavy[ni, he["CD"]]
+            h1, h2 = _batch_cx2h2(n[ni], ca[ni], cd, _D_NH)
+            hydro[ni, hy["H1"]] = h1
+            hydro[ni, hy["H2"]] = h2
         else:
-            h1 = n + _D_NH * calculate_u12(ha, ca)
-            h2, h3 = calculate_cx2h2(n, h1, ca, _D_NH)
+            ref_h = hydro[ni, hy["HA2"]] if res_name == "GLY" else hydro[ni, hy["HA"]]
+            h1 = n[ni] + _D_NH * _batch_u12(ref_h, ca[ni])
+            h2, h3 = _batch_cx2h2(n[ni], h1, ca[ni], _D_NH)
+            hydro[ni, hy["H1"]] = h1
+            hydro[ni, hy["H2"]] = h2
+            hydro[ni, hy["H3"]] = h3
 
-            hydrogen_coordinates[h_enc["H1"]] = h1
-            hydrogen_coordinates[h_enc["H2"]] = h2
-            hydrogen_coordinates[h_enc["H3"]] = h3
-    else:
-        if (
-            residue_name != "PRO"
-            and idx > 0
-            and system.chain_ids[idx - 1] == system.chain_ids[idx]
-        ):
-            c_prev = system.heavy_coordinates[idx - 1, _C_SLOT]
-            h = calculate_cx2h1(n, ca, c_prev, _D_NH)
-            hydrogen_coordinates[h_enc["H"]] = h
+    if res_name != "PRO" and np.any(~is_nter):
+        mi = np.flatnonzero(~is_nter)
+        global_mi = idxs[mi]
+        valid_prev = (global_mi > 0) & (
+            system.chain_ids[np.maximum(global_mi - 1, 0)] == system.chain_ids[global_mi]
+        )
+        if np.any(valid_prev):
+            v_local = mi[valid_prev]
+            v_global = global_mi[valid_prev]
+            c_prev = system.heavy_coordinates[v_global - 1, _C_SLOT]
+            hydro[v_local, hy["H"]] = _batch_cx2h1(n[v_local], ca[v_local], c_prev, _D_NH)
 
-    # Add OXT
-    if (loc_type & _CTER_FLAG != 0) and (
-        system.heavy_mask[idx] or not np.isfinite(heavy_coordinates[_OXT_SLOT]).all()
-    ):
-        o = heavy_coordinates[_O_SLOT]
-        oxt = calculate_cx2h1(c, o, ca, _D_CO_OXT)
-        heavy_coordinates[_OXT_SLOT] = oxt
+    system.hydrogen_coordinates[idxs] = hydro
 
 
 def update_hydrogen_coordinates(
     system: System,
     residue_indexes: Sequence[int] | NDArray | None = None,
     disulfide_residues: AbstractSet[int] | None = None,
-) -> None:
+    *,
+    place_oxt: bool = True,
+) -> list[int]:
+    """Place idealized hydrogens (and optionally OXT) for masked or specified residues.
+
+    Returns the sorted list of all residue indices whose coordinates were updated
+    (including follower amide-H residues and synchronized disulfide CYS partners).
+    """
     num_residues = len(system)
     if num_residues == 0:
-        return
+        return []
 
+    primary_arr: NDArray[np.intp]
     if residue_indexes is None:
-        primary_indexes: Sequence[int] = range(num_residues)
-        follower_indexes: list[int] = []
+        primary_arr = np.arange(num_residues, dtype=np.intp)
+        follower_list: list[int] = []
     else:
         primary_set = {int(i) for i in residue_indexes if 0 <= int(i) < num_residues}
         if not primary_set:
-            return
-        primary_indexes = sorted(primary_set)
-        follower_indexes = sorted(
+            return []
+        primary_arr = np.asarray(sorted(primary_set), dtype=np.intp)
+        follower_list = sorted(
             {i + 1 for i in primary_set if i + 1 < num_residues} - primary_set
         )
 
+    # Filter primary to residues needing placement (heavy_mask or hydrogen_mask)
+    active_mask = system.heavy_mask[primary_arr] | system.hydrogen_mask[primary_arr]
+    active_primary = primary_arr[active_mask]
+
+    extra_cys_partners: list[int] = []
+    has_cys = bool(np.any(system.residue_types[active_primary] == _CYS_TYPE)) if len(active_primary) > 0 else False
     if disulfide_residues is None:
-        if any(int(system.residue_types[idx]) == _CYS_TYPE for idx in primary_indexes):
+        if has_cys:
             disulfide_set: AbstractSet[int] = detect_disulfide_residues(system)
         else:
-            disulfide_set = ()
+            disulfide_set = frozenset()
     else:
         disulfide_set = disulfide_residues
 
-    for idx in primary_indexes:
-        _place_residue_hydrogens(system, idx, disulfide_set)
+    # Synchronize disulfide partner CYS HG atoms on incremental updates so OpenMM CYX never desyncs
+    if residue_indexes is not None and has_cys:
+        active_set = set(active_primary.tolist())
+        all_cys = np.flatnonzero(system.residue_types == _CYS_TYPE)
+        for cys_idx in all_cys.tolist():
+            if cys_idx in active_set:
+                continue
+            has_any_h = bool(np.isfinite(system.hydrogen_coordinates[cys_idx]).any())
+            if not has_any_h:
+                continue
+            has_hg = bool(np.isfinite(system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT]).all())
+            should_have_hg = cys_idx not in disulfide_set
+            if system.protonation_states is not None:
+                tag = str(system.protonation_states[cys_idx] or "").upper()
+                if tag in ("CYX", "CYM"):
+                    should_have_hg = False
+            if has_hg and not should_have_hg:
+                system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = np.nan
+                extra_cys_partners.append(cys_idx)
+            elif (not has_hg) and should_have_hg:
+                ca = system.heavy_coordinates[cys_idx, _CA_SLOT]
+                cb = system.heavy_coordinates[cys_idx, HEAVY_ATOM_TYPE_ENCODER["CYS"]["CB"]]
+                sg = system.heavy_coordinates[cys_idx, HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]]
+                system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = sg + _D_SH * calculate_u12(ca, cb)
+                extra_cys_partners.append(cys_idx)
 
-    for idx in follower_indexes:
-        if not (system.heavy_mask[idx] or system.hydrogen_mask[idx]):
-            continue
-        if (system.loc_types[idx] & _NTER_FLAG) != 0:
-            continue
-        if idx <= 0 or system.chain_ids[idx - 1] != system.chain_ids[idx]:
-            continue
-        residue_type = int(system.residue_types[idx])
-        if residue_type == _PRO_TYPE:
-            continue
-        residue_name = RESIDUE_TYPE_DECODER[residue_type]
-        n = system.heavy_coordinates[idx, _N_SLOT]
-        ca = system.heavy_coordinates[idx, _CA_SLOT]
-        c_prev = system.heavy_coordinates[idx - 1, _C_SLOT]
-        h = calculate_cx2h1(n, ca, c_prev, _D_NH)
-        system.hydrogen_coordinates[idx, HYDROGEN_ATOM_TYPE_ENCODER[residue_name]["H"]] = h
+    # Vectorized placement grouped by residue type (<= 20 batches regardless of system size)
+    if len(active_primary) > 0:
+        res_types_active = system.residue_types[active_primary]
+        for r_type in np.unique(res_types_active).tolist():
+            sub_idxs = active_primary[res_types_active == r_type]
+            _place_sidechain_hydrogens_for_type(
+                system, RESIDUE_TYPE_DECODER[r_type], sub_idxs, disulfide_set
+            )
+
+    # Update follower amide H whenever residue i moved (even if follower i+1 was unmasked!)
+    updated_followers: list[int] = []
+    if follower_list:
+        f_arr = np.asarray(follower_list, dtype=np.intp)
+        valid_f = (
+            ((system.loc_types[f_arr] & _NTER_FLAG) == 0)
+            & (f_arr > 0)
+            & (system.chain_ids[np.maximum(f_arr - 1, 0)] == system.chain_ids[f_arr])
+            & (system.residue_types[f_arr] != _PRO_TYPE)
+        )
+        if np.any(valid_f):
+            f_cand = f_arr[valid_f]
+            # Update if masked OR if the follower already has finite hydrogens (prevents stale amide H)
+            has_h = np.isfinite(system.hydrogen_coordinates[f_cand]).any(axis=(1, 2))
+            should_upd = system.heavy_mask[f_cand] | system.hydrogen_mask[f_cand] | has_h
+            if np.any(should_upd):
+                f_upd = f_cand[should_upd]
+                n_pos = system.heavy_coordinates[f_upd, _N_SLOT]
+                ca_pos = system.heavy_coordinates[f_upd, _CA_SLOT]
+                c_prev = system.heavy_coordinates[f_upd - 1, _C_SLOT]
+                h_new = _batch_cx2h1(n_pos, ca_pos, c_prev, _D_NH)
+                # Amide H is slot 3 for every non-PRO amino acid
+                system.hydrogen_coordinates[f_upd, 3] = h_new
+                updated_followers = f_upd.tolist()
+
+    if place_oxt:
+        place_oxt_atoms(system, residue_indexes=residue_indexes)
+
+    return sorted(set(active_primary.tolist()) | set(updated_followers) | set(extra_cys_partners))
 
 
 def calculate_num_chiral_centers(system: System) -> int:
-    return sum(
-        len(CHIRAL_CENTERS[RESIDUE_TYPE_DECODER[int(residue_type)]])
-        for residue_type in system.residue_types
+    if len(system) == 0:
+        return 0
+    rt = system.residue_types
+    n_non_gly = int(np.count_nonzero(rt != _GLY_TYPE))
+    n_double = int(
+        np.count_nonzero((rt == RESIDUE_TYPE_ENCODER["ILE"]) | (rt == RESIDUE_TYPE_ENCODER["THR"]))
     )
+    return n_non_gly + n_double
 
 
 def find_incorrect_chiral_centers(
     system: System,
     residue_indexes: Sequence[int] | NDArray | None = None,
 ) -> tuple[list[tuple[int, str]], int]:
-    incorrect_chiral_centers: list[tuple[int, str]] = []
-    num_chiral_centers_with_wrong_chirality = 0
+    """Check CA (L-form), ILE CB (3S), and THR CB (3R) tetrahedral chirality.
+
+    Non-finite (NaN) coordinates and degenerate planar centers (signed volume == 0)
+    are consistently flagged as chirality errors.
+    """
     num_residues = len(system)
-    target_indexes = (
-        range(num_residues)
-        if residue_indexes is None
-        else sorted({int(i) for i in residue_indexes if 0 <= int(i) < num_residues})
+    if num_residues == 0:
+        return [], 0
+
+    target: NDArray[np.intp]
+    if residue_indexes is None:
+        target = np.arange(num_residues, dtype=np.intp)
+    else:
+        target = np.asarray(
+            sorted({int(i) for i in residue_indexes if 0 <= int(i) < num_residues}), dtype=np.intp
+        )
+        if len(target) == 0:
+            return [], 0
+
+    incorrect: list[tuple[int, str]] = []
+    res_types = system.residue_types[target]
+    heavy = system.heavy_coordinates
+
+    # Vectorized CA check for all non-GLY target residues
+    non_gly = target[res_types != _GLY_TYPE]
+    if len(non_gly) > 0:
+        cb = heavy[non_gly, 5]  # CB is slot 5 for all 19 non-GLY residues
+        n = heavy[non_gly, _N_SLOT]
+        c = heavy[non_gly, _C_SLOT]
+        ca = heavy[non_gly, _CA_SLOT]
+        judge = np.einsum("ij,ij->i", cb - ca, np.cross(n - ca, c - ca))
+        bad_ca = (~np.isfinite(judge)) | (judge <= 0.0)
+        for idx in non_gly[bad_ca].tolist():
+            incorrect.append((idx, "CA"))
+
+    # Vectorized CB check for ILE
+    ile_idxs = target[res_types == RESIDUE_TYPE_ENCODER["ILE"]]
+    if len(ile_idxs) > 0:
+        he = HEAVY_ATOM_TYPE_ENCODER["ILE"]
+        p0 = heavy[ile_idxs, he["CG2"]]
+        p1 = heavy[ile_idxs, _CA_SLOT]
+        p2 = heavy[ile_idxs, he["CG1"]]
+        p3 = heavy[ile_idxs, he["CB"]]
+        judge = np.einsum("ij,ij->i", p0 - p3, np.cross(p1 - p3, p2 - p3))
+        bad_cb = (~np.isfinite(judge)) | (judge <= 0.0)
+        for idx in ile_idxs[bad_cb].tolist():
+            incorrect.append((idx, "CB"))
+
+    # Vectorized CB check for THR
+    thr_idxs = target[res_types == RESIDUE_TYPE_ENCODER["THR"]]
+    if len(thr_idxs) > 0:
+        he = HEAVY_ATOM_TYPE_ENCODER["THR"]
+        p0 = heavy[thr_idxs, he["CG2"]]
+        p1 = heavy[thr_idxs, he["OG1"]]
+        p2 = heavy[thr_idxs, _CA_SLOT]
+        p3 = heavy[thr_idxs, he["CB"]]
+        judge = np.einsum("ij,ij->i", p0 - p3, np.cross(p1 - p3, p2 - p3))
+        bad_cb = (~np.isfinite(judge)) | (judge >= 0.0)
+        for idx in thr_idxs[bad_cb].tolist():
+            incorrect.append((idx, "CB"))
+
+    incorrect.sort(key=lambda item: (item[0], item[1]))
+    return incorrect, len(incorrect)
+
+
+def _dihedral_degrees(
+    p0: NDArray[np.float32],
+    p1: NDArray[np.float32],
+    p2: NDArray[np.float32],
+    p3: NDArray[np.float32],
+) -> NDArray[np.float64]:
+    b0 = (p0 - p1).astype(np.float64)
+    b1 = (p2 - p1).astype(np.float64)
+    b2 = (p3 - p2).astype(np.float64)
+    b1_norm = np.linalg.norm(b1, axis=-1, keepdims=True)
+    b1_u = np.divide(b1, b1_norm, out=np.zeros_like(b1), where=b1_norm > _NORM_EPS)
+    v = b0 - np.sum(b0 * b1_u, axis=-1, keepdims=True) * b1_u
+    w = b2 - np.sum(b2 * b1_u, axis=-1, keepdims=True) * b1_u
+    x = np.sum(v * w, axis=-1)
+    y = np.sum(np.cross(b1_u, v) * w, axis=-1)
+    return np.degrees(np.arctan2(y, x))
+
+
+def calculate_num_peptide_bonds(system: System) -> int:
+    n = len(system)
+    if n < 2:
+        return 0
+    linked = (
+        (system.chain_ids[:-1] == system.chain_ids[1:])
+        & ((system.loc_types[:-1] & _CTER_FLAG) == 0)
+        & ((system.loc_types[1:] & _NTER_FLAG) == 0)
     )
+    return int(np.count_nonzero(linked))
 
-    for idx in target_indexes:
-        residue_type = int(system.residue_types[idx])
-        residue_name = RESIDUE_TYPE_DECODER[residue_type]
-        specs = CHIRAL_CENTER_SPECS[residue_name]
-        if not specs:
-            continue
-        heavy_coordinates = system.heavy_coordinates[idx]
-        heavy_enc = HEAVY_ATOM_TYPE_ENCODER[residue_name]
-        for center_name, (a0, a1, a2, a3), op in specs:
-            p0 = heavy_coordinates[heavy_enc[a0]]
-            p1 = heavy_coordinates[heavy_enc[a1]]
-            p2 = heavy_coordinates[heavy_enc[a2]]
-            p3 = heavy_coordinates[heavy_enc[a3]]
-            judge = float(np.dot(p0 - p3, np.cross(p1 - p3, p2 - p3)))
-            if (judge < 0.0) if op == "<" else (judge >= 0.0):
-                num_chiral_centers_with_wrong_chirality += 1
-                incorrect_chiral_centers.append((idx, center_name))
 
-    return incorrect_chiral_centers, num_chiral_centers_with_wrong_chirality
+def find_peptide_geometry_errors(
+    system: System,
+    residue_indexes: Sequence[int] | NDArray | None = None,
+    *,
+    min_cn: float = PEPTIDE_CN_MIN,
+    max_cn: float = PEPTIDE_CN_MAX,
+    cis_omega_deg: float = PEPTIDE_CIS_OMEGA_DEG,
+) -> list[tuple[int, int, str]]:
+    """Detect inter-residue C[i]-N[i+1] length outliers and non-Pro cis peptide bonds."""
+    n = len(system)
+    if n < 2:
+        return []
+
+    linked = (
+        (system.chain_ids[:-1] == system.chain_ids[1:])
+        & ((system.loc_types[:-1] & _CTER_FLAG) == 0)
+        & ((system.loc_types[1:] & _NTER_FLAG) == 0)
+    )
+    if residue_indexes is not None:
+        dirty = {int(i) for i in residue_indexes if 0 <= int(i) < n}
+        if not dirty:
+            return []
+        cand_starts = sorted(
+            {i for i in dirty if i + 1 < n and linked[i]}
+            | {i - 1 for i in dirty if i > 0 and linked[i - 1]}
+        )
+        if not cand_starts:
+            return []
+        prev_idx = np.asarray(cand_starts, dtype=np.intp)
+    else:
+        prev_idx = np.flatnonzero(linked)
+        if len(prev_idx) == 0:
+            return []
+
+    next_idx = prev_idx + 1
+    ca0 = system.heavy_coordinates[prev_idx, _CA_SLOT]
+    c0 = system.heavy_coordinates[prev_idx, _C_SLOT]
+    n1 = system.heavy_coordinates[next_idx, _N_SLOT]
+    ca1 = system.heavy_coordinates[next_idx, _CA_SLOT]
+
+    cn_dist = np.linalg.norm(n1 - c0, axis=-1)
+    omega = _dihedral_degrees(ca0, c0, n1, ca1)
+    next_is_pro = system.residue_types[next_idx] == _PRO_TYPE
+
+    errors: list[tuple[int, int, str]] = []
+    for p_i, n_i, dist, om, is_pro in zip(
+        prev_idx.tolist(),
+        next_idx.tolist(),
+        cn_dist.tolist(),
+        omega.tolist(),
+        next_is_pro.tolist(),
+        strict=True,
+    ):
+        if not np.isfinite(dist) or dist < min_cn or dist > max_cn:
+            errors.append((p_i, n_i, f"cn_length:{dist:.2f}"))
+        elif (not is_pro) and np.isfinite(om) and abs(om) < cis_omega_deg:
+            errors.append((p_i, n_i, f"cis_omega:{om:.1f}"))
+
+    return errors
+
+
+__all__ = [
+    "CHIRAL_CENTERS",
+    "CHIRAL_CENTER_SPECS",
+    "COS5475",
+    "PEPTIDE_CIS_OMEGA_DEG",
+    "PEPTIDE_CN_MAX",
+    "PEPTIDE_CN_MIN",
+    "SIN5475",
+    "calculate_cx2h1",
+    "calculate_cx2h2",
+    "calculate_cx3h1",
+    "calculate_num_chiral_centers",
+    "calculate_num_peptide_bonds",
+    "calculate_u12",
+    "find_incorrect_chiral_centers",
+    "find_peptide_geometry_errors",
+    "place_oxt_atoms",
+    "update_hydrogen_coordinates",
+]

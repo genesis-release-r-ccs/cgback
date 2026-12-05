@@ -1,9 +1,15 @@
+"""Single source of truth for CGBack residue, atom, bond, ring, chirality, and box topology."""
+
+from __future__ import annotations
+
+import math
 from collections import OrderedDict
 from enum import Enum
 from typing import Final
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.spatial import cKDTree
 
 from cgback.system import System
 
@@ -99,7 +105,7 @@ HYDROGEN_ATOM_TYPE_DECODER: list[list[str]] = [
     list(val_dict.keys()) for val_dict in HYDROGEN_ATOM_TYPE_ENCODER.values()
 ]
 
-# Define location bitmask constants to avoid enum overhead
+# Define location bitmask constants
 LOC_TYPE_ENCODER: OrderedDict[str, int] = OrderedDict([
     ("NTER", 0b01),
     ("CTER", 0b10),
@@ -160,11 +166,11 @@ ATOM_NAME_LIST: list[str] = sorted(
     set.union(*(set(names) for names in ATOM_NAME_DICT.values())) - {"OXT", "PAD"}
 )
 ATOM_ENCODER: dict[str, int] = {name: idx for idx, name in enumerate(ATOM_NAME_LIST)}
-ATOM_DECODER: dict[int, str] = {idx: name for idx, name in enumerate(ATOM_NAME_LIST)}
+ATOM_DECODER: dict[int, str] = dict(enumerate(ATOM_NAME_LIST))
 
 RESIDUE_NAME_LIST: list[str] = sorted(ATOM_NAME_DICT.keys())
 RESIDUE_ENCODER: dict[str, int] = {name: idx for idx, name in enumerate(RESIDUE_NAME_LIST)}
-RESIDUE_DECODER: dict[int, str] = {idx: name for idx, name in enumerate(RESIDUE_NAME_LIST)}
+RESIDUE_DECODER: dict[int, str] = dict(enumerate(RESIDUE_NAME_LIST))
 
 CONNECTIVITY_ENCODER: dict[str, int] = {
     "n_terminal": 0,
@@ -179,7 +185,7 @@ CONNECTIVITY_DECODER: dict[int, str] = {
     3: "disconnected",
 }
 
-# Alternative residue and atom names (CHARMM/AMBER/RCSB variants)
+# Alternative residue and atom names (CHARMM/AMBER/GROMACS/RCSB variants)
 ALTERNATIVE_RESIDUE_NAME: OrderedDict[str, str] = OrderedDict([
     ("HSD", "HIS"),
     ("HSE", "HIS"),
@@ -187,18 +193,48 @@ ALTERNATIVE_RESIDUE_NAME: OrderedDict[str, str] = OrderedDict([
     ("HID", "HIS"),
     ("HIE", "HIS"),
     ("HIP", "HIS"),
+    ("HISD", "HIS"),
+    ("HISE", "HIS"),
+    ("HISH", "HIS"),
     ("CYX", "CYS"),
+    ("CYS2", "CYS"),
+    ("CYM", "CYS"),
     ("ASH", "ASP"),
+    ("ASPP", "ASP"),
     ("GLH", "GLU"),
+    ("GLUP", "GLU"),
     ("LYN", "LYS"),
+    ("LSN", "LYS"),
     ("MSE", "MET"),
 ])
+
+# Canonical protonation state tags preserved when aliasing residue names
+PROTONATION_ALIAS_MAP: dict[str, str] = {
+    "HSD": "HID",
+    "HID": "HID",
+    "HISD": "HID",
+    "HSE": "HIE",
+    "HIE": "HIE",
+    "HISE": "HIE",
+    "HSP": "HIP",
+    "HIP": "HIP",
+    "HISH": "HIP",
+    "CYX": "CYX",
+    "CYS2": "CYX",
+    "CYM": "CYM",
+    "ASH": "ASH",
+    "ASPP": "ASH",
+    "GLH": "GLH",
+    "GLUP": "GLH",
+    "LYN": "LYN",
+    "LSN": "LYN",
+}
 
 ALTERNATIVE_HEAVY_ATOM_NAME: OrderedDict[str, OrderedDict[str, str]] = OrderedDict(
     (
         res_name,
         OrderedDict(
-            [("OT1", "O"), ("OT2", "OXT")]
+            [("OT1", "O"), ("OT2", "OXT"), ("OC1", "O"), ("OC2", "OXT")]
             + ([("CD", "CD1")] if res_name == "ILE" else [])
             + ([("SE", "SD")] if res_name == "MET" else [])
         ),
@@ -211,7 +247,7 @@ ALTERNATIVE_HYDROGEN_ATOM_NAME: OrderedDict[str, OrderedDict[str, str]] = Ordere
     ("ARG", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3"), ("HG1", "HG3"), ("HD1", "HD3")])),
     ("ASN", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3")])),
     ("ASP", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3")])),
-    ("CYS", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3")])),
+    ("CYS", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3"), ("HG1", "HG")])),
     ("GLN", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3"), ("HG1", "HG3")])),
     ("GLU", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3"), ("HG1", "HG3")])),
     ("GLY", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HA1", "HA3")])),
@@ -221,13 +257,36 @@ ALTERNATIVE_HYDROGEN_ATOM_NAME: OrderedDict[str, OrderedDict[str, str]] = Ordere
     ("LYS", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3"), ("HG1", "HG3"), ("HD1", "HD3"), ("HE1", "HE3")])),
     ("MET", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3"), ("HG1", "HG3")])),
     ("PHE", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3")])),
-    ("PRO", OrderedDict([("HT1", "H1"), ("HT2", "H2"), ("HB1", "HB3"), ("HG1", "HG3"), ("HD1", "HD3")])),
+    ("PRO", OrderedDict([("HT1", "H1"), ("HT2", "H2"), ("HN1", "H1"), ("HN2", "H2"), ("H3", "H1"), ("HB1", "HB3"), ("HG1", "HG3"), ("HD1", "HD3")])),
     ("SER", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3"), ("HG1", "HG")])),
     ("THR", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3")])),
     ("TRP", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3")])),
     ("TYR", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3"), ("HB1", "HB3")])),
     ("VAL", OrderedDict([("HN", "H"), ("HT1", "H1"), ("HT2", "H2"), ("HT3", "H3")])),
 ])
+
+
+def normalize_hydrogen_atom_name(res_name: str, raw_name: str) -> str:
+    """Normalize PDB v2.3 digit-prefixed, deuterium, CHARMM, and AMBER hydrogen names."""
+    name = raw_name.strip().upper()
+    if not name:
+        return name
+
+    # Convert deuterium prefix (e.g. D -> H, DA -> HA, 1DB -> HB1)
+    if len(name) >= 2 and name[0].isdigit() and name[1] in ("H", "D"):
+        # Rotate leading digit to trailing position: 1HB -> HB1, 1HD1 -> HD11, 2H -> H2
+        core = "H" + name[2:] if name[1] == "D" else name[1:]
+        name = core + name[0]
+    elif name[0] == "D":
+        candidate = "H" + name[1:]
+        if (
+            candidate in HYDROGEN_ATOM_TYPE_ENCODER[res_name]
+            or candidate in ALTERNATIVE_HYDROGEN_ATOM_NAME[res_name]
+        ):
+            name = candidate
+
+    return ALTERNATIVE_HYDROGEN_ATOM_NAME[res_name].get(name, name)
+
 
 # Covalent bond tables (heavy-heavy and heavy-hydrogen)
 RESIDUE_HEAVY_HEAVY_BOND_NAMES: dict[str, list[list[str]]] = {
@@ -466,6 +525,83 @@ RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES = RESIDUE_HEAVY_HEAVY_BOND_INDEXES
 RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_NAMES = RESIDUE_HEAVY_HYDROGEN_BOND_NAMES
 RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES = RESIDUE_HEAVY_HYDROGEN_BOND_INDEXES
 
+
+def _build_intra_bonded_masks() -> tuple[NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_]]:
+    """Build 1-2 & 1-3 intra-residue bonded exclusion masks (graph distance <= 2)."""
+    n_res = len(RESIDUE_TYPE_DECODER)
+    total = NUM_HEAVY_SLOTS + NUM_HYDROGEN_SLOTS
+    hh = np.zeros((n_res, NUM_HEAVY_SLOTS, NUM_HEAVY_SLOTS), dtype=bool)
+    hy = np.zeros((n_res, NUM_HEAVY_SLOTS, NUM_HYDROGEN_SLOTS), dtype=bool)
+    yy = np.zeros((n_res, NUM_HYDROGEN_SLOTS, NUM_HYDROGEN_SLOTS), dtype=bool)
+
+    for r_idx, res_name in enumerate(RESIDUE_TYPE_DECODER):
+        adj = np.zeros((total, total), dtype=bool)
+        np.fill_diagonal(adj, True)
+        for a, b in RESIDUE_HEAVY_HEAVY_BOND_INDEXES[res_name]:
+            adj[a, b] = True
+            adj[b, a] = True
+        for h_slot, y_slot in RESIDUE_HEAVY_HYDROGEN_BOND_INDEXES[res_name]:
+            yi = NUM_HEAVY_SLOTS + y_slot
+            adj[h_slot, yi] = True
+            adj[yi, h_slot] = True
+        # Distance <= 2 (self, 1-2, 1-3)
+        dist2 = adj | (adj.astype(np.int32) @ adj.astype(np.int32) > 0)
+        hh[r_idx] = dist2[:NUM_HEAVY_SLOTS, :NUM_HEAVY_SLOTS]
+        hy[r_idx] = dist2[:NUM_HEAVY_SLOTS, NUM_HEAVY_SLOTS:]
+        yy[r_idx] = dist2[NUM_HEAVY_SLOTS:, NUM_HEAVY_SLOTS:]
+
+    return hh, hy, yy
+
+
+INTRA_BONDED_HH, INTRA_BONDED_HY, INTRA_BONDED_YY = _build_intra_bonded_masks()
+
+
+def _build_cross_peptide_masks() -> tuple[
+    NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_]
+]:
+    """Exact 1-2 and 1-3 cross-peptide exclusion masks for prev residue i -> next residue i+1.
+
+    Returns masks indexed by next residue type (for PRO CD / non-PRO H differences):
+    - ``CROSS_PEPTIDE_HH[next_res_type]``: shape (15, 15), True where (prev_heavy, next_heavy) is 1-2 or 1-3
+    - ``CROSS_PEPTIDE_HY[next_res_type]``: shape (15, 16), True where (prev_heavy, next_H) is 1-2 or 1-3
+    """
+    n_res = len(RESIDUE_TYPE_DECODER)
+    hh = np.zeros((n_res, NUM_HEAVY_SLOTS, NUM_HEAVY_SLOTS), dtype=bool)
+    hy = np.zeros((n_res, NUM_HEAVY_SLOTS, NUM_HYDROGEN_SLOTS), dtype=bool)
+    yh = np.zeros((n_res, NUM_HYDROGEN_SLOTS, NUM_HEAVY_SLOTS), dtype=bool)
+    yy = np.zeros((n_res, NUM_HYDROGEN_SLOTS, NUM_HYDROGEN_SLOTS), dtype=bool)
+
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    o = BACKBONE_ATOM_TYPE_ENCODER["O"]
+    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
+    pro_cd = HEAVY_ATOM_TYPE_ENCODER["PRO"]["CD"]
+
+    for next_idx, next_name in enumerate(RESIDUE_TYPE_DECODER):
+        # 1-2: C[i] - N[i+1]
+        hh[next_idx, c, n_slot] = True
+        # 1-3: CA[i]-N[i+1], O[i]-N[i+1], C[i]-CA[i+1]
+        hh[next_idx, ca, n_slot] = True
+        hh[next_idx, o, n_slot] = True
+        hh[next_idx, c, ca] = True
+        if next_name == "PRO":
+            # 1-3: C[i] - CD[PRO i+1]
+            hh[next_idx, c, pro_cd] = True
+        else:
+            # 1-3: C[i] - H[i+1]
+            h_slot = HYDROGEN_ATOM_TYPE_ENCODER[next_name]["H"]
+            hy[next_idx, c, h_slot] = True
+
+    return hh, hy, yh, yy
+
+
+(
+    CROSS_PEPTIDE_HH,
+    CROSS_PEPTIDE_HY,
+    CROSS_PEPTIDE_YH,
+    CROSS_PEPTIDE_YY,
+) = _build_cross_peptide_masks()
+
 # Aromatic and proline rings in explicit cyclic polygon vertex order (NO sorted())
 RESIDUE_RING_ATOM_NAMES: dict[str, list[list[str]]] = {
     "HIS": [["CG", "ND1", "CE1", "NE2", "CD2"]],
@@ -522,7 +658,7 @@ CHIRAL_CENTER_SPECS: dict[str, tuple[tuple[str, tuple[str, str, str, str], str],
     for res_name in RESIDUE_TYPE_DECODER
 }
 
-# Backbone hydrogen slot counts (for adjacent-residue clash masking)
+# Backbone hydrogen slot counts (kept for legacy callers/tests)
 BACKBONE_HYDROGEN_COUNT: dict[str, int] = {
     res_name: 6 if res_name == "GLY" else 3 if res_name == "PRO" else 5
     for res_name in RESIDUE_TYPE_DECODER
@@ -534,6 +670,29 @@ ELEMENT_XH_BOND_LENGTHS: dict[str, float] = {
     "N": 1.01,
     "O": 0.96,
     "S": 1.34,
+}
+
+# Standard Bondi van der Waals radii (Angstroms) for steric obstacle calculations
+ELEMENT_VDW_RADII: dict[str, float] = {
+    "H": 1.20,
+    "C": 1.70,
+    "N": 1.55,
+    "O": 1.52,
+    "F": 1.47,
+    "P": 1.80,
+    "S": 1.80,
+    "CL": 1.75,
+    "BR": 1.85,
+    "I": 1.98,
+    "SE": 1.90,
+    "NA": 2.27,
+    "MG": 1.73,
+    "K": 2.75,
+    "CA": 2.31,
+    "FE": 1.94,
+    "ZN": 1.39,
+    "CU": 1.40,
+    "MN": 1.97,
 }
 
 # Per-atom-slot element symbols
@@ -553,13 +712,130 @@ HEAVY_ATOM_ELEMENT_DICT: dict[str, dict[str, str]] = {
 }
 
 HYDROGEN_ATOM_ELEMENT_DICT: dict[str, dict[str, str]] = {
-    res_name: {atom_name: "H" for atom_name in atom_names}
+    res_name: dict.fromkeys(atom_names, "H")
     for res_name, atom_names in HYDROGEN_ATOM_TYPE_ENCODER.items()
 }
 
 
-def detect_disulfide_bonds(
-    system: System,
+def cell_params_to_box_vectors(
+    a: float,
+    b: float,
+    c: float,
+    alpha_deg: float = 90.0,
+    beta_deg: float = 90.0,
+    gamma_deg: float = 90.0,
+) -> NDArray[np.float64] | None:
+    """Convert crystallographic cell parameters (Å, degrees) to (3, 3) Cartesian box vectors (Å)."""
+    if not all(np.isfinite([a, b, c, alpha_deg, beta_deg, gamma_deg])):
+        return None
+    if a <= 0.0 or b <= 0.0 or c <= 0.0:
+        return None
+    if not (0.0 < alpha_deg < 180.0 and 0.0 < beta_deg < 180.0 and 0.0 < gamma_deg < 180.0):
+        return None
+
+    alpha = math.radians(alpha_deg)
+    beta = math.radians(beta_deg)
+    gamma = math.radians(gamma_deg)
+
+    cos_a = math.cos(alpha)
+    cos_b = math.cos(beta)
+    cos_g = math.cos(gamma)
+    sin_g = math.sin(gamma)
+    if abs(sin_g) < 1e-12:
+        return None
+
+    # Snap orthogonal cosines cleanly to 0
+    if abs(alpha_deg - 90.0) < 1e-6:
+        cos_a = 0.0
+    if abs(beta_deg - 90.0) < 1e-6:
+        cos_b = 0.0
+    if abs(gamma_deg - 90.0) < 1e-6:
+        cos_g = 0.0
+        sin_g = 1.0
+
+    ax, ay, az = a, 0.0, 0.0
+    bx, by, bz = b * cos_g, b * sin_g, 0.0
+    cx = c * cos_b
+    cy = c * (cos_a - cos_b * cos_g) / sin_g
+    cz_sq = c * c - cx * cx - cy * cy
+    if cz_sq <= 0.0:
+        return None
+    cz = math.sqrt(cz_sq)
+    return np.array([[ax, ay, az], [bx, by, bz], [cx, cy, cz]], dtype=np.float64)
+
+
+def box_vectors_to_cell_params(
+    vectors: NDArray[np.floating],
+) -> tuple[float, float, float, float, float, float] | None:
+    """Convert (3, 3) Cartesian box vectors (Å) to (a, b, c, alpha, beta, gamma) in (Å, deg)."""
+    v = np.asarray(vectors, dtype=np.float64)
+    if v.shape != (3, 3) or not np.isfinite(v).all():
+        return None
+    a = float(np.linalg.norm(v[0]))
+    b = float(np.linalg.norm(v[1]))
+    c = float(np.linalg.norm(v[2]))
+    if a <= 0.0 or b <= 0.0 or c <= 0.0:
+        return None
+    alpha = math.degrees(math.acos(float(np.clip(np.dot(v[1], v[2]) / (b * c), -1.0, 1.0))))
+    beta = math.degrees(math.acos(float(np.clip(np.dot(v[0], v[2]) / (a * c), -1.0, 1.0))))
+    gamma = math.degrees(math.acos(float(np.clip(np.dot(v[0], v[1]) / (a * b), -1.0, 1.0))))
+    return a, b, c, alpha, beta, gamma
+
+
+def parse_cryst1_params(cryst1: str) -> tuple[float, float, float, float, float, float, str, int] | None:
+    """Parse a PDB CRYST1 record into (a, b, c, alpha, beta, gamma, space_group, z_val)."""
+    if not cryst1 or not cryst1.startswith("CRYST1"):
+        return None
+    padded = cryst1.rstrip("\r\n").ljust(70)
+    try:
+        a = float(padded[6:15])
+        b = float(padded[15:24])
+        c = float(padded[24:33])
+        alpha = float(padded[33:40])
+        beta = float(padded[40:47])
+        gamma = float(padded[47:54])
+    except ValueError:
+        return None
+    sg = padded[55:66].strip() or "P 1"
+    z_str = padded[66:70].strip()
+    try:
+        z_val = int(z_str) if z_str else 1
+    except ValueError:
+        z_val = 1
+    return a, b, c, alpha, beta, gamma, sg, z_val
+
+
+def parse_cryst1_box(cryst1: str | None) -> NDArray[np.float64] | None:
+    """Parse a PDB CRYST1 line into (3, 3) Cartesian box vectors in Angstroms."""
+    if not cryst1:
+        return None
+    params = parse_cryst1_params(cryst1)
+    if params is None:
+        return None
+    a, b, c, alpha, beta, gamma, _, _ = params
+    return cell_params_to_box_vectors(a, b, c, alpha, beta, gamma)
+
+
+def format_cryst1_from_cell(
+    a: float,
+    b: float,
+    c: float,
+    alpha: float = 90.0,
+    beta: float = 90.0,
+    gamma: float = 90.0,
+    space_group: str = "P 1",
+    z_value: int = 1,
+) -> str:
+    """Format a standard 70-character PDB CRYST1 record from cell parameters."""
+    sg = (space_group.strip() or "P 1")[:11]
+    return (
+        f"CRYST1{a:9.3f}{b:9.3f}{c:9.3f}{alpha:7.2f}{beta:7.2f}{gamma:7.2f} {sg:<11}{z_value:4d}"
+    )
+
+
+def detect_disulfide_bonds_from_arrays(
+    residue_types: NDArray[np.uint8],
+    heavy_coordinates: NDArray[np.float32],
     max_distance: float = 2.5,
     min_distance: float = 1.5,
 ) -> list[tuple[int, int]]:
@@ -569,33 +845,34 @@ def detect_disulfide_bonds(
 
     cys_type = RESIDUE_TYPE_ENCODER["CYS"]
     sg_slot = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
-    cys_indices = np.flatnonzero(system.residue_types == cys_type)
+    cys_indices = np.flatnonzero(residue_types == cys_type)
     if len(cys_indices) < 2:
         return []
 
-    sg_coords = system.heavy_coordinates[cys_indices, sg_slot, :]
+    sg_coords = heavy_coordinates[cys_indices, sg_slot, :]
     valid_mask = np.isfinite(sg_coords).all(axis=1)
     valid_cys_indices = cys_indices[valid_mask]
     if len(valid_cys_indices) < 2:
         return []
 
     valid_sg_coords = sg_coords[valid_mask]
-    from scipy.spatial import KDTree
-
-    tree = KDTree(valid_sg_coords)
-    raw_pairs = tree.query_pairs(r=max_distance)
-    if not raw_pairs:
+    tree = cKDTree(valid_sg_coords)
+    raw_pairs = tree.query_pairs(r=max_distance, output_type="ndarray")
+    if len(raw_pairs) == 0:
         return []
 
+    diffs = valid_sg_coords[raw_pairs[:, 0]] - valid_sg_coords[raw_pairs[:, 1]]
+    dists = np.linalg.norm(diffs, axis=-1)
+
     candidates: list[tuple[float, int, int]] = []
-    for a, b in raw_pairs:
-        dist = float(np.linalg.norm(valid_sg_coords[a] - valid_sg_coords[b]))
-        if min_distance <= dist <= max_distance:
+    for (a, b), dist in zip(raw_pairs, dists, strict=True):
+        dist_f = float(dist)
+        if min_distance <= dist_f <= max_distance:
             res_i = int(valid_cys_indices[a])
             res_j = int(valid_cys_indices[b])
             if res_i > res_j:
                 res_i, res_j = res_j, res_i
-            candidates.append((dist, res_i, res_j))
+            candidates.append((dist_f, res_i, res_j))
 
     if not candidates:
         return []
@@ -612,6 +889,20 @@ def detect_disulfide_bonds(
 
     bonds.sort()
     return bonds
+
+
+def detect_disulfide_bonds(
+    system: System,
+    max_distance: float = 2.5,
+    min_distance: float = 1.5,
+) -> list[tuple[int, int]]:
+    """Detect unique disulfide bonds (CYS SG-SG pairs within [min_distance, max_distance] Å)."""
+    return detect_disulfide_bonds_from_arrays(
+        system.residue_types,
+        system.heavy_coordinates,
+        max_distance=max_distance,
+        min_distance=min_distance,
+    )
 
 
 def detect_disulfide_residues(

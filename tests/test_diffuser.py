@@ -236,39 +236,64 @@ def test_diffuser_hoisted_hu_projection_equivalence(sample_diffuser, sample_grap
         assert torch.allclose(hoisted, naive, atol=1e-6)
 
 
-def test_diffuser_verbose_false_does_not_create_progress(
-    monkeypatch, sample_diffuser, sample_graph
+def test_diffuser_has_no_rich_and_supports_callbacks_generator_sdedit_guidance(
+    sample_diffuser, sample_graph
 ):
-    def fail_progress(*args, **kwargs):
-        raise AssertionError("Progress should not be instantiated when verbose=False")
+    assert not hasattr(diffuser_mod, "Progress")
 
-    monkeypatch.setattr(diffuser_mod, "Progress", fail_progress)
-    sampled = sample_diffuser.sample(sample_graph, verbose=False)
-    assert sampled.xw.shape == sample_graph.xw.shape
+    steps_seen: list[tuple[int, int]] = []
+    gen1 = torch.Generator().manual_seed(123)
+    gen2 = torch.Generator().manual_seed(123)
 
-    calls = []
+    # Local generator must produce deterministic samples without perturbing global RNG
+    torch.manual_seed(999)
+    global_before = torch.get_rng_state()
+    s1 = sample_diffuser.sample(
+        sample_graph,
+        generator=gen1,
+        progress_callback=lambda cur, tot: steps_seen.append((cur, tot)),
+    )
+    assert torch.equal(torch.get_rng_state(), global_before)
+    assert steps_seen == [(i, sample_diffuser.num_timesteps) for i in range(1, sample_diffuser.num_timesteps + 1)]
 
-    class DummyProgress:
-        def __init__(self, *args, **kwargs):
-            calls.append(("init", kwargs))
+    s2 = sample_diffuser.sample(sample_graph, generator=gen2)
+    assert torch.equal(s1.xw, s2.xw)
 
-        def __enter__(self):
-            return self
+    # SDEdit warm start runs exactly start_timestep reverse steps
+    sdedit_steps: list[tuple[int, int]] = []
+    s3 = sample_diffuser.sample(
+        sample_graph,
+        start_timestep=4,
+        generator=torch.Generator().manual_seed(7),
+        progress_callback=lambda cur, tot: sdedit_steps.append((cur, tot)),
+    )
+    assert sdedit_steps == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    assert torch.isfinite(s3.xw).all()
 
-        def __exit__(self, exc_type, exc, tb):
-            return False
+    s_bf16 = sample_diffuser.sample(
+        sample_graph,
+        generator=torch.Generator().manual_seed(123),
+        precision="bf16",
+    )
+    assert s_bf16.xw.shape == sample_graph.xw.shape
+    assert torch.isfinite(s_bf16.xw).all()
 
-        def add_task(self, description, total):
-            calls.append(("add_task", description, total))
-            return 0
+    # Guidance callback is called at every reverse step and can nudge masked atoms
+    guided_steps: list[int] = []
 
-        def update(self, task_id, advance=1):
-            calls.append(("update", task_id, advance))
+    def _guide(x0_hat, xw_next, step, mask):
+        guided_steps.append(step)
+        return xw_next + 0.01 * mask
 
-    monkeypatch.setattr(diffuser_mod, "Progress", DummyProgress)
-    sample_diffuser.sample(sample_graph, verbose=True, bar_description="CustomDesc")
-    assert ("add_task", "CustomDesc", sample_diffuser.num_timesteps) in calls
-    assert sum(1 for c in calls if c[0] == "update") == sample_diffuser.num_timesteps
+    s_guided = sample_diffuser.sample(
+        sample_graph,
+        generator=torch.Generator().manual_seed(123),
+        guidance_fn=_guide,
+    )
+    assert guided_steps == list(range(sample_diffuser.num_timesteps, 0, -1))
+    assert not torch.equal(s_guided.xw, s1.xw)
+    context_mask = sample_graph.mask.squeeze(-1) == 0
+    assert torch.equal(s_guided.xw[context_mask], sample_graph.xw[context_mask])
 
 
 def test_invalid_scheduler_type():

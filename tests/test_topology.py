@@ -32,7 +32,7 @@ def test_encoders_and_slot_constants():
     assert NUM_HYDROGEN_SLOTS == 16
     assert len(RESIDUE_TYPE_ENCODER) == 20
     assert list(RESIDUE_TYPE_ENCODER.values()) == list(range(20))
-    assert RESIDUE_TYPE_DECODER == sorted(RESIDUE_TYPE_DECODER)
+    assert sorted(RESIDUE_TYPE_DECODER) == RESIDUE_TYPE_DECODER
     assert dict(BACKBONE_ATOM_TYPE_ENCODER) == {"N": 0, "CA": 1, "C": 2, "O": 3, "OXT": 4}
     assert len(ATOM_ENCODER) == 36
     assert len(RESIDUE_ENCODER) == 20
@@ -43,10 +43,10 @@ def test_element_xh_bond_lengths_and_element_tables():
     assert ELEMENT_XH_BOND_LENGTHS == {"C": 1.09, "N": 1.01, "O": 0.96, "S": 1.34}
     assert len(HEAVY_ATOM_ELEMENTS) == 20
     assert len(HYDROGEN_ATOM_ELEMENTS) == 20
-    for r_idx, (names, elems) in enumerate(zip(HEAVY_ATOM_TYPE_DECODER, HEAVY_ATOM_ELEMENTS)):
+    for r_idx, (names, elems) in enumerate(zip(HEAVY_ATOM_TYPE_DECODER, HEAVY_ATOM_ELEMENTS, strict=True)):
         assert len(names) == len(elems)
-        assert all(elem == name[0] for name, elem in zip(names, elems)), RESIDUE_TYPE_DECODER[r_idx]
-    for names, elems in zip(HYDROGEN_ATOM_TYPE_DECODER, HYDROGEN_ATOM_ELEMENTS):
+        assert all(elem == name[0] for name, elem in zip(names, elems, strict=True)), RESIDUE_TYPE_DECODER[r_idx]
+    for names, elems in zip(HYDROGEN_ATOM_TYPE_DECODER, HYDROGEN_ATOM_ELEMENTS, strict=True):
         assert len(names) == len(elems)
         assert all(elem == "H" for elem in elems)
 

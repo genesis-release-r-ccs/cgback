@@ -1,6 +1,9 @@
 import importlib.metadata as metadata
+import json
 import logging
 import pickle
+import random
+import subprocess
 import sys
 from pathlib import Path
 
@@ -8,25 +11,37 @@ import numpy as np
 import pytest
 import torch
 
+import cgback
 from cgback import (
+    BackmapConfig,
     Backmapper,
+    BackmapReport,
     CGBackError,
     CheckpointLoadError,
     CheckpointNotFoundError,
     ConfigurationError,
+    CustomModelConfig,
     DeviceError,
     EnergyMinimizationError,
     InputFileError,
     InputFormatError,
+    MinimizationConfig,
     MinimizationError,
     ModelLoadError,
     OutputFormatError,
+    QualityReport,
+    RefinementConfig,
+    RefinementError,
     System,
     UnsupportedFormatError,
     __version__,
     backmap,
+    backmap_trajectory,
+    check_quality,
     load,
+    load_models,
     write,
+    write_models,
 )
 from cgback.backmapper_app import _build_parser, main
 
@@ -35,6 +50,10 @@ DATA_DIR = Path(__file__).parent / "data"
 
 def test_public_exports_and_exception_hierarchy():
     assert isinstance(__version__, str)
+    assert callable(backmap_trajectory)
+    assert callable(load_models)
+    assert callable(write_models)
+    assert callable(check_quality)
     assert issubclass(ConfigurationError, (CGBackError, ValueError))
     assert issubclass(UnsupportedFormatError, (CGBackError, ValueError))
     assert issubclass(InputFormatError, UnsupportedFormatError)
@@ -46,6 +65,32 @@ def test_public_exports_and_exception_hierarchy():
     assert issubclass(DeviceError, ModelLoadError)
     assert issubclass(EnergyMinimizationError, CGBackError)
     assert MinimizationError is EnergyMinimizationError
+    assert issubclass(RefinementError, CGBackError)
+
+
+def test_system_convenience_constructors_properties_and_strings():
+    ca = np.array([[0.0, 0.0, 0.0], [3.8, 0.0, 0.0], [7.6, 0.0, 0.0]], dtype=np.float32)
+    sys_ca = System.from_ca_coords(ca, "AGS", chain_ids=[0, 0, 0])
+    assert len(sys_ca) == 3
+    assert sys_ca.sequence == "AGS"
+    assert sys_ca.sequences == ["AGS"]
+    assert sys_ca.num_chains == 1
+    assert sys_ca.num_atoms == 3
+    assert "System(residues=3, chains=1" in repr(sys_ca)
+    assert "ATOM" in sys_ca.to_pdb_string()
+    assert "data_cgback" in sys_ca.to_cif_string()
+
+    # Shape validation in __post_init__
+    with pytest.raises(ValueError, match="heavy_coordinates"):
+        System(
+            chain_ids=np.zeros(2, dtype=np.uint32),
+            residue_types=np.zeros(2, dtype=np.uint8),
+            loc_types=np.zeros(2, dtype=np.uint8),
+            heavy_coordinates=np.zeros((3, 15, 3), dtype=np.float32),
+            hydrogen_coordinates=np.zeros((2, 16, 3), dtype=np.float32),
+            heavy_mask=np.zeros(2, dtype=bool),
+            hydrogen_mask=np.zeros(2, dtype=bool),
+        )
 
 
 def test_load_write_backmap_validation_and_inplace(tmp_path):
@@ -63,7 +108,7 @@ def test_load_write_backmap_validation_and_inplace(tmp_path):
     with pytest.raises(OutputFormatError):
         write(sys_2lcn, tmp_path / "bad.xyz")
     with pytest.raises(OutputFormatError):
-        backmap(sys_2lcn, tmp_path / "bad.xyz", model="S", fix_structure_model="S")
+        backmap(sys_2lcn, tmp_path / "bad.xyz", model="S")
 
     empty_sys = System(
         chain_ids=np.empty(0, dtype=np.uint32),
@@ -75,18 +120,21 @@ def test_load_write_backmap_validation_and_inplace(tmp_path):
         hydrogen_mask=np.empty(0, dtype=bool),
     )
     with pytest.raises(ConfigurationError, match="no residues"):
-        backmap(empty_sys, model="S", fix_structure_model="S")
+        backmap(empty_sys, model="S")
     with pytest.raises(TypeError):
-        backmap(12345, model="S", fix_structure_model="S")  # type: ignore[arg-type]
+        backmap(12345, model="S")  # type: ignore[arg-type]
 
     # inplace=False preserves caller's System; inplace=True mutates it
     orig_heavy = sys_2lcn.heavy_coordinates.copy()
-    out_new = backmap(sys_2lcn, model="S", fix_structure_model="S", inplace=False)
+    out_new = backmap(sys_2lcn, model="S", inplace=False)
     assert out_new is not sys_2lcn
     assert np.array_equal(sys_2lcn.heavy_coordinates, orig_heavy, equal_nan=True)
     assert np.isfinite(out_new.heavy_coordinates[:, :4]).all()
+    q = out_new.check_quality()
+    assert isinstance(q, QualityReport)
+    assert q.is_clean
 
-    out_in = backmap(sys_2lcn, model="S", fix_structure_model="S", inplace=True)
+    out_in = backmap(sys_2lcn, model="S", inplace=True)
     assert out_in is sys_2lcn
     assert np.isfinite(sys_2lcn.heavy_coordinates[:, :4]).all()
 
@@ -94,63 +142,74 @@ def test_load_write_backmap_validation_and_inplace(tmp_path):
     assert written == tmp_path / "written.pdb" and written.is_file()
 
 
-def test_reusable_backmapper_engine_eval_no_checkpoint_and_logger_leak(monkeypatch):
-    engine = Backmapper(model="S", fix_structure_model="S", device="cpu", seed=42)
+def test_reusable_backmapper_lazy_loading_library_safe_logging_and_no_global_rng_mutation(monkeypatch):
+    # Library logging uses NullHandler only — never attaches StreamHandler to cgback loggers
+    pkg_logger = logging.getLogger("cgback")
+    assert any(isinstance(h, logging.NullHandler) for h in pkg_logger.handlers)
+
+    # Lazy loading: weights are NOT loaded at __init__ time
+    engine = Backmapper(model="S", device="cpu", seed=42)
+    assert engine.model is None
+
+    # First call loads weights once in eval() mode and does not perturb global RNGs
+    random.seed(777)
+    np.random.seed(777)
+    torch.manual_seed(777)
+    py_before = random.getstate()
+    np_before = np.random.get_state()[1].copy()
+    torch_before = torch.get_rng_state()
+
+    res_a, rep_a = engine.backmap_with_report(load(DATA_DIR / "cg_2lcn.pdb"))
+    assert isinstance(rep_a, BackmapReport)
+    assert rep_a.quality.is_clean
     assert engine.model is not None
     assert engine.model.training is False
     assert not hasattr(engine, "checkpoint")
+    assert random.getstate() == py_before
+    assert np.array_equal(np.random.get_state()[1], np_before)
+    assert torch.equal(torch.get_rng_state(), torch_before)
 
-    # Ensure second Backmapper does not leak duplicate _cgback_managed handlers
-    default_logger = logging.getLogger("cgback.backmapper")
-    managed_before = [h for h in default_logger.handlers if getattr(h, "_cgback_managed", False)]
-    engine2 = Backmapper(model="S", fix_structure_model="S", device="cpu", seed=42)
-    managed_after = [h for h in default_logger.handlers if getattr(h, "_cgback_managed", False)]
-    assert len(managed_before) == 1
-    assert len(managed_after) == 1
-    assert engine2.model is not None
-
-    # Custom logger untouched
-    custom_logger = logging.getLogger("cgback.test.custom_api")
-    custom_handlers_before = list(custom_logger.handlers)
-    _ = Backmapper(model="S", fix_structure_model="S", device="cpu", logger=custom_logger)
-    assert custom_logger.handlers == custom_handlers_before
-
-    # Multiple structures without reloading weights
+    # Subsequent calls reuse loaded weights without calling load_diffuser_model again
     monkeypatch.setattr(
-        engine,
-        "_build_and_load_model",
+        cgback.backmapper,
+        "load_diffuser_model",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not reload weights")),
     )
-    res_a = engine.backmap(load(DATA_DIR / "cg_2lcn.pdb"))
     res_b = engine.backmap(load(DATA_DIR / "cg_partial.pdb"))
     assert len(res_a) == 19 and np.isfinite(res_a.heavy_coordinates[:, :4]).all()
     assert len(res_b) == 3 and np.isfinite(res_b.heavy_coordinates[:, :4]).all()
 
+    # Completely skipping sampling + refinement never loads weights at all
+    skip_engine = Backmapper(
+        config=BackmapConfig(
+            model="S",
+            device="cpu",
+            skip_sampling=True,
+            refinement=RefinementConfig(enabled=False),
+        )
+    )
+    skip_out = skip_engine.backmap(load(DATA_DIR / "aa_2lcn.pdb"))
+    assert skip_engine.model is None
+    assert len(skip_out) == 19
 
-def test_backmapper_rng_determinism_and_setup_logger_closed_stream_recovery():
-    import contextlib
-    import io
 
-    # 1. Closed-stream recovery: bind _cgback_managed handler to a stream, close it, then re-init
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        _ = Backmapper(model="S", fix_structure_model="S", device="cpu", seed=42)
-    buf.close()
-    reused = Backmapper(model="S", fix_structure_model="S", device="cpu", seed=42)
-    assert reused.model is not None
-
-    # 2. RNG determinism: Backmapper(seed=42).backmap(...) matches cgback.backmap(..., seed=42),
-    #    and model loading (_fork_rng_context) does not perturb caller RNG stream
+def test_backmapper_local_rng_determinism_and_fix_model_inheritance():
     sys_2lcn = load(DATA_DIR / "cg_2lcn.pdb")
+
+    # Local seed determinism across calls and between Backmapper() and cgback.backmap()
+    reused = Backmapper(model="S", device="cpu", seed=42)
     res_engine_1 = reused.backmap(sys_2lcn, seed=42)
     res_engine_2 = reused.backmap(sys_2lcn, seed=42)
-    res_fn = backmap(sys_2lcn, model="S", fix_structure_model="S", device="cpu", seed=42)
+    res_fn = backmap(sys_2lcn, model="S", device="cpu", seed=42)
     assert np.allclose(res_engine_1.heavy_coordinates, res_fn.heavy_coordinates, equal_nan=True)
     assert np.allclose(res_engine_1.heavy_coordinates, res_engine_2.heavy_coordinates, equal_nan=True)
+    # Default refinement.model=None inherits primary model="S" (no separate _fix_model loaded)
+    assert reused._fix_model is None
 
-    # Also check when fix_structure_model != model_name (separate _fix_model load preserves RNG)
-    eng_diff_1 = Backmapper(model="S", fix_structure_model="M", device="cpu", seed=42)
-    eng_diff_2 = Backmapper(model="S", fix_structure_model="M", device="cpu", seed=42)
+    # Separate refinement.model="M" preserves determinism and caches cleanly
+    cfg_diff = BackmapConfig(model="S", device="cpu", seed=42, refinement=RefinementConfig(model="M"))
+    eng_diff_1 = Backmapper(config=cfg_diff)
+    eng_diff_2 = Backmapper(config=cfg_diff)
     out1 = eng_diff_1.backmap(sys_2lcn, seed=42)
     out2 = eng_diff_2.backmap(sys_2lcn, seed=42)
     out1_repeat = eng_diff_1.backmap(sys_2lcn, seed=42)
@@ -159,28 +218,31 @@ def test_backmapper_rng_determinism_and_setup_logger_closed_stream_recovery():
 
 
 def test_custom_model_validation_weights_only_and_legacy_fallback(monkeypatch, tmp_path, caplog):
-    with pytest.raises(ConfigurationError, match="Model 'C' requires"):
-        Backmapper(model="C")
+    with pytest.raises(ConfigurationError, match="CustomModelConfig"):
+        BackmapConfig(model="C")
 
-    with pytest.raises(ConfigurationError, match="custom_model_num_layers"):
-        Backmapper(
-            model="C",
-            custom_model_checkpoint_path=tmp_path / "fake.pt",
-            custom_model_num_timesteps=10,
-            custom_model_num_layers=0,
-            custom_model_dim_hidden=64,
-            custom_model_cutoff=8.0,
+    with pytest.raises(ConfigurationError, match="num_layers"):
+        CustomModelConfig(
+            checkpoint_path=tmp_path / "fake.pt",
+            num_timesteps=10,
+            num_layers=0,
+            dim_hidden=64,
+            cutoff=8.0,
         )
 
     with pytest.raises(CheckpointNotFoundError):
-        Backmapper(
+        eng_missing = Backmapper(
             model="C",
-            custom_model_checkpoint_path=tmp_path / "does_not_exist.pt",
-            custom_model_num_timesteps=10,
-            custom_model_num_layers=2,
-            custom_model_dim_hidden=64,
-            custom_model_cutoff=8.0,
+            device="cpu",
+            custom_model=CustomModelConfig(
+                checkpoint_path=tmp_path / "does_not_exist.pt",
+                num_timesteps=10,
+                num_layers=2,
+                dim_hidden=64,
+                cutoff=8.0,
+            ),
         )
+        eng_missing.backmap(load(DATA_DIR / "cg_2lcn.pdb"))
 
     # Builtin S/M/L strictly uses weights_only=True
     seen_weights_only = []
@@ -191,12 +253,12 @@ def test_custom_model_validation_weights_only_and_legacy_fallback(monkeypatch, t
         return orig_torch_load(path, *args, **kwargs)
 
     monkeypatch.setattr(torch, "load", spy_load)
-    _ = Backmapper(model="S", device="cpu")
+    base_s = Backmapper(model="S", device="cpu")
+    base_s._ensure_primary_model()
     assert seen_weights_only == [True]
+    assert base_s.model is not None
 
     # Custom model -m C: simulate UnpicklingError on weights_only=True -> fallback to weights_only=False
-    base_s = Backmapper(model="S", device="cpu")
-    assert base_s.model is not None
     prefixed_sd = {f"module.{k}": v.clone() for k, v in base_s.model.state_dict().items()}
     custom_ckpt = tmp_path / "custom.pt"
     torch.save({"model": {"state_dict": prefixed_sd}}, custom_ckpt)
@@ -215,36 +277,54 @@ def test_custom_model_validation_weights_only_and_legacy_fallback(monkeypatch, t
     with caplog.at_level(logging.WARNING, logger="cgback.test.legacy_ckpt"):
         custom_engine = Backmapper(
             model="C",
-            custom_model_checkpoint_path=custom_ckpt,
-            custom_model_num_timesteps=20,
-            custom_model_num_layers=2,
-            custom_model_dim_hidden=128,
-            custom_model_cutoff=8.0,
+            custom_model=CustomModelConfig(
+                checkpoint_path=custom_ckpt,
+                num_timesteps=20,
+                num_layers=2,
+                dim_hidden=128,
+                cutoff=8.0,
+            ),
             device="cpu",
             logger=logger,
         )
+        custom_engine._ensure_primary_model()
     assert call_flags == [True, False]
     assert "weights_only=False" in caplog.text
     assert custom_engine.model is not None
 
 
-def test_cli_flags_errors_and_keep_intermediates(tmp_path, capsys):
+def test_cli_v13_flags_errors_check_only_report_and_keep_intermediates(tmp_path, capsys):
     parser = _build_parser()
     option_strings = {opt for action in parser._actions for opt in action.option_strings}
 
-    # --diffuser and excluded stretch flags must NOT exist
-    for forbidden in (
-        "--diffuser",
+    # Removed legacy flag must stay absent
+    assert "--diffuser" not in option_strings
+
+    # Key v1.3.0 CLI flags must be present
+    for expected in (
         "--precision",
         "--compile",
-        "--torch-compile",
+        "--max-edges",
         "--report",
-        "--best-of",
-        "--force-field",
-        "--restraints",
-        "--pbc",
+        "--check-only",
+        "--strict",
+        "--num-samples",
+        "--all-models",
+        "--trajectory",
+        "--temporal-coherence",
+        "--warm-start-step",
+        "--chain-break-cutoff",
+        "--no-guided-fixing",
+        "--guidance-strength",
+        "--energy-minimization-force-field",
+        "--energy-minimization-solvent",
+        "--energy-minimization-ca-restraint",
+        "--energy-minimization-pbc",
+        "--no-color",
+        "--ascii",
+        "--quiet",
     ):
-        assert forbidden not in option_strings
+        assert expected in option_strings
 
     # --version exits 0 with package version
     with pytest.raises(SystemExit) as exc_ver:
@@ -258,21 +338,21 @@ def test_cli_flags_errors_and_keep_intermediates(tmp_path, capsys):
     assert exc_diff.value.code == 2
     capsys.readouterr()
 
-    # Invalid output format -> exit 1 with [ERROR] on stderr
+    # Invalid output format -> exit 1 with error message on stderr, stdout empty
     with pytest.raises(SystemExit) as exc_bad_out:
-        main([str(DATA_DIR / "cg_2lcn.pdb"), "-o", str(tmp_path / "bad.xyz")])
+        main([str(DATA_DIR / "cg_2lcn.pdb"), "-o", str(tmp_path / "bad.xyz"), "--no-color"])
     assert exc_bad_out.value.code == 1
-    assert "[ERROR]" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Unsupported" in captured.err
 
-    # Missing input file -> exit 1 with [ERROR] on stderr
+    # Missing input file -> exit 1 with error message on stderr
     with pytest.raises(SystemExit) as exc_missing:
-        main([str(tmp_path / "missing.pdb"), "-o", str(tmp_path / "out.pdb")])
+        main([str(tmp_path / "missing.pdb"), "-o", str(tmp_path / "out.pdb"), "--no-color"])
     assert exc_missing.value.code == 1
-    assert "[ERROR]" in capsys.readouterr().err
+    assert "no such file" in capsys.readouterr().err.lower()
 
-    # -k intermediate files placed before extension (run in subprocess so capsys doesn't close StreamHandler)
-    import subprocess
-
+    # Subprocess CLI run: -k, --report, --ascii, stdout strictly empty
     out_pdb = tmp_path / "kept.pdb"
     proc = subprocess.run(
         [
@@ -284,29 +364,57 @@ def test_cli_flags_errors_and_keep_intermediates(tmp_path, capsys):
             str(out_pdb),
             "-m",
             "S",
+            "-d",
+            "cpu",
             "-k",
-            "--skip-fix-structure",
+            "--report",
+            "--ascii",
+            "--no-color",
         ],
         capture_output=True,
         text=True,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == ""
+    assert all(ord(ch) < 128 for ch in proc.stderr)
     assert out_pdb.is_file()
     assert (tmp_path / "kept_#1-SAMPLING.pdb").is_file()
     assert (tmp_path / "kept_#2-ADD-HYDROGEN.pdb").is_file()
+    report_json = tmp_path / "kept.json"
+    assert report_json.is_file()
+    payload = json.loads(report_json.read_text(encoding="utf-8"))
+    assert payload["quality"]["total_artifacts"] == 0
+
+    # --check-only --strict succeeds on clean output without loading neural model
+    chk = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cgback.backmapper_app",
+            str(out_pdb),
+            "--check-only",
+            "--strict",
+            "--quiet",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
+    assert chk.stdout == ""
 
 
-def test_unload_model_then_backmap_raises_model_load_error():
-    engine = Backmapper(model="S", fix_structure_model="S", device="cpu", seed=42)
+def test_unload_model_and_missing_ca_handling(tmp_path):
+    engine = Backmapper(model="S", device="cpu", seed=42)
     cg_sys = load(DATA_DIR / "cg_2lcn.pdb")
+    engine._ensure_primary_model()
+    assert engine.model is not None
     engine.unload_model()
-    with pytest.raises(ModelLoadError, match="not loaded"):
-        engine.backmap(cg_sys)
-
-
-def test_missing_ca_target_vs_non_target_in_backmapper(tmp_path):
-    engine = Backmapper(model="S", fix_structure_model="S", device="cpu", seed=42)
+    assert engine.model is None
+    # Lazy architecture reloads cleanly on next call
+    reloaded = engine.backmap(cg_sys)
+    assert engine.model is not None and len(reloaded) == 19
 
     # 1. Target residue missing CA in PDB -> InputFileError (not raw cKDTree ValueError)
     missing_ca_pdb = tmp_path / "missing_ca.pdb"
@@ -323,5 +431,13 @@ def test_missing_ca_target_vs_non_target_in_backmapper(tmp_path):
     sys_partial.heavy_mask[:] = False
     sys_partial.heavy_mask[1] = True
     sys_partial.heavy_coordinates[0, 1] = np.nan
-    out_sys = engine.backmap(sys_partial, skip_add_hydrogen=True, skip_fix_structure=True)
+    out_sys = engine.backmap(
+        sys_partial,
+        skip_add_hydrogen=True,
+        refinement=RefinementConfig(enabled=False),
+    )
     assert np.isfinite(out_sys.heavy_coordinates[1, :4]).all()
+
+    # 3. Invalid MinimizationConfig fails validation cleanly
+    with pytest.raises(ConfigurationError):
+        MinimizationConfig(enabled=True, force_field="invalid_ff")

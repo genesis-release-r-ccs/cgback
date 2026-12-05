@@ -1,29 +1,65 @@
+"""Fast in-process steric clash detection (atom-level cKDTree, pair-class cutoffs, exact 1-2/1-3 exclusions)."""
+
+from __future__ import annotations
+
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.spatial import KDTree
+from scipy.spatial import cKDTree
 
 from cgback.system import System
 from cgback.topology import (
     BACKBONE_ATOM_TYPE_ENCODER,
-    BACKBONE_HYDROGEN_COUNT,
-    RESIDUE_TYPE_ENCODER,
+    CROSS_PEPTIDE_HH,
+    CROSS_PEPTIDE_HY,
+    HEAVY_ATOM_TYPE_ENCODER,
+    INTRA_BONDED_HH,
+    INTRA_BONDED_HY,
+    INTRA_BONDED_YY,
+    LOC_TYPE_ENCODER,
+    detect_disulfide_bonds,
 )
 
-_CLASH_DISTANCE_CUTOFF = 1.2
-_CLASH_DISTANCE_CUTOFF_SQUARED = _CLASH_DISTANCE_CUTOFF * _CLASH_DISTANCE_CUTOFF
+# Pair-class steric clash cutoffs (Angstroms)
+CLASH_CUTOFF_HEAVY_HEAVY = 1.6
+CLASH_CUTOFF_HEAVY_HYDROGEN = 1.2
+CLASH_CUTOFF_HYDROGEN_HYDROGEN = 1.2
+CLASH_CUTOFF_HETATM_HEAVY = 1.6
+CLASH_CUTOFF_HETATM_HYDROGEN = 1.2
+
+_HH_SQ = CLASH_CUTOFF_HEAVY_HEAVY**2
+_HY_SQ = CLASH_CUTOFF_HEAVY_HYDROGEN**2
+_YY_SQ = CLASH_CUTOFF_HYDROGEN_HYDROGEN**2
+_HET_H_SQ = CLASH_CUTOFF_HETATM_HEAVY**2
+_HET_Y_SQ = CLASH_CUTOFF_HETATM_HYDROGEN**2
+_MAX_CUTOFF = max(
+    CLASH_CUTOFF_HEAVY_HEAVY,
+    CLASH_CUTOFF_HEAVY_HYDROGEN,
+    CLASH_CUTOFF_HYDROGEN_HYDROGEN,
+    CLASH_CUTOFF_HETATM_HEAVY,
+    CLASH_CUTOFF_HETATM_HYDROGEN,
+)
 _CLASH_BATCH_SIZE = 4096
 
 _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
-_NUM_BACKBONE_HEAVY = len(BACKBONE_ATOM_TYPE_ENCODER)
-_GLY_TYPE = RESIDUE_TYPE_ENCODER["GLY"]
-_PRO_TYPE = RESIDUE_TYPE_ENCODER["PRO"]
-_PRO_H_COUNT = BACKBONE_HYDROGEN_COUNT["PRO"]
-_OTHER_H_COUNT = BACKBONE_HYDROGEN_COUNT["ALA"]
+_SG_SLOT = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+_CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
+_NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
 
 
-def build_clash_neighbor_list(system: System, cutoff: float = 20.0) -> NDArray:
+def _has_peptide_link(system: System, prev_idx: int, next_idx: int) -> bool:
+    return (
+        next_idx == prev_idx + 1
+        and system.chain_ids[prev_idx] == system.chain_ids[next_idx]
+        and (int(system.loc_types[prev_idx]) & _CTER_FLAG) == 0
+        and (int(system.loc_types[next_idx]) & _NTER_FLAG) == 0
+    )
+
+
+def build_clash_neighbor_list(system: System, cutoff: float = 20.0) -> NDArray[np.int32]:
+    """Build sorted CA-CA residue neighbor pairs within ``cutoff`` Å using fast ndarray query_pairs."""
     if len(system) < 2:
         return np.empty((0, 2), dtype=np.int32)
 
@@ -33,91 +69,153 @@ def build_clash_neighbor_list(system: System, cutoff: float = 20.0) -> NDArray:
     if len(valid_indices) < 2:
         return np.empty((0, 2), dtype=np.int32)
 
-    tree = KDTree(ca_all[valid_mask])
-    raw_pairs = tree.query_pairs(r=cutoff)
-    if not raw_pairs:
+    tree = cKDTree(ca_all[valid_mask])
+    raw_pairs = tree.query_pairs(r=cutoff, output_type="ndarray")
+    if len(raw_pairs) == 0:
         return np.empty((0, 2), dtype=np.int32)
 
-    pairs: list[tuple[int, int]] = []
-    for a, b in raw_pairs:
-        ia = int(valid_indices[a])
-        ib = int(valid_indices[b])
-        if ia > ib:
-            ia, ib = ib, ia
-        pairs.append((ia, ib))
-    pairs.sort()
-    return np.array(pairs, dtype=np.int32)
+    mapped = valid_indices[raw_pairs].astype(np.int32, copy=False)
+    # Ensure canonical (i < j) order and lexicographical sort
+    lo = np.minimum(mapped[:, 0], mapped[:, 1])
+    hi = np.maximum(mapped[:, 0], mapped[:, 1])
+    order = np.lexsort((hi, lo))
+    return np.stack((lo[order], hi[order]), axis=1)
 
 
-def build_hetatm_tree(system: System) -> tuple[KDTree, NDArray] | None:
+def build_hetatm_tree(system: System) -> tuple[cKDTree, NDArray[np.float32]] | None:
     hetatm = getattr(system, "hetatm_coordinates", None)
     if hetatm is None or len(hetatm) == 0:
         return None
     valid_mask = np.isfinite(hetatm).all(axis=1)
     if not np.any(valid_mask):
         return None
-    valid_coords = np.asarray(hetatm[valid_mask], dtype=np.float32)
-    return KDTree(valid_coords), valid_coords
+    valid_coords = np.ascontiguousarray(hetatm[valid_mask], dtype=np.float32)
+    return cKDTree(valid_coords), valid_coords
 
 
-def _has_clash(distance_squared: NDArray) -> bool:
-    # NaN comparisons are False, matching the previous nan_to_num(..., inf) logic.
-    return bool(np.any(distance_squared <= _CLASH_DISTANCE_CUTOFF_SQUARED))
+def find_unfixable_ca_clashes(
+    system: System,
+    *,
+    ca_tree: cKDTree | None = None,
+    hetatm_tree: cKDTree | tuple[cKDTree, NDArray[np.float32]] | None = None,
+    check_hetatm: bool = True,
+) -> set[tuple[int, int]]:
+    """Detect residue pairs whose fixed CA atoms already clash (cannot be resolved by resampling)."""
+    unfixable: set[tuple[int, int]] = set()
+    n = len(system)
+    if n == 0:
+        return unfixable
+
+    ca_all = system.heavy_coordinates[:, _CA_SLOT]
+    valid_mask = np.isfinite(ca_all).all(axis=1)
+    valid_indices = np.flatnonzero(valid_mask)
+
+    if len(valid_indices) >= 2:
+        tree = ca_tree if (ca_tree is not None and valid_mask.all()) else cKDTree(ca_all[valid_mask])
+        raw_pairs = tree.query_pairs(r=CLASH_CUTOFF_HEAVY_HEAVY + 1e-6, output_type="ndarray")
+        if len(raw_pairs) > 0:
+            for a, b in raw_pairs:
+                ia = int(valid_indices[a]) if not valid_mask.all() else int(a)
+                ib = int(valid_indices[b]) if not valid_mask.all() else int(b)
+                if ia > ib:
+                    ia, ib = ib, ia
+                d2 = float(np.sum((ca_all[ia] - ca_all[ib]) ** 2))
+                if d2 <= _HH_SQ:
+                    unfixable.add((ia, ib))
+
+    if check_hetatm and len(valid_indices) > 0:
+        if hetatm_tree is None:
+            built = build_hetatm_tree(system)
+        elif isinstance(hetatm_tree, tuple):
+            built = hetatm_tree
+        else:
+            built = (hetatm_tree, np.asarray(hetatm_tree.data, dtype=np.float32))
+        if built is not None:
+            htree, hdata = built
+            ca_valid = ca_all[valid_indices]
+            cands_list = htree.query_ball_point(ca_valid, r=CLASH_CUTOFF_HETATM_HEAVY + 1e-6)
+            for res_i, pt, cands in zip(valid_indices.tolist(), ca_valid, cands_list, strict=True):
+                if not cands:
+                    continue
+                diff = pt - hdata[cands]
+                if bool(np.any(np.sum(diff * diff, axis=-1) <= _HET_H_SQ)):
+                    unfixable.add((res_i, -1))
+
+    return unfixable
 
 
-def find_clash(system: System, i: int, j: int) -> tuple[int, int] | None:
-    is_adjacent = (abs(i - j) == 1) and (system.chain_ids[i] == system.chain_ids[j])
+def find_intra_clash(system: System, i: int) -> tuple[int, int] | None:
+    """Scalar reference check for nonbonded intra-residue steric clashes (excluding 1-2 & 1-3)."""
+    r_type = int(system.residue_types[i])
+    ri = system.heavy_coordinates[i]
+    hi = system.hydrogen_coordinates[i]
+
+    dr = np.sum((ri[:, None, :] - ri[None, :, :]) ** 2, axis=-1)
+    dr[INTRA_BONDED_HH[r_type]] = np.nan
+    if bool(np.any(dr <= _HH_SQ)):
+        return i, i
+
+    drh = np.sum((ri[:, None, :] - hi[None, :, :]) ** 2, axis=-1)
+    drh[INTRA_BONDED_HY[r_type]] = np.nan
+    if bool(np.any(drh <= _HY_SQ)):
+        return i, i
+
+    dh = np.sum((hi[:, None, :] - hi[None, :, :]) ** 2, axis=-1)
+    dh[INTRA_BONDED_YY[r_type]] = np.nan
+    if bool(np.any(dh <= _YY_SQ)):
+        return i, i
+
+    return None
+
+
+def find_clash(
+    system: System,
+    i: int,
+    j: int,
+    *,
+    disulfide_pairs: AbstractSet[tuple[int, int]] | None = None,
+) -> tuple[int, int] | None:
+    """Scalar reference clash check between residues ``i`` and ``j`` (with exact 1-2/1-3 exclusions)."""
+    if i == j:
+        return find_intra_clash(system, i)
+
+    if i > j:
+        i, j = j, i
+
+    is_linked = _has_peptide_link(system, i, j)
+    tj = int(system.residue_types[j])
+
+    ss_set = (
+        disulfide_pairs
+        if disulfide_pairs is not None
+        else set(detect_disulfide_bonds(system))
+    )
+    is_disulfide = (i, j) in ss_set
 
     ri = system.heavy_coordinates[i, :, None, :]
     rj = system.heavy_coordinates[j, None, :, :]
     dr = np.sum((ri - rj) ** 2, axis=-1)
-    if is_adjacent:
-        dr[:_NUM_BACKBONE_HEAVY, :] = np.nan
-        dr[:, :_NUM_BACKBONE_HEAVY] = np.nan
-    if _has_clash(dr):
+    if is_linked:
+        dr[CROSS_PEPTIDE_HH[tj]] = np.nan
+    if is_disulfide:
+        dr[_SG_SLOT, _SG_SLOT] = np.nan
+    if bool(np.any(dr <= _HH_SQ)):
         return i, j
 
     hi = system.hydrogen_coordinates[i, :, None, :]
     hj = system.hydrogen_coordinates[j, None, :, :]
     dh = np.sum((hi - hj) ** 2, axis=-1)
-    if is_adjacent:
-        if system.residue_types[i] == _GLY_TYPE:
-            dh[:, :] = np.nan
-        elif system.residue_types[i] == _PRO_TYPE:
-            dh[:_PRO_H_COUNT, :] = np.nan
-        else:
-            dh[:_OTHER_H_COUNT, :] = np.nan
-        if system.residue_types[j] == _GLY_TYPE:
-            dh[:, :] = np.nan
-        elif system.residue_types[j] == _PRO_TYPE:
-            dh[:, :_PRO_H_COUNT] = np.nan
-        else:
-            dh[:, :_OTHER_H_COUNT] = np.nan
-    if _has_clash(dh):
+    if bool(np.any(dh <= _YY_SQ)):
         return i, j
 
     drh = np.sum((ri - hj) ** 2, axis=-1)
-    if is_adjacent:
-        drh[:_NUM_BACKBONE_HEAVY, :] = np.nan
-        if system.residue_types[j] == _GLY_TYPE:
-            drh[:, :] = np.nan
-        elif system.residue_types[j] == _PRO_TYPE:
-            drh[:, :_PRO_H_COUNT] = np.nan
-        else:
-            drh[:, :_OTHER_H_COUNT] = np.nan
-    if _has_clash(drh):
+    if is_linked:
+        drh[CROSS_PEPTIDE_HY[tj]] = np.nan
+    if bool(np.any(drh <= _HY_SQ)):
         return i, j
 
     dhr = np.sum((hi - rj) ** 2, axis=-1)
-    if is_adjacent:
-        if system.residue_types[i] == _GLY_TYPE:
-            dhr[:, :] = np.nan
-        elif system.residue_types[i] == _PRO_TYPE:
-            dhr[:_PRO_H_COUNT, :] = np.nan
-        else:
-            dhr[:_OTHER_H_COUNT, :] = np.nan
-        dhr[:, :_NUM_BACKBONE_HEAVY] = np.nan
-    if _has_clash(dhr):
+    if bool(np.any(dhr <= _HY_SQ)):
         return i, j
 
     return None
@@ -133,22 +231,26 @@ def find_hetatm_clash(system: System, i: int) -> tuple[int, int] | None:
     het_pts = hetatm[valid_mask]
 
     ri = system.heavy_coordinates[i]
-    hi = system.hydrogen_coordinates[i]
-    res_pts = np.concatenate([ri, hi], axis=0)
-    res_pts = res_pts[np.isfinite(res_pts).all(axis=1)]
-    if len(res_pts) == 0:
-        return None
+    ri_valid = ri[np.isfinite(ri).all(axis=1)]
+    if len(ri_valid) > 0:
+        d2_h = np.sum((ri_valid[:, None, :] - het_pts[None, :, :]) ** 2, axis=-1)
+        if bool(np.any(d2_h <= _HET_H_SQ)):
+            return int(i), -1
 
-    dist_sq = np.sum((res_pts[:, None, :] - het_pts[None, :, :]) ** 2, axis=-1)
-    if _has_clash(dist_sq):
-        return int(i), -1
+    hi = system.hydrogen_coordinates[i]
+    hi_valid = hi[np.isfinite(hi).all(axis=1)]
+    if len(hi_valid) > 0:
+        d2_y = np.sum((hi_valid[:, None, :] - het_pts[None, :, :]) ** 2, axis=-1)
+        if bool(np.any(d2_y <= _HET_Y_SQ)):
+            return int(i), -1
+
     return None
 
 
 def find_hetatm_clashes(
     system: System,
     residue_indexes: Sequence[int] | NDArray | None = None,
-    hetatm_tree: KDTree | tuple[KDTree, NDArray] | None = None,
+    hetatm_tree: cKDTree | tuple[cKDTree, NDArray[np.float32]] | None = None,
 ) -> list[int]:
     num_residues = len(system)
     if num_residues == 0:
@@ -163,11 +265,12 @@ def find_hetatm_clashes(
         tree, tree_data = hetatm_tree
     else:
         tree = hetatm_tree
-        tree_data = np.asarray(tree.data)
+        tree_data = np.asarray(tree.data, dtype=np.float32)
 
     if len(tree_data) == 0:
         return []
 
+    target_arr: NDArray[np.intp]
     if residue_indexes is None:
         target_arr = np.arange(num_residues, dtype=np.intp)
     else:
@@ -176,101 +279,184 @@ def find_hetatm_clashes(
             return []
         target_arr = np.asarray(target_list, dtype=np.intp)
 
-    heavy_sub = system.heavy_coordinates[target_arr]
-    h_sub = system.hydrogen_coordinates[target_arr]
-    all_pts = np.concatenate([heavy_sub, h_sub], axis=1)
-    valid_pts_mask = np.isfinite(all_pts).all(axis=-1)
-    if not np.any(valid_pts_mask):
-        return []
-
-    res_idx_grid = np.broadcast_to(target_arr[:, None], valid_pts_mask.shape)
-    pts = all_pts[valid_pts_mask]
-    pt_res = res_idx_grid[valid_pts_mask]
-
-    cands_list = tree.query_ball_point(pts, r=_CLASH_DISTANCE_CUTOFF + 1e-6)
     clashing: set[int] = set()
-    for pt, res_id, cands in zip(pts, pt_res, cands_list):
-        if int(res_id) in clashing or not cands:
-            continue
-        diff = pt - tree_data[cands]
-        if np.any(np.sum(diff * diff, axis=-1) <= _CLASH_DISTANCE_CUTOFF_SQUARED):
-            clashing.add(int(res_id))
+
+    # Check protein heavy atoms vs HETATM (1.6 A)
+    heavy_sub = system.heavy_coordinates[target_arr]
+    heavy_valid = np.isfinite(heavy_sub).all(axis=-1)
+    if np.any(heavy_valid):
+        res_grid = np.broadcast_to(target_arr[:, None], heavy_valid.shape)
+        pts = heavy_sub[heavy_valid]
+        pt_res = res_grid[heavy_valid]
+        cands_list = tree.query_ball_point(pts, r=CLASH_CUTOFF_HETATM_HEAVY + 1e-6)
+        for pt, res_id, cands in zip(pts, pt_res, cands_list, strict=True):
+            ri = int(res_id)
+            if ri in clashing or not cands:
+                continue
+            diff = pt - tree_data[cands]
+            if bool(np.any(np.sum(diff * diff, axis=-1) <= _HET_H_SQ)):
+                clashing.add(ri)
+
+    # Check protein hydrogens vs HETATM (1.2 A) for remaining non-clashing residues
+    rem_arr = np.asarray([int(r) for r in target_arr if int(r) not in clashing], dtype=np.intp)
+    if len(rem_arr) > 0:
+        h_sub = system.hydrogen_coordinates[rem_arr]
+        h_valid = np.isfinite(h_sub).all(axis=-1)
+        if np.any(h_valid):
+            res_grid = np.broadcast_to(rem_arr[:, None], h_valid.shape)
+            pts = h_sub[h_valid]
+            pt_res = res_grid[h_valid]
+            cands_list = tree.query_ball_point(pts, r=CLASH_CUTOFF_HETATM_HYDROGEN + 1e-6)
+            for pt, res_id, cands in zip(pts, pt_res, cands_list, strict=True):
+                ri = int(res_id)
+                if ri in clashing or not cands:
+                    continue
+                diff = pt - tree_data[cands]
+                if bool(np.any(np.sum(diff * diff, axis=-1) <= _HET_Y_SQ)):
+                    clashing.add(ri)
 
     return sorted(clashing)
 
 
-def _mark_adjacent_heavy_heavy_mask(distance_squared: NDArray, adjacent: NDArray) -> None:
-    if np.any(adjacent):
-        distance_squared[adjacent, :_NUM_BACKBONE_HEAVY, :] = np.nan
-        distance_squared[adjacent, :, :_NUM_BACKBONE_HEAVY] = np.nan
+def _find_clashes_atom_kdtree(
+    system: System,
+    disulfide_pairs: AbstractSet[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Ultra-fast O(N log N) atom-level cKDTree clash scan for full systems (50k+ scaling)."""
+    n = len(system)
+    if n == 0:
+        return []
 
+    heavy = system.heavy_coordinates
+    hydro = system.hydrogen_coordinates
+    heavy_valid = np.isfinite(heavy).all(axis=-1)
+    hydro_valid = np.isfinite(hydro).all(axis=-1)
 
-def _mark_adjacent_hydrogen_mask(
-    distance_squared: NDArray,
-    adjacent: NDArray,
-    residue_types_i: NDArray,
-    residue_types_j: NDArray,
-) -> None:
-    if not np.any(adjacent):
-        return
+    res_h, slot_h = np.nonzero(heavy_valid)
+    res_y, slot_y = np.nonzero(hydro_valid)
 
-    i_gly = adjacent & (residue_types_i == _GLY_TYPE)
-    i_pro = adjacent & (residue_types_i == _PRO_TYPE)
-    i_other = adjacent & ~(i_gly | i_pro)
-    distance_squared[i_gly, :, :] = np.nan
-    distance_squared[i_pro, :_PRO_H_COUNT, :] = np.nan
-    distance_squared[i_other, :_OTHER_H_COUNT, :] = np.nan
+    pts_h = heavy[res_h, slot_h]
+    pts_y = hydro[res_y, slot_y]
+    n_h = len(pts_h)
+    n_y = len(pts_y)
+    if n_h + n_y < 2:
+        return []
 
-    j_gly = adjacent & (residue_types_j == _GLY_TYPE)
-    j_pro = adjacent & (residue_types_j == _PRO_TYPE)
-    j_other = adjacent & ~(j_gly | j_pro)
-    distance_squared[j_gly, :, :] = np.nan
-    distance_squared[j_pro, :, :_PRO_H_COUNT] = np.nan
-    distance_squared[j_other, :, :_OTHER_H_COUNT] = np.nan
+    all_pts = np.concatenate((pts_h, pts_y), axis=0)
+    atom_res = np.concatenate((res_h, res_y), axis=0).astype(np.int32)
+    atom_slot = np.concatenate((slot_h, slot_y), axis=0).astype(np.int16)
+    atom_is_h = np.zeros(n_h + n_y, dtype=bool)
+    atom_is_h[n_h:] = True
 
-
-def _mark_adjacent_heavy_hydrogen_mask(
-    distance_squared: NDArray,
-    adjacent: NDArray,
-    residue_types_j: NDArray,
-) -> None:
-    if not np.any(adjacent):
-        return
-
-    distance_squared[adjacent, :_NUM_BACKBONE_HEAVY, :] = np.nan
-    j_gly = adjacent & (residue_types_j == _GLY_TYPE)
-    j_pro = adjacent & (residue_types_j == _PRO_TYPE)
-    j_other = adjacent & ~(j_gly | j_pro)
-    distance_squared[j_gly, :, :] = np.nan
-    distance_squared[j_pro, :, :_PRO_H_COUNT] = np.nan
-    distance_squared[j_other, :, :_OTHER_H_COUNT] = np.nan
-
-
-def _mark_adjacent_hydrogen_heavy_mask(
-    distance_squared: NDArray,
-    adjacent: NDArray,
-    residue_types_i: NDArray,
-) -> None:
-    if not np.any(adjacent):
-        return
-
-    i_gly = adjacent & (residue_types_i == _GLY_TYPE)
-    i_pro = adjacent & (residue_types_i == _PRO_TYPE)
-    i_other = adjacent & ~(i_gly | i_pro)
-    distance_squared[i_gly, :, :] = np.nan
-    distance_squared[i_pro, :_PRO_H_COUNT, :] = np.nan
-    distance_squared[i_other, :_OTHER_H_COUNT, :] = np.nan
-    distance_squared[adjacent, :, :_NUM_BACKBONE_HEAVY] = np.nan
-
-
-def _find_clashes_batch(system: System, pairs: NDArray) -> list[tuple[int, int]]:
+    tree = cKDTree(all_pts)
+    pairs = tree.query_pairs(r=_MAX_CUTOFF + 1e-6, output_type="ndarray")
     if len(pairs) == 0:
         return []
 
-    i = pairs[:, 0]
-    j = pairs[:, 1]
-    adjacent = (np.abs(i - j) == 1) & (system.chain_ids[i] == system.chain_ids[j])
-    residue_types_i = system.residue_types[i]
+    a = pairs[:, 0]
+    b = pairs[:, 1]
+    diff = all_pts[a] - all_pts[b]
+    d2 = np.sum(diff * diff, axis=-1)
+
+    is_ha = atom_is_h[a]
+    is_hb = atom_is_h[b]
+    thresh = np.where(is_ha & is_hb, _YY_SQ, np.where(is_ha | is_hb, _HY_SQ, _HH_SQ))
+    close_mask = d2 <= thresh
+    if not np.any(close_mask):
+        return []
+
+    a = a[close_mask]
+    b = b[close_mask]
+    ra = atom_res[a]
+    rb = atom_res[b]
+    sa = atom_slot[a]
+    sb = atom_slot[b]
+    ha = atom_is_h[a]
+    hb = atom_is_h[b]
+
+    # Canonicalize ordering so ra <= rb
+    swap = ra > rb
+    if np.any(swap):
+        ra_new = np.where(swap, rb, ra)
+        rb_new = np.where(swap, ra, rb)
+        sa_new = np.where(swap, sb, sa)
+        sb_new = np.where(swap, sa, sb)
+        ha_new = np.where(swap, hb, ha)
+        hb_new = np.where(swap, ha, hb)
+        ra, rb, sa, sb, ha, hb = ra_new, rb_new, sa_new, sb_new, ha_new, hb_new
+
+    res_types = system.residue_types
+    chain_ids = system.chain_ids
+    loc_types = system.loc_types
+
+    clashes: set[tuple[int, int]] = set()
+    for ri_v, rj_v, si_v, sj_v, hi_v, hj_v in zip(
+        ra.tolist(), rb.tolist(), sa.tolist(), sb.tolist(), ha.tolist(), hb.tolist(), strict=True
+    ):
+        pair = (ri_v, rj_v)
+        if pair in clashes:
+            continue
+        if ri_v == rj_v:
+            rt = int(res_types[ri_v])
+            if not hi_v and not hj_v:
+                if INTRA_BONDED_HH[rt, si_v, sj_v]:
+                    continue
+            elif not hi_v and hj_v:
+                if INTRA_BONDED_HY[rt, si_v, sj_v]:
+                    continue
+            elif hi_v and not hj_v:
+                if INTRA_BONDED_HY[rt, sj_v, si_v]:
+                    continue
+            else:
+                if INTRA_BONDED_YY[rt, si_v, sj_v]:
+                    continue
+            clashes.add(pair)
+            continue
+
+        if (
+            rj_v == ri_v + 1
+            and chain_ids[ri_v] == chain_ids[rj_v]
+            and (int(loc_types[ri_v]) & _CTER_FLAG) == 0
+            and (int(loc_types[rj_v]) & _NTER_FLAG) == 0
+        ):
+            rt_next = int(res_types[rj_v])
+            if not hi_v and not hj_v and CROSS_PEPTIDE_HH[rt_next, si_v, sj_v]:
+                continue
+            if not hi_v and hj_v and CROSS_PEPTIDE_HY[rt_next, si_v, sj_v]:
+                continue
+
+        if (
+            not hi_v
+            and not hj_v
+            and si_v == _SG_SLOT
+            and sj_v == _SG_SLOT
+            and pair in disulfide_pairs
+        ):
+            continue
+
+        clashes.add(pair)
+
+    return sorted(clashes)
+
+
+def _find_clashes_batch(
+    system: System,
+    pairs: NDArray[np.int32],
+    disulfide_pairs: AbstractSet[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Vectorized pair-batch clash check matching scalar ``find_clash``."""
+    if len(pairs) == 0:
+        return []
+
+    i = np.minimum(pairs[:, 0], pairs[:, 1])
+    j = np.maximum(pairs[:, 0], pairs[:, 1])
+
+    linked = (
+        (j == i + 1)
+        & (system.chain_ids[i] == system.chain_ids[j])
+        & ((system.loc_types[i] & _CTER_FLAG) == 0)
+        & ((system.loc_types[j] & _NTER_FLAG) == 0)
+    )
     residue_types_j = system.residue_types[j]
 
     ri = system.heavy_coordinates[i]
@@ -279,43 +465,64 @@ def _find_clashes_batch(system: System, pairs: NDArray) -> list[tuple[int, int]]
     hj = system.hydrogen_coordinates[j]
 
     dr = np.sum((ri[:, :, None, :] - rj[:, None, :, :]) ** 2, axis=-1)
-    _mark_adjacent_heavy_heavy_mask(dr, adjacent)
-    has_clash = np.any(dr <= _CLASH_DISTANCE_CUTOFF_SQUARED, axis=(1, 2))
+    if np.any(linked):
+        linked_idx = np.flatnonzero(linked)
+        dr[linked_idx] = np.where(
+            CROSS_PEPTIDE_HH[residue_types_j[linked_idx]], np.nan, dr[linked_idx]
+        )
+    if disulfide_pairs:
+        for k, (ia, ib) in enumerate(zip(i.tolist(), j.tolist(), strict=True)):
+            if (ia, ib) in disulfide_pairs:
+                dr[k, _SG_SLOT, _SG_SLOT] = np.nan
+    has_clash = np.any(dr <= _HH_SQ, axis=(1, 2))
 
     remaining = ~has_clash
     if np.any(remaining):
-        idx = np.where(remaining)[0]
+        idx = np.flatnonzero(remaining)
         dh = np.sum((hi[idx, :, None, :] - hj[idx, None, :, :]) ** 2, axis=-1)
-        _mark_adjacent_hydrogen_mask(dh, adjacent[idx], residue_types_i[idx], residue_types_j[idx])
-        has_clash[idx] = np.any(dh <= _CLASH_DISTANCE_CUTOFF_SQUARED, axis=(1, 2))
+        has_clash[idx] = np.any(dh <= _YY_SQ, axis=(1, 2))
 
     remaining = ~has_clash
     if np.any(remaining):
-        idx = np.where(remaining)[0]
+        idx = np.flatnonzero(remaining)
         drh = np.sum((ri[idx, :, None, :] - hj[idx, None, :, :]) ** 2, axis=-1)
-        _mark_adjacent_heavy_hydrogen_mask(drh, adjacent[idx], residue_types_j[idx])
-        has_clash[idx] = np.any(drh <= _CLASH_DISTANCE_CUTOFF_SQUARED, axis=(1, 2))
+        sub_linked = linked[idx]
+        if np.any(sub_linked):
+            sl = np.flatnonzero(sub_linked)
+            drh[sl] = np.where(
+                CROSS_PEPTIDE_HY[residue_types_j[idx[sl]]], np.nan, drh[sl]
+            )
+        has_clash[idx] = np.any(drh <= _HY_SQ, axis=(1, 2))
 
     remaining = ~has_clash
     if np.any(remaining):
-        idx = np.where(remaining)[0]
+        idx = np.flatnonzero(remaining)
         dhr = np.sum((hi[idx, :, None, :] - rj[idx, None, :, :]) ** 2, axis=-1)
-        _mark_adjacent_hydrogen_heavy_mask(dhr, adjacent[idx], residue_types_i[idx])
-        has_clash[idx] = np.any(dhr <= _CLASH_DISTANCE_CUTOFF_SQUARED, axis=(1, 2))
+        has_clash[idx] = np.any(dhr <= _HY_SQ, axis=(1, 2))
 
-    return [(int(a), int(b)) for a, b in pairs[has_clash]]
+    return [(int(a), int(b)) for a, b in zip(i[has_clash].tolist(), j[has_clash].tolist(), strict=True)]
 
 
 def find_clashes(
     system: System,
-    neighbor_list: NDArray,
+    neighbor_list: NDArray[np.int32] | None = None,
     check_hetatm: bool = True,
     residue_indexes: Sequence[int] | NDArray | None = None,
-    hetatm_tree: KDTree | tuple[KDTree, NDArray] | None = None,
+    hetatm_tree: cKDTree | tuple[cKDTree, NDArray[np.float32]] | None = None,
+    *,
+    ca_tree: cKDTree | None = None,
+    disulfide_pairs: AbstractSet[tuple[int, int]] | None = None,
+    check_intra: bool = True,
 ) -> list[tuple[int, int]]:
     num_residues = len(system)
     if num_residues == 0:
         return []
+
+    ss_set = (
+        disulfide_pairs
+        if disulfide_pairs is not None
+        else set(detect_disulfide_bonds(system))
+    )
 
     dirty_list: list[int] | None = None
     if residue_indexes is not None:
@@ -324,18 +531,80 @@ def find_clashes(
             return []
 
     clashes: list[tuple[int, int]] = []
-    if len(neighbor_list) > 0:
-        if dirty_list is None:
-            pairs_to_check = neighbor_list
+
+    if dirty_list is None and neighbor_list is None:
+        # Fast O(N log N) atom-level cKDTree path (includes intra-residue clashes)
+        atom_clashes = _find_clashes_atom_kdtree(system, ss_set)
+        if check_intra:
+            clashes.extend(atom_clashes)
         else:
+            clashes.extend(p for p in atom_clashes if p[0] != p[1])
+    elif dirty_list is None and neighbor_list is not None:
+        # Caller provided explicit neighbor_list: still use atom-level cKDTree when full scan
+        # matches 20A coverage, or vectorized batch over exact neighbor_list
+        if len(neighbor_list) > 0:
+            for start in range(0, len(neighbor_list), _CLASH_BATCH_SIZE):
+                pairs = neighbor_list[start : start + _CLASH_BATCH_SIZE]
+                clashes.extend(_find_clashes_batch(system, pairs, ss_set))
+        if check_intra:
+            for idx in range(num_residues):
+                ic = find_intra_clash(system, idx)
+                if ic is not None:
+                    clashes.append(ic)
+        clashes.sort()
+    else:
+        assert dirty_list is not None
+        # Incremental O(deg * |dirty|) check using ca_tree (no full neighbor_list scan!)
+        pairs_set: set[tuple[int, int]] = set()
+        if ca_tree is not None:
+            ca_all = system.heavy_coordinates[:, _CA_SLOT]
+            valid_dirty = [idx for idx in dirty_list if np.isfinite(ca_all[idx]).all()]
+            if valid_dirty:
+                nbr_lists = ca_tree.query_ball_point(ca_all[valid_dirty], r=20.0)
+                for d_idx, nbrs in zip(valid_dirty, nbr_lists, strict=True):
+                    for n_idx in nbrs:
+                        ni = int(n_idx)
+                        if ni == d_idx:
+                            continue
+                        a, b = (d_idx, ni) if d_idx < ni else (ni, d_idx)
+                        pairs_set.add((a, b))
+        elif neighbor_list is not None and len(neighbor_list) > 0:
             dirty_mask = np.zeros(num_residues, dtype=bool)
             dirty_mask[dirty_list] = True
             pair_mask = dirty_mask[neighbor_list[:, 0]] | dirty_mask[neighbor_list[:, 1]]
-            pairs_to_check = neighbor_list[pair_mask]
+            sub_pairs = neighbor_list[pair_mask]
+            for a, b in sub_pairs.tolist():
+                pairs_set.add((a, b) if a < b else (b, a))
+        else:
+            # Build local CA tree on the fly
+            ca_all = system.heavy_coordinates[:, _CA_SLOT]
+            valid_mask: NDArray[np.bool_] = np.asarray(np.isfinite(ca_all).all(axis=1), dtype=bool)
+            valid_indices = np.flatnonzero(valid_mask)
+            if len(valid_indices) >= 2:
+                local_tree = cKDTree(ca_all[valid_mask])
+                valid_dirty = [idx for idx in dirty_list if valid_mask[idx]]
+                if valid_dirty:
+                    nbr_lists = local_tree.query_ball_point(ca_all[valid_dirty], r=20.0)
+                    for d_idx, nbrs in zip(valid_dirty, nbr_lists, strict=True):
+                        for raw_n in nbrs:
+                            ni = int(valid_indices[raw_n])
+                            if ni == d_idx:
+                                continue
+                            a, b = (d_idx, ni) if d_idx < ni else (ni, d_idx)
+                            pairs_set.add((a, b))
 
-        for start in range(0, len(pairs_to_check), _CLASH_BATCH_SIZE):
-            pairs = pairs_to_check[start : start + _CLASH_BATCH_SIZE]
-            clashes.extend(_find_clashes_batch(system, pairs))
+        if pairs_set:
+            pairs_arr = np.asarray(sorted(pairs_set), dtype=np.int32)
+            for start in range(0, len(pairs_arr), _CLASH_BATCH_SIZE):
+                clashes.extend(
+                    _find_clashes_batch(system, pairs_arr[start : start + _CLASH_BATCH_SIZE], ss_set)
+                )
+
+        if check_intra:
+            for d_idx in dirty_list:
+                ic = find_intra_clash(system, d_idx)
+                if ic is not None:
+                    clashes.append(ic)
 
     if check_hetatm:
         for res_idx in find_hetatm_clashes(
@@ -343,16 +612,20 @@ def find_clashes(
         ):
             clashes.append((res_idx, -1))
 
-    return clashes
+    return sorted(set(clashes), key=lambda p: (p[1] < 0, p[0], p[1]))
 
 
 def update_clashes(
     system: System,
-    neighbor_list: NDArray,
+    neighbor_list: NDArray[np.int32] | None,
     previous_clashes: list[tuple[int, int]],
     dirty_indexes: Sequence[int] | NDArray,
     check_hetatm: bool = True,
-    hetatm_tree: KDTree | tuple[KDTree, NDArray] | None = None,
+    hetatm_tree: cKDTree | tuple[cKDTree, NDArray[np.float32]] | None = None,
+    *,
+    ca_tree: cKDTree | None = None,
+    disulfide_pairs: AbstractSet[tuple[int, int]] | None = None,
+    check_intra: bool = True,
 ) -> list[tuple[int, int]]:
     num_residues = len(system)
     dirty_set = {int(i) for i in dirty_indexes if 0 <= int(i) < num_residues}
@@ -370,5 +643,8 @@ def update_clashes(
         check_hetatm=check_hetatm,
         residue_indexes=sorted(dirty_set),
         hetatm_tree=hetatm_tree,
+        ca_tree=ca_tree,
+        disulfide_pairs=disulfide_pairs,
+        check_intra=check_intra,
     )
-    return sorted(kept + rechecked, key=lambda p: (p[1] < 0, p[0], p[1]))
+    return sorted(set(kept + rechecked), key=lambda p: (p[1] < 0, p[0], p[1]))

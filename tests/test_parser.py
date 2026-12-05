@@ -1,3 +1,4 @@
+import gzip
 import inspect
 import logging
 from pathlib import Path
@@ -10,23 +11,31 @@ from cgback.parser import (
     HYDROGEN_ATOM_TYPE_ENCODER,
     LOC_TYPE_ENCODER,
     RESIDUE_TYPE_ENCODER,
+    _format_pdb_atom_name,
     _format_pdb_resnum,
     make_intermediate_path,
-    pdb_atom_record_is_ca,
     system_from_cif_path,
     system_from_pdb_path,
+    systems_from_cif_path,
+    systems_from_pdb_path,
     write_cif_from_system,
+    write_cif_models,
     write_pdb_from_system,
+    write_pdb_models,
 )
 from cgback.system import HetatmRecord, System
 
 
-def test_pdb_atom_record_is_ca():
-    pdb_atom_record = "ATOM      2  CA  SER A   1     -44.471   1.814   9.610  1.00  0.00           C"
-    assert pdb_atom_record_is_ca(pdb_atom_record) is True
-
-    pdb_atom_record = "ATOM      6  OG  SER A   1     -43.181   0.536  11.183  1.00  0.00           O"
-    assert pdb_atom_record_is_ca(pdb_atom_record) is False
+def test_wwpdb_col14_atom_name_alignment():
+    # 1-3 char standard elements align at col 14 (" N  ", " CA ", " CB ", " HA2")
+    assert _format_pdb_atom_name("N", "N") == " N  "
+    assert _format_pdb_atom_name("CA", "C") == " CA "
+    assert _format_pdb_atom_name("HA2", "H") == " HA2"
+    # 4-char names start at col 13
+    assert _format_pdb_atom_name("HG11", "H") == "HG11"
+    # 2-char elements like ZN/FE/MG start at col 13
+    assert _format_pdb_atom_name("ZN", "ZN") == "ZN  "
+    assert _format_pdb_atom_name("CA", "CA") == "CA  "
 
 
 def test_system_from_pdb_file(tmp_path):
@@ -372,7 +381,8 @@ def test_system_from_pdb_partially_complete(tmp_path):
 
     system = system_from_pdb_path(tmp_file)
     assert np.array_equal(system.chain_ids, np.array([0, 0, 0, 1, 1, 1], dtype=np.uint32))
-    assert np.array_equal(system.heavy_mask, np.array([False, False, True, False, True, False]))
+    # Residue 2 (ALA A 3, CTER) lacks only OXT -> heavy_mask[2] MUST stay False (no heavy destruction!)
+    assert np.array_equal(system.heavy_mask, np.array([False, False, False, False, True, False]))
     assert np.array_equal(system.hydrogen_mask, np.array([True, False, False, False, True, False]))
     assert np.allclose(
         system.hydrogen_coordinates[3, HYDROGEN_ATOM_TYPE_ENCODER["GLY"]["H1"]],
@@ -614,18 +624,27 @@ def test_cryst1_and_hetatm_passthrough_and_excludes_h(tmp_path):
     write_cif_from_system(cif_out, sys1)
     cif_text = cif_out.read_text(encoding="utf-8")
     assert "HETATM" in cif_text
-    # Polymer ATOM line should have occupancy 1.0
+    # Polymer ATOM line should have occupancy 1.00
     atom_lines = [line for line in cif_text.splitlines() if line.startswith("ATOM")]
     assert len(atom_lines) == 1
-    assert "  1.0  0.0  " in atom_lines[0]
+    assert "  1.00  0.00  " in atom_lines[0]
+    assert "data_cgback" in cif_text
+    # CRYST1 box round-trips via mmCIF _cell.* tags
+    assert "_cell.length_a" in cif_text
+    sys_cif_rt = system_from_cif_path(cif_out)
+    assert sys_cif_rt.cryst1 is not None
+    assert sys_cif_rt.box_vectors is not None
+    assert np.allclose(np.diag(sys_cif_rt.box_vectors), [50.0, 60.0, 70.0], atol=1e-2)
 
 
-def test_pdb_resnum_serial_wrapping_and_intermediate_path(tmp_path):
-    assert _format_pdb_resnum(10000) == 1
-    assert _format_pdb_resnum(-1000) == -1
-    assert _format_pdb_resnum(42) == 42
+def test_pdb_resnum_hybrid36_and_intermediate_path(tmp_path):
+    assert _format_pdb_resnum(42) == "  42"
+    assert _format_pdb_resnum(-100) == "-100"
+    assert _format_pdb_resnum(10000) == "A000"
+    assert _format_pdb_resnum(10001) == "A001"
 
     assert make_intermediate_path("dir/out.pdb", "#1-SAMPLING") == Path("dir/out_#1-SAMPLING.pdb")
+    assert make_intermediate_path("dir/out.pdb.gz", "#1-SAMPLING") == Path("dir/out_#1-SAMPLING.pdb.gz")
     assert make_intermediate_path("dir/out.pdb", "") == Path("dir/out.pdb")
 
 
@@ -765,3 +784,133 @@ def test_multimodel_pdb_without_endmdl_parses_first_only_and_warns(tmp_path, cap
     assert system.residue_types[0] == RESIDUE_TYPE_ENCODER["ALA"]
     assert np.allclose(system.heavy_coordinates[0, 1], [1.0, 2.0, 3.0])
     assert "only the first MODEL was parsed" in caplog.text
+
+
+def test_non_protein_atom_passthrough_bfactors_digit_h_and_cyx_mask(tmp_path):
+    """Non-protein ATOMs (DNA/caps/solvent) pass through as obstacles; B-factors, 1HB, CYX work."""
+    pdb_in = tmp_path / "complex.pdb"
+    pdb_in.write_text(
+        "ATOM      1  CH3 ACE A   0      -4.000   0.000   0.000  1.00 50.00           C  \n"
+        "ATOM      2  N   ALA A   1      -1.200   0.000   0.000  0.80 92.50           N  \n"
+        "ATOM      3  CA  ALA A   1       0.000   0.000   0.000  0.80 95.10           C  \n"
+        "ATOM      4  C   ALA A   1       1.500   0.000   0.000  0.80 91.00           C  \n"
+        "ATOM      5  O   ALA A   1       2.000   1.100   0.000  0.80 88.20           O  \n"
+        "ATOM      6  CB  ALA A   1       0.000  -1.500   0.000  0.80 85.00           C  \n"
+        "ATOM      7 1H   ALA A   1      -1.800   0.500   0.000  0.80 80.00           H  \n"
+        "ATOM      8 2H   ALA A   1      -1.800  -0.500   0.000  0.80 80.00           H  \n"
+        "ATOM      9 3H   ALA A   1      -1.500   0.000   0.900  0.80 80.00           H  \n"
+        "ATOM     10  HA  ALA A   1       0.000   0.600   0.800  0.80 80.00           H  \n"
+        "ATOM     11 1HB  ALA A   1       0.900  -1.800   0.000  0.80 80.00           H  \n"
+        "ATOM     12 2HB  ALA A   1      -0.500  -1.800   0.800  0.80 80.00           H  \n"
+        "ATOM     13 3HB  ALA A   1      -0.500  -1.800  -0.800  0.80 80.00           H  \n"
+        "ATOM     14  N   CYX A   2       2.800   0.000   0.000  1.00 90.00           N  \n"
+        "ATOM     15  CA  CYX A   2       3.800   0.000   0.000  1.00 90.00           C  \n"
+        "ATOM     16  C   CYX A   2       5.300   0.000   0.000  1.00 90.00           C  \n"
+        "ATOM     17  O   CYX A   2       5.800   1.100   0.000  1.00 90.00           O  \n"
+        "ATOM     18  CB  CYX A   2       3.800  -1.500   0.000  1.00 90.00           C  \n"
+        "ATOM     19  SG  CYX A   2       3.800  -3.000   0.000  1.00 90.00           S  \n"
+        "ATOM     20  H   CYX A   2       2.800  -1.000   0.000  1.00 90.00           H  \n"
+        "ATOM     21  HA  CYX A   2       3.800   0.600   0.800  1.00 90.00           H  \n"
+        "ATOM     22  HB2 CYX A   2       2.900  -1.800   0.500  1.00 90.00           H  \n"
+        "ATOM     23  HB3 CYX A   2       4.700  -1.800   0.500  1.00 90.00           H  \n"
+        "ATOM     24  N   CYX A   3       6.600   0.000   0.000  1.00 90.00           N  \n"
+        "ATOM     25  CA  CYX A   3       7.600   0.000   0.000  1.00 90.00           C  \n"
+        "ATOM     26  C   CYX A   3       9.100   0.000   0.000  1.00 90.00           C  \n"
+        "ATOM     27  O   CYX A   3       9.600   1.100   0.000  1.00 90.00           O  \n"
+        "ATOM     28  CB  CYX A   3       7.600  -1.500   0.000  1.00 90.00           C  \n"
+        "ATOM     29  SG  CYX A   3       5.830  -3.000   0.000  1.00 90.00           S  \n"
+        "ATOM     30  H   CYX A   3       6.600  -1.000   0.000  1.00 90.00           H  \n"
+        "ATOM     31  HA  CYX A   3       7.600   0.600   0.800  1.00 90.00           H  \n"
+        "ATOM     32  HB2 CYX A   3       6.900  -1.800   0.500  1.00 90.00           H  \n"
+        "ATOM     33  HB3 CYX A   3       8.500  -1.800   0.500  1.00 90.00           H  \n"
+        "TER\n"
+        "ATOM     34  P   DA  D   1      20.000  20.000  20.000  1.00 40.00           P  \n"
+    )
+    sys_c = system_from_pdb_path(pdb_in)
+    assert len(sys_c) == 3
+    # ALA digit-prefixed hydrogens 1H/2H/3H/1HB/2HB/3HB parsed -> hydrogen_mask[0] == False
+    assert sys_c.hydrogen_mask[0] is np.bool_(False)
+    # Disulfide CYX pair (SG-SG = 2.03 A) lacks HG -> hydrogen_mask[1,2] == False
+    assert sys_c.hydrogen_mask[1] is np.bool_(False)
+    assert sys_c.hydrogen_mask[2] is np.bool_(False)
+    assert sys_c.protonation_states is not None
+    assert list(sys_c.protonation_states) == ["", "CYX", "CYX"]
+    # Protein B-factors & occupancies preserved
+    assert sys_c.heavy_b_factors is not None
+    assert np.isclose(sys_c.heavy_b_factors[0, 1], 95.10, atol=1e-2)
+    assert sys_c.heavy_occupancies is not None
+    assert np.isclose(sys_c.heavy_occupancies[0, 1], 0.80, atol=1e-2)
+    # ACE cap and DA DNA nucleotide preserved as ATOM passthrough records & obstacles
+    assert sys_c.hetatm_records is not None
+    assert [(r.record_type, r.res_name, r.atom_name) for r in sys_c.hetatm_records] == [
+        ("ATOM", "ACE", "CH3"),
+        ("ATOM", "DA", "P"),
+    ]
+    assert sys_c.hetatm_coordinates is not None and sys_c.hetatm_coordinates.shape == (2, 3)
+
+    # Round-trip preserves ATOM record_type for ACE/DA and protein B-factor 95.10
+    pdb_out = tmp_path / "complex_out.pdb"
+    write_pdb_from_system(pdb_out, sys_c)
+    text = pdb_out.read_text(encoding="utf-8")
+    assert "95.10" in text
+    assert any(line.startswith("ATOM  ") and "ACE" in line for line in text.splitlines())
+    assert any(line.startswith("ATOM  ") and " DA " in line for line in text.splitlines())
+
+
+def test_gzip_multimodel_chain_break_cutoff_and_cif_wrapped_multiline(tmp_path):
+    # 1. Configurable chain_break_cutoff (0.0 disables stretched CGMD splitting)
+    stretched = tmp_path / "stretched.pdb"
+    stretched.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      2  CA  GLY A   2       6.000   0.000   0.000  1.00  0.00           C  \n"
+    )
+    sys_split = system_from_pdb_path(stretched, chain_break_cutoff=4.5)
+    assert list(sys_split.chain_ids) == [0, 1]
+    sys_joined = system_from_pdb_path(stretched, chain_break_cutoff=0.0)
+    assert list(sys_joined.chain_ids) == [0, 0]
+
+    # 2. Multi-MODEL PDB.GZ and CIF.GZ round-trip
+    f1 = sys_joined.clone()
+    f2 = sys_joined.clone()
+    f2.heavy_coordinates[:, 1, 0] += 2.0
+
+    pdb_gz = tmp_path / "traj.pdb.gz"
+    write_pdb_models(pdb_gz, [f1, f2])
+    with gzip.open(pdb_gz, "rt", encoding="utf-8") as fh:
+        raw_pdb = fh.read()
+    assert "MODEL        1" in raw_pdb and "MODEL        2" in raw_pdb
+    loaded_pdb = systems_from_pdb_path(pdb_gz, all_models=True, chain_break_cutoff=0.0)
+    assert len(loaded_pdb) == 2
+    assert np.allclose(loaded_pdb[1].heavy_coordinates[:, 1, 0], [2.0, 8.0])
+
+    cif_gz = tmp_path / "traj.cif.gz"
+    write_cif_models(cif_gz, [f1, f2])
+    loaded_cif = systems_from_cif_path(cif_gz, all_models=True, chain_break_cutoff=0.0)
+    assert len(loaded_cif) == 2
+    assert np.allclose(loaded_cif[1].heavy_coordinates[:, 1, 0], [2.0, 8.0])
+
+    # 3. mmCIF wrapped multi-line rows & semicolon text block & distinct label_asym_id
+    wrapped_cif = tmp_path / "wrapped.cif"
+    wrapped_cif.write_text(
+        "data_wrapped\n"
+        "_struct.title\n"
+        ";Multi-line\n"
+        "semicolon comment block\n"
+        ";\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n"
+        "_atom_site.label_atom_id\n"
+        "_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n"
+        "_atom_site.Cartn_x\n"
+        "_atom_site.Cartn_y\n"
+        "_atom_site.Cartn_z\n"
+        "ATOM CA ALA A 1\n"
+        "  0.0 0.0 0.0\n"
+        "ATOM CA GLY A 2\n"
+        "  3.8 0.0 0.0\n"
+    )
+    sys_w = system_from_cif_path(wrapped_cif)
+    assert len(sys_w) == 2
+    assert np.allclose(sys_w.heavy_coordinates[1, 1], [3.8, 0.0, 0.0])

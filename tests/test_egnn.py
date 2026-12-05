@@ -189,15 +189,7 @@ def test_complete_local_frame_egnn_equivariance_and_zero_distance(clf_egnn_insta
     h = torch.randn(6, 8)
     e = torch.tensor([[0, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 0]], dtype=torch.int64)
 
-    # Translation equivariance
-    t = torch.tensor([[5.0, -3.0, 2.5]])
-    nh1, nx1 = clf_egnn_instance(h, x, e)
-    nh2, nx2 = clf_egnn_instance(h, x + t, e)
-    assert torch.allclose(nh1, nh2, atol=1e-5)
-    assert torch.allclose(nx1 + t, nx2, atol=1e-5)
-
-    # Rotation equivariance (centered at origin so cross(xi, xj) rotates covariantly)
-    x_centered = x - x.mean(dim=0, keepdim=True)
+    # Default center_batch=False (m=0) is strictly SO(3)-equivariant around CA origin (0,0,0)
     q = torch.tensor([0.5, -0.5, 0.5, 0.5])
     q0, q1, q2, q3 = q
     rot = torch.tensor([
@@ -205,38 +197,50 @@ def test_complete_local_frame_egnn_equivariance_and_zero_distance(clf_egnn_insta
         [2 * (q1 * q2 + q0 * q3), 1 - 2 * (q1 ** 2 + q3 ** 2), 2 * (q2 * q3 - q0 * q1)],
         [2 * (q1 * q3 - q0 * q2), 2 * (q2 * q3 + q0 * q1), 1 - 2 * (q1 ** 2 + q2 ** 2)],
     ])
-    nh_r1, nx_r1 = clf_egnn_instance(h, x_centered, e)
-    nh_r2, nx_r2 = clf_egnn_instance(h, x_centered @ rot.T, e)
+    nh_r1, nx_r1 = clf_egnn_instance(h, x, e)
+    nh_r2, nx_r2 = clf_egnn_instance(h, x @ rot.T, e)
     assert torch.allclose(nh_r1, nh_r2, atol=1e-5)
     assert torch.allclose(nx_r1 @ rot.T, nx_r2, atol=1e-5)
 
-    # Zero-distance stability
-    nh_z, nx_z = clf_egnn_instance(h, torch.zeros_like(x), e)
+    # Legacy center_batch=True preserves global translation equivariance
+    clf_centered = CompleteLocalFrameEGNN(dim_features=8, num_layers=3, center_batch=True)
+    t = torch.tensor([[5.0, -3.0, 2.5]])
+    nh1, nx1 = clf_centered(h, x, e)
+    nh2, nx2 = clf_centered(h, x + t, e)
+    assert torch.allclose(nh1, nh2, atol=1e-5)
+    assert torch.allclose(nx1 + t, nx2, atol=1e-5)
+
+    # Zero-distance stability (forward AND backward gradients must stay finite, no 1/0 NaN)
+    x_zero = torch.zeros_like(x, requires_grad=True)
+    nh_z, nx_z = clf_egnn_instance(h, x_zero, e)
     assert torch.isfinite(nh_z).all()
     assert torch.isfinite(nx_z).all()
+    (nh_z.sum() + nx_z.sum()).backward()
+    assert x_zero.grad is not None
+    assert torch.isfinite(x_zero.grad).all()
 
 
-def test_complete_local_frame_egnn_batch_mean_centering_behavior(clf_egnn_instance):
-    """Verify intentional batch-level mean centering (egnn.py:243) for checkpoint fidelity."""
+def test_complete_local_frame_egnn_batch_independence_and_target_mask(clf_egnn_instance):
+    """Default center_batch=False makes disconnected graphs strictly batch-size independent."""
     torch.manual_seed(11)
-    # Two disconnected 3-node graphs in one batch
     x1 = torch.randn(3, 3)
     x2 = torch.randn(3, 3)
     x_base = torch.cat([x1, x2], dim=0)
     h = torch.randn(6, 8)
-    e = torch.tensor(
-        [[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5], [1, 2, 0, 2, 0, 1, 4, 5, 3, 5, 3, 4]],
-        dtype=torch.int64,
-    )
+    e1 = torch.tensor([[0, 0, 1, 1, 2, 2], [1, 2, 0, 2, 0, 1]], dtype=torch.int64)
+    e_both = torch.cat([e1, e1 + 3], dim=1)
 
-    _, out_base = clf_egnn_instance(h, x_base, e)
+    _, out_single = clf_egnn_instance(h[:3], x1, e1)
+    _, out_batched = clf_egnn_instance(h, x_base, e_both)
+    assert torch.allclose(out_single, out_batched[:3], atol=1e-5)
 
-    # Shifting ONLY graph 2 shifts the batch-level mean m, changing graph 1's local frame u2
+    # Shifting graph 2 cannot perturb graph 1
     x_shifted_g2 = torch.cat([x1, x2 + torch.tensor([[10.0, 0.0, 0.0]])], dim=0)
-    _, out_shifted_g2 = clf_egnn_instance(h, x_shifted_g2, e)
-    assert not torch.allclose(out_base[:3], out_shifted_g2[:3], atol=1e-4)
+    _, out_shifted_g2 = clf_egnn_instance(h, x_shifted_g2, e_both)
+    assert torch.allclose(out_batched[:3], out_shifted_g2[:3], atol=1e-5)
 
-    # Shifting the ENTIRE batch preserves exact global translation equivariance
-    shift = torch.tensor([[10.0, -4.0, 7.0]])
-    _, out_shifted_all = clf_egnn_instance(h, x_base + shift, e)
-    assert torch.allclose(out_base + shift, out_shifted_all, atol=1e-5)
+    # Final-layer target_mask pruning must produce identical updates on masked nodes
+    target_mask = torch.tensor([[1], [1], [0], [1], [0], [0]], dtype=torch.int64)
+    _, out_pruned = clf_egnn_instance(h, x_base, e_both, target_mask=target_mask)
+    active = target_mask.squeeze(-1) == 1
+    assert torch.allclose(out_pruned[active], out_batched[active], atol=1e-5)

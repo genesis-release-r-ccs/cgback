@@ -2,16 +2,28 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, work]
   pull_request:
-    branches: [main]
+    branches: [main, work]
 
 jobs:
   test-and-build:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.10"
+          - os: windows-latest
+            python-version: "3.10"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository
@@ -22,22 +34,27 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install Python 3.10
-        run: uv python install 3.10
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --dev
+        run: uv sync --dev --python ${{ matrix.python-version }}
 
       - name: Lint with ruff
         run: uvx ruff check src/ tests/
+
+      - name: Type-check with mypy
+        run: uv run mypy src/cgback
 
       - name: Run pytest
         run: uv run pytest
 
       - name: Build wheel and sdist
+        if: matrix.python-version == '3.10'
         run: uv build
 
-      - name: Verify packaged checkpoints and clean wheel contents
+      - name: Verify packaged checkpoints, py.typed, and clean wheel contents
+        if: matrix.python-version == '3.10'
         run: |
           uv run python -c "
           import glob, tarfile, zipfile
@@ -51,6 +68,10 @@ jobs:
           assert len(wheels) == 1 and len(sdists) == 1, (wheels, sdists)
           with zipfile.ZipFile(wheels[0]) as zf:
               names = zf.namelist()
+              meta = [n for n in names if n.endswith('/METADATA')][0]
+              meta_text = zf.read(meta).decode('utf-8')
+          assert 'Requires-Dist: rich' not in meta_text, meta_text
+          assert 'cgback/py.typed' in names, names
           wheel_ckpts = {n.rsplit('/', 1)[-1] for n in names if '/checkpoints/' in n and n.endswith('.pt')}
           assert wheel_ckpts == expected, wheel_ckpts
           assert not any('.agents/' in n or n.startswith('tests/') for n in names), names
@@ -58,4 +79,36 @@ jobs:
               tnames = tf.getnames()
           sdist_ckpts = {n.rsplit('/', 1)[-1] for n in tnames if '/checkpoints/' in n and n.endswith('.pt')}
           assert sdist_ckpts == expected, sdist_ckpts
+          "
+
+  openmm-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.10
+        run: uv python install 3.10
+
+      - name: Install dependencies with OpenMM
+        run: uv sync --dev --extra openmm --python 3.10
+
+      - name: Real OpenMM CPU energy minimization smoke tests
+        run: |
+          uv run cgback tests/data/cg_2lcn.pdb -o /tmp/omm_default.pdb -m S -d cpu -e --energy-minimization-max-iterations 50 --report /tmp/omm_default.json -q
+          uv run cgback tests/data/cg_2lcn.pdb -o /tmp/omm_harm.pdb -m S -d cpu -e --energy-minimization-ca-restraint 500 --energy-minimization-max-iterations 50 -q
+          uv run cgback tests/data/cg_his.pdb -o /tmp/omm_his.pdb -m S -d cpu -e --energy-minimization-force-field amber99sbildn --energy-minimization-solvent obc --energy-minimization-max-iterations 50 -q
+          uv run python -c "
+          import json, cgback
+          rep = json.loads(open('/tmp/omm_default.json').read())
+          assert rep['minimization_ran'] is True
+          assert rep['minimization_final_energy_kj'] is not None
+          assert rep['minimization_final_energy_kj'] <= rep['minimization_initial_energy_kj']
+          for p in ('/tmp/omm_default.pdb', '/tmp/omm_harm.pdb', '/tmp/omm_his.pdb'):
+              assert cgback.load(p).check_quality().is_clean, p
           "

@@ -1,5 +1,30 @@
 # Changes
 
+## 1.3.0 - 2026-12-05
+
+Changes since version 1.2.0:
+
+### Breaking changes
+
+- Replaced flat `Backmapper` keyword soup with structured frozen configs (`BackmapConfig`, `RefinementConfig`, `MinimizationConfig`, `CustomModelConfig`) and lazy model loading; unified `cgback.MinimizationError` and `cgback.minimization.MinimizationError` into one class.
+- Switched default `CompleteLocalFrameEGNN` local-frame origin to CA-centered (`center_batch=False`, `m = 0`), making inference strictly batch-size invariant and eliminating small-batch chirality collapse (existing `S`/`M`/`L` checkpoints remain fully compatible; regenerated golden fixtures).
+- Upgraded default OpenMM energy minimization force field from AMBER99SB-ILDN + OBC to **AMBER14SB (`amber14`) + GBn2 (`gbn2`)**, and decoupled `--energy-minimization-ignore-existing` (unpins existing non-CA atoms only) from `--energy-minimization-ca-restraint` (`frozen`, `free`, or harmonic `K` in `kJ/(mol*nm^2)`).
+- Dropped the `rich` runtime dependency in favor of a zero-dependency terminal UI (`--no-color`, `--ascii`, `-q/--quiet`); CLI output now writes strictly to `stderr`.
+
+### Features
+
+- **Coupled guided refinement**: Added differentiable obstacle & peptide-bond guidance during `fix_structure` resampling (`--no-guided-fixing`, `--guidance-strength`), dramatically accelerating convergence on dense complexes.
+- **Trajectories & ensembles**: Added `--all-models`, `-t/--trajectory` (optional `mdtraj`/`MDAnalysis` support for `.xtc`/`.dcd`/`.trr`/`.nc`), `--start`/`--stop`/`--stride`, SDEdit temporal coherence (`--temporal-coherence`, `--warm-start-step`), and `--num-samples K` ensemble generation.
+- **Real-world I/O**: Preserved non-protein `ATOM` residues (DNA/RNA, `ACE`/`NME`, PTMs, solvent/lipids) as rigid steric obstacles, protein B-factors/pLDDT & occupancies, protonation states, digit-prefixed hydrogens (`1HB`/`1H`), wwPDB col-14 alignment, Hybrid-36 residue numbers, `.pdb.gz`/`.cif.gz`, mmCIF `_cell`/`_symmetry` round-trips, and configurable `--chain-break-cutoff`.
+- **Quality & reporting**: Added `--check-only`, `--strict`, `--report [FILE]` JSON output (`QualityReport`, `BackmapReport`), peptide `C–N` (`[1.15, 1.55] Å`) and non-Pro *cis*-`ω` checks, `System.from_ca_coords()`, `.sequence`, and `py.typed` typing marker.
+- **OpenMM enhancements**: Added frozen steric obstacle spheres for `HETATM`/non-protein atoms, `--energy-minimization-pbc` with automatic cutoff clamping, safe skipping of isolated single-residue (`NTER | CTER`) fragments, selectable `--energy-minimization-force-field` / `--energy-minimization-solvent`, and real RMS force & initial/final energy reporting.
+
+### Performance & fixes
+
+- Added streaming `O(batch)` denoising, dynamic edge-budget batching (`--max-edges`), `--precision {fp32,bf16,fp16}`, `--compile`, precomputed non-persistent reverse-step scheduler buffers (zero GPU syncs), hoisted `MessageLayer` projections, fused `phi_u1/u2/u3`, final-layer edge pruning, and `sqrt(u + 1e-12)` backward stability.
+- Fixed `OXT` missing-atom heavy-mask destruction, decoupled `OXT` placement from `--skip-add-hydrogen`, fixed `CYX` hydrogen masking and disulfide-partner `HG` / follower amide-`H` incremental sync, replaced over-broad `[:5, :]` adjacent clash masking with exact 1–2/1–3 exclusions + pair-class cutoffs (`1.6 Å` heavy–heavy, `1.2 Å` heavy–H/H–H) + intra-residue clashes + atom-level `cKDTree`, upgraded ring penetration to `15 Å` signed-winding with bounding-sphere culling + reverse index + `SG–SG` checks, fixed planar/`NaN` chirality handling, and added unfixable `CA`-clash anti-starvation.
+- Eliminated global RNG mutation via local `torch.Generator` + `fork_rng`, adopted library-safe `NullHandler` logging, relaxed `numpy`/`scipy`/`torch` lower bounds, refactored E2E tests into modular suites, and expanded CI across Python 3.10–3.13 + real OpenMM CPU integration.
+
 ## 1.2.0 - 2026-12-05
 
 Changes since version 1.1.1:

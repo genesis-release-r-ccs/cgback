@@ -112,7 +112,7 @@ def test_gln_and_glu_sidechain_bond_penetration(res_name, atom_b):
 
     ring_atoms = ["CG", "CD1", "CE1", "CZ", "CE2", "CD2"]
     ring_coords = _make_phe_ring_coords()
-    for name, coord in zip(ring_atoms, ring_coords):
+    for name, coord in zip(ring_atoms, ring_coords, strict=True):
         system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
 
     enc = HEAVY_ATOM_TYPE_ENCODER[res_name]
@@ -140,7 +140,7 @@ def test_inter_residue_peptide_bond_penetration_and_chain_guards():
     n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
     system.heavy_coordinates[:, ca] = [[0.0, 0.0, 0.0], [3.5, 0.0, 0.0], [7.0, 0.0, 0.0]]
 
-    for name, coord in zip(["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords()):
+    for name, coord in zip(["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords(), strict=True):
         system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
 
     system.heavy_coordinates[1, c_slot] = [0.0, 0.0, -1.0]
@@ -199,7 +199,7 @@ def test_incremental_find_penetrations_and_update_penetrations():
     c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
     n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
     system.heavy_coordinates[:, ca] = [[0.0, 0.0, 0.0], [3.5, 0.0, 0.0], [7.0, 0.0, 0.0]]
-    for name, coord in zip(["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords()):
+    for name, coord in zip(["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords(), strict=True):
         system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
 
     # Initially no penetration
@@ -220,7 +220,9 @@ def test_incremental_find_penetrations_and_update_penetrations():
 
     # Move PHE[0] ring away -> penetration clears via update_ring_descriptors + update_penetrations
     for name, coord in zip(
-        ["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords(center=(0.0, 10.0, 0.0))
+        ["CG", "CD1", "CE1", "CZ", "CE2", "CD2"],
+        _make_phe_ring_coords(center=(0.0, 10.0, 0.0)),
+        strict=True,
     ):
         system.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
     update_ring_descriptors(system, rds, residue_indexes=[0])

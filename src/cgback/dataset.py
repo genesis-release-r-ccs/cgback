@@ -1,4 +1,8 @@
-from collections.abc import Sequence
+"""Local residue graph dataset and dynamic edge-budget batching for CGBack."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -33,16 +37,17 @@ __all__ = [
     "CONNECTIVITY_DECODER",
     "CONNECTIVITY_ENCODER",
     "Connectivity",
+    "EdgeBudgetBatchSampler",
+    "GraphDatasetItem",
+    "ProteinDataset",
     "RESIDUE_DECODER",
     "RESIDUE_ENCODER",
     "RESIDUE_NAME_LIST",
     "RESIDUE_ONE_TO_NUM_ATOMS",
     "RESIDUE_TYPE_321",
     "RESIDUE_TYPE_DECODER",
-    "GraphDatasetItem",
-    "process_mask",
     "build_dataset",
-    "ProteinDataset",
+    "process_mask",
 ]
 
 _NUM_ATOM_CLASSES = len(ATOM_ENCODER)
@@ -53,8 +58,12 @@ _RESIDUE_OFFSET = _NUM_ATOM_CLASSES
 _CONNECTIVITY_OFFSET = _NUM_ATOM_CLASSES + _NUM_RESIDUE_CLASSES
 _CA_ATOM_IDX = ATOM_ENCODER["CA"]
 
-_RESIDUE_TYPE_TO_ONE_LETTER: tuple[str, ...] = tuple(RESIDUE_TYPE_321[res3] for res3 in RESIDUE_TYPE_DECODER)
-_RESIDUE_TYPE_TO_DATASET_IDX: tuple[int, ...] = tuple(RESIDUE_ENCODER[res1] for res1 in _RESIDUE_TYPE_TO_ONE_LETTER)
+_RESIDUE_TYPE_TO_ONE_LETTER: tuple[str, ...] = tuple(
+    RESIDUE_TYPE_321[res3] for res3 in RESIDUE_TYPE_DECODER
+)
+_RESIDUE_TYPE_TO_DATASET_IDX: tuple[int, ...] = tuple(
+    RESIDUE_ENCODER[res1] for res1 in _RESIDUE_TYPE_TO_ONE_LETTER
+)
 
 _RESIDUE_TARGET_SLOT_INDICES: tuple[NDArray[np.intp], ...] = tuple(
     np.array(
@@ -105,12 +114,12 @@ class GraphDatasetItem:
     num_u: int | NDArray
 
 
-def process_mask(mask: str) -> NDArray:
+def process_mask(mask: str) -> NDArray[np.bool_]:
     num_elem = len(mask)
     pad_mask = "+" + mask + "+"
     new_mask = np.full(num_elem, True)
     for idx in range(num_elem):
-        if "-" in pad_mask[idx:idx + 3]:
+        if "-" in pad_mask[idx : idx + 3]:
             new_mask[idx] = False
     return new_mask
 
@@ -122,19 +131,17 @@ def build_dataset(
     cutoff: float,
     chains: list[NDArray] | None = None,
 ) -> dict[str, NDArray]:
-    # Initialize chains and masks
     if chains is None:
         chains = [np.ones(len(seq), dtype=np.uint64) for seq in sequences]
     if masks is None:
         masks = ["+" * len(seq) for seq in sequences]
 
-    # Count the number of graphs and find neighbors only for active residues
     total_h = 0
     total_u = 0
     total_g = 0
     active_indices_list: list[NDArray[np.intp]] = []
     neighbor_lists: list[list[list[int]] | NDArray] = []
-    for crd, seq, msk in zip(coordinates, sequences, masks):
+    for crd, seq, msk in zip(coordinates, sequences, masks, strict=True):
         proc_msk = process_mask(msk) if isinstance(msk, str) else np.asarray(msk, dtype=bool)
         crd_ca = crd[:, 1, :]
         valid_mask = np.isfinite(crd_ca).all(axis=1)
@@ -155,12 +162,10 @@ def build_dataset(
             neighbor_list = [[int(valid_indices[j]) for j in nbrs] for nbrs in raw_neighbors]
         neighbor_lists.append(neighbor_list)
         total_u += sum(len(neighbors) for neighbors in neighbor_list)
-        # The total number is the sum of each graph minus CA and OXT
         num_atoms = np.array([RESIDUE_ONE_TO_NUM_ATOMS[res] for res in seq], dtype=np.intp)
         total_h += int(num_atoms[active_idx].sum()) - 2 * num_graphs
         total_g += num_graphs
 
-    # Process data
     all_h = np.zeros((total_h, 3), dtype=np.uint8)
     all_u = np.zeros((total_u, 3), dtype=np.uint8)
     all_x = np.zeros((total_h, 3), dtype=np.float32)
@@ -170,20 +175,20 @@ def build_dataset(
     current_h = 0
     current_u = 0
     current_g = 0
-    for crd, seq, active_idx, ngh, chn in zip(coordinates, sequences, active_indices_list, neighbor_lists, chains):
+    for crd, seq, active_idx, ngh, chn in zip(
+        coordinates, sequences, active_indices_list, neighbor_lists, chains, strict=True
+    ):
         if len(active_idx) == 0:
             continue
-        for idx, neighbors in zip(active_idx.tolist(), ngh):
-            atm_f = []
-            atm_x = []
-            ctx_f = []
-            ctx_x = []
+        for idx, neighbors in zip(active_idx.tolist(), ngh, strict=True):
+            atm_f: list[NDArray[np.intp]] = []
+            atm_x: list[NDArray[np.float32]] = []
+            ctx_f: list[NDArray[np.intp]] = []
+            ctx_x: list[NDArray[np.float32]] = []
             for jdx in neighbors:
                 if idx == jdx:
                     for kdx, name in enumerate(ATOM_NAME_DICT[seq[jdx]]):
-                        if name == "OXT":
-                            continue
-                        if name == "PAD":
+                        if name == "OXT" or name == "PAD":
                             continue
                         a = ATOM_ENCODER[name]
                         r = RESIDUE_ENCODER[seq[jdx]]
@@ -214,34 +219,32 @@ def build_dataset(
             x = np.concatenate(atm_x)
             u = np.concatenate(ctx_f)
             w = np.concatenate(ctx_x)
-            assert len(h) == len(x)
-            assert len(u) == len(w)
             num_h = len(h)
             num_u = len(u)
 
             if np.isnan(x).any() or np.isnan(w).any():
                 continue
 
-            all_h[current_h: current_h + num_h] = h
-            all_x[current_h: current_h + num_h] = x
-            all_u[current_u: current_u + num_u] = u
-            all_w[current_u: current_u + num_u] = w
+            all_h[current_h : current_h + num_h] = h
+            all_x[current_h : current_h + num_h] = x
+            all_u[current_u : current_u + num_u] = u
+            all_w[current_u : current_u + num_u] = w
 
-            current_h = current_h + num_h
-            current_u = current_u + num_u
-            current_g = current_g + 1
+            current_h += num_h
+            current_u += num_u
+            current_g += 1
 
             all_h_offset[current_g] = current_h
             all_u_offset[current_g] = current_u
 
-    all_h = all_h[:current_h]
-    all_u = all_u[:current_u]
-    all_x = all_x[:current_h]
-    all_w = all_w[:current_u]
-    all_h_offset = all_h_offset[: current_g + 1]
-    all_u_offset = all_u_offset[: current_g + 1]
-
-    return {"h": all_h, "u": all_u, "x": all_x, "w": all_w, "h_offset": all_h_offset, "u_offset": all_u_offset}
+    return {
+        "h": all_h[:current_h],
+        "u": all_u[:current_u],
+        "x": all_x[:current_h],
+        "w": all_w[:current_u],
+        "h_offset": all_h_offset[: current_g + 1],
+        "u_offset": all_u_offset[: current_g + 1],
+    }
 
 
 class ProteinDataset(torch.utils.data.Dataset):
@@ -252,20 +255,30 @@ class ProteinDataset(torch.utils.data.Dataset):
         indexes: Sequence[int] | NDArray | None = None,
         noise: bool = True,
         tree: cKDTree | None = None,
+        *,
+        generator: torch.Generator | None = None,
+        init_coords: NDArray[np.float32] | None = None,
     ) -> None:
         self.system = system
         self.cutoff = cutoff
         self.noise = noise
+        self.generator = generator
+        self.init_coords = init_coords
 
         num_residues = len(system)
+        self.indexes: NDArray[np.intp]
         if indexes is None:
             self.indexes = np.arange(num_residues, dtype=np.intp)
         else:
-            idx_arr = np.asarray(indexes, dtype=np.intp).reshape(-1)
+            idx_arr: NDArray[np.intp] = np.asarray(indexes, dtype=np.intp).reshape(-1)
             if len(idx_arr) > 0:
-                idx_arr = np.where(idx_arr < 0, idx_arr + num_residues, idx_arr)
+                idx_arr = np.asarray(
+                    np.where(idx_arr < 0, idx_arr + num_residues, idx_arr), dtype=np.intp
+                )
                 if np.any((idx_arr < 0) | (idx_arr >= num_residues)):
-                    raise IndexError(f"Residue index out of bounds for system of length {num_residues}")
+                    raise IndexError(
+                        f"Residue index out of bounds for system of length {num_residues}"
+                    )
             self.indexes = idx_arr
 
         if num_residues > 0:
@@ -318,6 +331,18 @@ class ProteinDataset(torch.utils.data.Dataset):
             "num_graphs": len(self.indexes),
         }
 
+    def edge_counts(self) -> list[int]:
+        """Return directed edge count N*(N-1) for each item in this dataset."""
+        counts: list[int] = []
+        for item_idx, res_idx in enumerate(self.indexes.tolist()):
+            r_type = int(self.residue_types[res_idx])
+            num_h = _RESIDUE_NUM_TARGET_ATOMS[r_type]
+            nbrs = self.neighbor_lists[item_idx]
+            num_u = len(nbrs) if res_idx in nbrs else len(nbrs) + 1
+            n = num_h + num_u
+            counts.append(n * (n - 1))
+        return counts
+
     def __len__(self) -> int:
         return len(self.indexes)
 
@@ -353,13 +378,53 @@ class ProteinDataset(torch.utils.data.Dataset):
         ctx_indices = [idx, *other_neighbors]
         center_ca = self.ca_coords[idx]
         w = torch.from_numpy(self.ca_coords[ctx_indices] - center_ca)
-        if self.noise:
-            x = torch.randn((num_h, 3), dtype=torch.float32)
+
+        if self.init_coords is not None:
+            slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
+            x = torch.from_numpy(
+                np.ascontiguousarray(self.init_coords[item_idx, slots, :], dtype=np.float32)
+            )
+        elif self.noise:
+            if self.generator is not None:
+                x = torch.randn((num_h, 3), dtype=torch.float32, generator=self.generator)
+            else:
+                x = torch.randn((num_h, 3), dtype=torch.float32)
         else:
             slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
-            x = torch.from_numpy(self.system.heavy_coordinates[idx, slots, :].astype(np.float32) - center_ca)
+            x = torch.from_numpy(
+                self.system.heavy_coordinates[idx, slots, :].astype(np.float32) - center_ca
+            )
         xw = torch.cat((x, w), dim=0)
 
-        e = _complete_graph_edges(num_nodes).clone()
-
+        # Shared read-only template: collate_fn concatenates into a fresh tensor before offsetting
+        e = _complete_graph_edges(num_nodes)
         return GraphDatasetItem(hu, xw, e, num_h, num_u)
+
+
+class EdgeBudgetBatchSampler(torch.utils.data.Sampler[list[int]]):
+    """Order-preserving dynamic batch sampler capped by both max_graphs and max_edges."""
+
+    def __init__(
+        self,
+        edge_counts: Sequence[int],
+        max_graphs: int,
+        max_edges: int,
+    ) -> None:
+        self._batches: list[list[int]] = []
+        current: list[int] = []
+        current_edges = 0
+        for idx, edges in enumerate(edge_counts):
+            if current and (len(current) >= max_graphs or current_edges + edges > max_edges):
+                self._batches.append(current)
+                current = []
+                current_edges = 0
+            current.append(idx)
+            current_edges += edges
+        if current:
+            self._batches.append(current)
+
+    def __iter__(self) -> Iterator[list[int]]:
+        return iter(self._batches)
+
+    def __len__(self) -> int:
+        return len(self._batches)

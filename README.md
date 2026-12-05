@@ -23,20 +23,21 @@ uv tool install cgback
 
 ### 🧩 Dependencies
 
-CGBack requires **Python 3.10 or higher** and the following Python packages:
+CGBack requires **Python 3.10 or higher** and only three core scientific dependencies:
 
-| Package  | Version  | Description                     |
-|----------|----------|---------------------------------|
-| `numpy`  | ≥ 2.1.0  | Numerical computations          |
-| `scipy`  | ≥ 1.15.0 | Scientific computing utilities  |
-| `torch`  | ≥ 2.5.0  | PyTorch deep learning framework |
-| `rich`   | ≥ 13.9.4 | Pretty terminal output          |
+| Package | Version  | Description                     |
+|---------|----------|---------------------------------|
+| `numpy` | ≥ 1.26.0 | Numerical computations          |
+| `scipy` | ≥ 1.13.0 | Scientific computing utilities  |
+| `torch` | ≥ 2.4.0  | PyTorch deep learning framework |
 
-Additionally, to enable energy minimization, CGBack requires the following Python package:
+Optional extras:
 
-| Package  | Version  | Description                     |
-|----------|----------|---------------------------------|
-| `openmm` | ≥ 8.2.0  | Molecular dynamics              |
+| Extra            | Package  | Version  | Description                                       |
+|------------------|----------|----------|---------------------------------------------------|
+| `openmm`         | `openmm` | ≥ 8.2.0  | In-memory OpenMM energy minimization (CPU/OpenCL) |
+| `openmm-cuda12`  | `openmm` | ≥ 8.2.0  | In-memory OpenMM energy minimization (CUDA 12)    |
+| `traj`           | `mdtraj` | ≥ 1.10.0 | MD trajectory streaming (`.xtc`/`.dcd`/`.trr`/`.nc`) |
 
 ### 🔧 Specific Sources (optional)
 
@@ -160,11 +161,11 @@ ATOM      4  CA  LYS B   2      ...
 TER
 ```
 
-### Preserved metadata, `HETATM` records, and multi-model inputs
+### Preserved metadata, `HETATM` / non-protein records, and multi-model inputs
 
-CGBack preserves original chain IDs, residue numbering, insertion codes, `CRYST1` records, and non-protein `HETATM` records (such as ligands, ions, or waters) when reading and writing PDB or mmCIF files. Preserved `HETATM` atoms are treated as steric clash obstacles during refinement by default.
+CGBack preserves original chain IDs, residue numbering (including Hybrid-36 beyond 9999), insertion codes, protein B-factors/pLDDT & occupancies, `CRYST1` / mmCIF `_cell` unit cells, and both `HETATM` and non-protein `ATOM` records (such as DNA/RNA, `ACE`/`NME` caps, ligands, ions, or waters) across `.pdb`, `.cif`, `.pdb.gz`, and `.cif.gz` files. Preserved non-protein atoms are treated as rigid steric obstacles during both structure refinement and OpenMM energy minimization.
 
-For multi-`MODEL` PDB or mmCIF inputs, CGBack parses the first model and emits a warning if additional models are present.
+For multi-`MODEL` PDB or mmCIF inputs, CGBack parses the first model by default and warns if additional models are present; pass `--all-models` to backmap every model (optionally with `--temporal-coherence` for SDEdit warm-start trajectories).
 
 ## 📚 Examples
 
@@ -184,11 +185,12 @@ cgback input.pdb -o out.cif # Input in PDB, output in PDBx/mmCIF format
 cgback input.cif -o out.pdb # Input in PDBx/mmCIF format, output in PDB format
 ```
 
-Backmapping using GPU:
+Backmapping using GPU (or automatic device detection):
 
 ```bash
-cgback input.pdb -d cuda # on CUDA systems
-cgback input.pdb -d mps  # on Apple systems
+cgback input.pdb -d auto  # automatically picks cuda -> mps -> cpu
+cgback input.pdb -d cuda  # on CUDA systems (or cuda:0, cuda:1)
+cgback input.pdb -d mps   # on Apple systems
 ```
 
 Backmapping using different models:
@@ -199,10 +201,28 @@ cgback input.pdb -m M  # Medium model (default)
 cgback input.pdb -m L  # Large model
 ```
 
-Verbose output and logging:
+Compressed formats, JSON quality reports, and check-only auditing:
 
 ```bash
-cgback input.pdb -v
+cgback input.pdb.gz -o out.cif.gz --report            # writes out.json alongside output
+cgback existing_all_atom.pdb --check-only --strict    # audit clashes/rings/chirality/peptide geometry
+```
+
+Multi-model trajectories, SDEdit temporal coherence, and multi-conformer ensembles:
+
+```bash
+cgback traj.pdb -o aa_traj.pdb --all-models --temporal-coherence
+cgback top.pdb -t traj.xtc -o aa_traj.pdb --stride 10 --temporal-coherence
+cgback input.pdb -o ensemble.pdb --num-samples 5
+```
+
+Terminal UI controls (all CLI status output writes to `stderr`):
+
+```bash
+cgback input.pdb -v          # verbose per-iteration details
+cgback input.pdb -q          # single-line quiet summary
+cgback input.pdb --ascii     # pure ASCII output
+cgback input.pdb --no-color  # disable ANSI color (also respects NO_COLOR)
 ```
 
 Save intermediate files:
@@ -211,37 +231,51 @@ Save intermediate files:
 cgback input.pdb -k
 ```
 
-Energy Minimization with OpenMM (requires enabling support for OpenMM):
+Energy minimization with OpenMM (default: AMBER14SB + GBn2 with frozen Cα atoms):
 
 ```bash
 cgback input.pdb -e
+cgback input.pdb -e --energy-minimization-ca-restraint 500  # harmonic Cα restraint (kJ/(mol·nm²))
+cgback input.pdb -e --energy-minimization-pbc               # periodic boundary conditions from CRYST1/_cell
 ```
 
 ## 🧪 Advanced Usage
 
-Generate different outputs with controlled random seeds:
+Generate different outputs with controlled random seeds (or `-s none` for unseeded randomness):
 
 ```bash
 cgback input.pdb -s 1
-cgback input.pdb -s 2
+cgback input.pdb -s none
 ```
 
-Specify the number of diffusion steps manually:
+Specify diffusion steps, dynamic edge-budget batching, or mixed precision:
 
 ```bash
-cgback input.pdb -n 150
+cgback input.pdb -n 50 --max-edges 200000 --precision bf16
 ```
 
-Change batch size for larger or smaller memory usage:
+Configure chain-break splitting for stretched CGMD backbones (`0` disables distance-based splitting):
 
 ```bash
-cgback input.pdb -b 128
+cgback cgmd.pdb --chain-break-cutoff 6.0
 ```
 
-Customize energy minimization tolerance and iterations (in this case with a tolerance of 5.0 kJ/mol and 1000 minimization iterations):
+Tune or disable differentiable obstacle/peptide guidance during structure refinement:
 
 ```bash
-cgback input.pdb -e --energy-minimization-tolerance 5.0 --energy-minimization-max-iterations 1000
+cgback input.pdb --guidance-strength 0.3
+cgback input.pdb --no-guided-fixing
+```
+
+Customize energy minimization force field, solvent, restraints, tolerance, and iterations:
+
+```bash
+cgback input.pdb -e \
+  --energy-minimization-force-field amber14 \
+  --energy-minimization-solvent gbn2 \
+  --energy-minimization-ca-restraint frozen \
+  --energy-minimization-tolerance 5.0 \
+  --energy-minimization-max-iterations 1000
 ```
 
 Skip fixing atomic clashes during refinement:
@@ -258,34 +292,56 @@ cgback input.pdb --skip-add-hydrogen --skip-fix-structure
 
 ## 🐍 Python API
 
-CGBack can also be used directly from Python without invoking the CLI.
+CGBack provides a typed, library-safe Python API (does not mutate global RNGs or attach stderr log handlers).
 
-One-shot backmapping from a file path:
+One-shot backmapping from a file path or in-memory Cα coordinates:
 
 ```python
+import numpy as np
 import cgback
 
-system = cgback.backmap("input.pdb", "out.pdb", model="M", device="cuda")
+# From a file
+system = cgback.backmap("input.pdb", "out.pdb", model="M", device="auto")
+
+# Directly from Cα coordinates and 1-letter sequence
+ca_coords = np.zeros((3, 3), dtype=np.float32)
+ca_coords[:, 0] = [0.0, 3.8, 7.6]
+cg_sys = cgback.System.from_ca_coords(ca_coords, "AGS")
+aa_sys = cgback.backmap(cg_sys, model="S")
+report = aa_sys.check_quality()
+print(aa_sys.sequence, report.is_clean)
 ```
 
-Or step by step with `load`, `backmap`, and `write`:
+Reusable `Backmapper` with structured configs and reports:
 
 ```python
 import cgback
 
-system = cgback.load("input.pdb")
-all_atom = cgback.backmap(system, model="M", device="cuda")
-cgback.write(all_atom, "out.cif")
+cfg = cgback.BackmapConfig(
+    model="M",
+    device="auto",
+    precision="bf16",
+    refinement=cgback.RefinementConfig(guided=True, max_iterations=200),
+    minimization=cgback.MinimizationConfig(enabled=True, ca_restraint=500.0),
+)
+engine = cgback.Backmapper(config=cfg)
+aa_sys, report = engine.backmap_with_report(cgback.load("input.pdb"))
+report.write_json("out.json")
 ```
 
-To process multiple structures without reloading model weights, reuse a `Backmapper` instance:
+Trajectory backmapping with SDEdit temporal coherence:
 
 ```python
 import cgback
 
-engine = cgback.Backmapper(model="M", device="cuda")
-for inp, out in [("frame1.pdb", "aa1.pdb"), ("frame2.pdb", "aa2.pdb")]:
-    engine.backmap_file(inp, out)
+frames, report = cgback.backmap_trajectory(
+    "cg_traj.pdb",
+    "aa_traj.pdb",
+    model="M",
+    device="auto",
+    temporal_coherence=True,
+    warm_start_step=8,
+)
 ```
 
 ## ✨ Extra Usage

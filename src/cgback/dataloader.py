@@ -1,3 +1,7 @@
+"""Batch collation for CGBack residue graphs."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import numpy as np
@@ -17,7 +21,9 @@ class GraphDataloaderItem:
     mask: Tensor
 
 
-def _extract_node_count(value: int | np.integer | np.ndarray | Tensor | list[int] | tuple[int, ...]) -> int:
+def _extract_node_count(
+    value: int | np.integer | np.ndarray | Tensor | list[int] | tuple[int, ...]
+) -> int:
     if isinstance(value, (np.ndarray, Tensor, list, tuple)):
         return int(value[0])
     return int(value)
@@ -34,26 +40,23 @@ def collate_fn(batch: list[GraphDatasetItem]) -> GraphDataloaderItem:
             mask=torch.empty((0, 1), dtype=torch.int64),
         )
 
-    # Step 1: get data
     hu = torch.cat([data.hu for data in batch], dim=0)
     xw = torch.cat([data.xw for data in batch], dim=0)
     e = torch.cat([data.e for data in batch], dim=1)
     num_h_list = [_extract_node_count(data.num_h) for data in batch]
     num_u_list = [_extract_node_count(data.num_u) for data in batch]
 
-    # Step 2: initialize mask
     mask = torch.zeros((xw.shape[0], 1), dtype=torch.int64)
 
-    # Step 3: calculate offsets
     offset_node = 0
     offset_edge = 0
-    for data, n_h, n_u in zip(batch, num_h_list, num_u_list):
+    for data, n_h, n_u in zip(batch, num_h_list, num_u_list, strict=True):
         num_node = n_h + n_u
         num_edge = data.e.shape[1]
         if num_edge > 0:
-            e[:, offset_edge: offset_edge + num_edge] += offset_node
+            e[:, offset_edge : offset_edge + num_edge] += offset_node
         if n_h > 0:
-            mask[offset_node: offset_node + n_h] = 1
+            mask[offset_node : offset_node + n_h] = 1
         offset_node += num_node
         offset_edge += num_edge
 

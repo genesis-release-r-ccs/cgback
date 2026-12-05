@@ -1,17 +1,16 @@
 import logging
 import math
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
 import cgback
-from cgback.backmapper import Backmapper
-from cgback.clash import build_clash_neighbor_list, find_clashes
-from cgback.hydrogen import find_incorrect_chiral_centers
-from cgback.parser import BACKBONE_ATOM_TYPE_ENCODER, RESIDUE_TYPE_ENCODER
+import cgback.refinement as refinement_mod
+from cgback import BackmapConfig, Backmapper, RefinementConfig, check_quality
+from cgback.clash import find_clashes
+from cgback.hydrogen import find_incorrect_chiral_centers, find_peptide_geometry_errors
 from cgback.penetration import (
     build_ring_neighbor_list,
     find_penetrations,
@@ -19,51 +18,16 @@ from cgback.penetration import (
     initialize_ring_descriptors,
 )
 from cgback.system import HetatmRecord, System
+from cgback.topology import BACKBONE_ATOM_TYPE_ENCODER, RESIDUE_TYPE_ENCODER
 
 DATA_DIR = Path(__file__).parent / "data"
-
-
-def _legacy_args(**overrides):
-    defaults = dict(
-        INPUT=None,
-        output="out.pdb",
-        model="M",
-        num_timesteps=None,
-        device="cpu",
-        batch=1024,
-        seed=42,
-        keep=False,
-        energy_minimization=False,
-        ignore_existing=False,
-        verbose=False,
-        help=False,
-        fix_structure_model="M",
-        fix_structure_max_iterations=1000,
-        energy_minimization_cutoff=30.0,
-        energy_minimization_tolerance=10.0,
-        energy_minimization_max_iterations=0,
-        energy_minimization_log_interval=50,
-        energy_minimization_ignore_existing=False,
-        skip_sampling=False,
-        skip_add_hydrogen=False,
-        skip_fix_structure=False,
-        skip_fix_structure_clashes=False,
-        custom_model_checkpoint_path=None,
-        custom_model_num_timesteps=None,
-        custom_model_num_layers=None,
-        custom_model_dim_hidden=None,
-        custom_model_cutoff=None,
-        debug=False,
-    )
-    defaults.update(overrides)
-    return SimpleNamespace(**defaults)
 
 
 def _assert_pdb_matches(out_path: Path, ref_path: Path, abs_tol: float) -> None:
     out_lines = out_path.read_text(encoding="utf-8").splitlines()
     ref_lines = ref_path.read_text(encoding="utf-8").splitlines()
     assert len(out_lines) == len(ref_lines)
-    for out, ref in zip(out_lines, ref_lines):
+    for out, ref in zip(out_lines, ref_lines, strict=True):
         if out.startswith("ATOM"):
             assert out[:30] == ref[:30]
             assert math.isclose(float(out[30:38].strip()), float(ref[30:38].strip()), abs_tol=abs_tol)
@@ -78,30 +42,27 @@ def _assert_cif_matches(out_path: Path, ref_path: Path, abs_tol: float) -> None:
     out_lines = out_path.read_text(encoding="utf-8").splitlines()
     ref_lines = ref_path.read_text(encoding="utf-8").splitlines()
     assert len(out_lines) == len(ref_lines)
-    for out, ref in zip(out_lines, ref_lines):
+    for out, ref in zip(out_lines, ref_lines, strict=True):
         if out.startswith("ATOM"):
-            assert out[:40] == ref[:40]
-            assert math.isclose(float(out[40:50].strip()), float(ref[40:50].strip()), abs_tol=abs_tol)
-            assert math.isclose(float(out[51:61].strip()), float(ref[51:61].strip()), abs_tol=abs_tol)
-            assert math.isclose(float(out[62:72].strip()), float(ref[62:72].strip()), abs_tol=abs_tol)
-            assert out[72:] == ref[72:]
+            out_toks = out.split()
+            ref_toks = ref.split()
+            assert len(out_toks) == len(ref_toks)
+            assert out_toks[:10] == ref_toks[:10]
+            for c_idx in (10, 11, 12):
+                assert math.isclose(float(out_toks[c_idx]), float(ref_toks[c_idx]), abs_tol=abs_tol)
+            assert out_toks[13:] == ref_toks[13:]
         else:
             assert out == ref
 
 
 def _assert_physical_invariants(out_path: Path, *, check_clashes: bool = True) -> None:
     system = cgback.load(out_path)
-    ring_indexes = find_residues_with_rings(system)
-    ring_nl = build_ring_neighbor_list(system, ring_indexes)
-    ring_ds = initialize_ring_descriptors(system, ring_indexes)
-    assert find_penetrations(system, ring_ds, ring_nl) == []
-
-    _, num_wrong_chiral = find_incorrect_chiral_centers(system)
-    assert num_wrong_chiral == 0
-
+    q = check_quality(system, check_clashes=check_clashes)
+    assert q.num_ring_penetrations == 0
+    assert q.num_chirality_errors == 0
     if check_clashes:
-        clash_nl = build_clash_neighbor_list(system)
-        assert find_clashes(system, clash_nl) == []
+        assert q.num_clashes == 0
+        assert q.num_peptide_errors == 0
 
     c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
     n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
@@ -111,12 +72,14 @@ def _assert_physical_invariants(out_path: Path, *, check_clashes: bool = True) -
             n_coord = system.heavy_coordinates[i + 1, n_slot]
             if np.isfinite(c_coord).all() and np.isfinite(n_coord).all():
                 dist = float(np.linalg.norm(n_coord - c_coord))
-                assert 0.9 <= dist <= 1.7, f"Bad C[{i}]-N[{i + 1}] distance: {dist:.3f}"
+                assert 1.15 <= dist <= 1.55, f"Bad C[{i}]-N[{i + 1}] distance: {dist:.3f}"
 
 
-def test_cgback_app_initialization():
-    args = _legacy_args(INPUT="foo")
-    Backmapper(args)
+def test_backmapper_config_initialization():
+    cfg = BackmapConfig(model="S", device="cpu", seed=42)
+    bm = Backmapper(config=cfg)
+    assert bm.config == cfg
+    assert bm.model is None  # lazy loading
 
 
 GOLDEN_CASES = [
@@ -128,7 +91,7 @@ GOLDEN_CASES = [
     pytest.param(
         "cg_1a0s.pdb",
         "aa_1a0s.pdb",
-        {"skip_fix_structure_clashes": True},
+        {"refinement": RefinementConfig(check_clashes=False)},
         1e-2,
         False,
         id="ring_penetration_1a0s",
@@ -142,7 +105,11 @@ GOLDEN_CASES = [
     pytest.param(
         "aa_2lcn.pdb",
         "aa_2lcn.pdb",
-        {"skip_sampling": True, "skip_add_hydrogen": True, "skip_fix_structure": True},
+        {
+            "skip_sampling": True,
+            "skip_add_hydrogen": True,
+            "refinement": RefinementConfig(enabled=False),
+        },
         1e-3,
         True,
         id="skip_all",
@@ -158,7 +125,7 @@ GOLDEN_CASES = [
     pytest.param(
         "aa_1a0s_with_penetration.pdb",
         "aa_1a0s_without_penetration.pdb",
-        {"skip_fix_structure_clashes": True},
+        {"refinement": RefinementConfig(check_clashes=False)},
         1e-3,
         False,
         id="fix_aa_penetration",
@@ -189,33 +156,35 @@ def test_cgback_golden_regression(tmp_path, inp_name, ref_name, kwargs, abs_tol,
 
 def test_1a0s_full_clash_fixing_invariants(tmp_path):
     out_file = tmp_path / "aa_1a0s_full.pdb"
-    app = Backmapper(model="M", device="cpu", seed=42, skip_fix_structure_clashes=False)
+    app = Backmapper(model="M", device="cpu", seed=42)
     app.backmap_file(DATA_DIR / "cg_1a0s.pdb", out_file)
     _assert_physical_invariants(out_file, check_clashes=True)
 
 
+def test_batch_size_one_no_chirality_collapse():
+    """With center_batch=False (m=0), batch_size=1 achieves clean chirality on cg_2lcn."""
+    sys_b1 = cgback.backmap(DATA_DIR / "cg_2lcn.pdb", model="S", device="cpu", batch_size=1, seed=42)
+    sys_b1024 = cgback.backmap(DATA_DIR / "cg_2lcn.pdb", model="S", device="cpu", batch_size=1024, seed=42)
+    assert sys_b1.check_quality().is_clean
+    assert sys_b1024.check_quality().is_clean
+
+
 def test_fix_structure_draws_fresh_noise_across_iterations(monkeypatch):
     system = cgback.load(DATA_DIR / "aa_1a0s_with_penetration.pdb")
-    app = Backmapper(model="S", fix_structure_model="S", device="cpu", seed=42)
+    app = Backmapper(model="S", device="cpu", seed=42)
 
-    # Create an artificial clash on two non-adjacent residues and force 2 iterations
     system.heavy_coordinates[0, 5] = system.heavy_coordinates[2, 5]
     captured_noise = []
-    orig_denoise = app.denoise_graphs
+    orig_denoise = app._denoise_dataset_streaming
 
-    def spy_denoise(dataloader, *, model=None):
-        batch = next(iter(dataloader))
-        mask = batch.mask.squeeze(-1) == 1
-        captured_noise.append(batch.xw[mask].clone())
-        # Keep the clash alive after iteration 0 so iteration 1 must resample with fresh noise
-        result = orig_denoise(dataloader, model=model)
-        return result
+    def spy_denoise(dataset, *, model, **kwargs):
+        item = dataset[0]
+        captured_noise.append(item.xw[: int(item.num_h)].clone())
+        return orig_denoise(dataset, model=model, **kwargs)
 
-    monkeypatch.setattr(app, "denoise_graphs", spy_denoise)
+    monkeypatch.setattr(app, "_denoise_dataset_streaming", spy_denoise)
 
-    # Force clash after iteration 0 by placing residue 5 and 7 CB atoms together twice
-    orig_update_clashes = cgback.backmapper.update_clashes
-
+    orig_update_clashes = refinement_mod.update_clashes
     call_count = {"n": 0}
 
     def wrapped_update_clashes(*args, **kwargs):
@@ -225,71 +194,80 @@ def test_fix_structure_draws_fresh_noise_across_iterations(monkeypatch):
             return [(0, 2)]
         return res
 
-    monkeypatch.setattr(cgback.backmapper, "update_clashes", wrapped_update_clashes)
-    app.fix_structure(system)
+    monkeypatch.setattr(refinement_mod, "update_clashes", wrapped_update_clashes)
+    app.backmap(system, skip_sampling=True, skip_add_hydrogen=True, inplace=True)
 
     assert len(captured_noise) >= 2
     assert not torch.equal(captured_noise[0], captured_noise[1])
 
 
 def test_fix_structure_reuses_primary_model_and_restores_timesteps(monkeypatch):
-    app = Backmapper(
-        model="S",
-        num_timesteps=5,
-        fix_structure_model="S",
-        device="cpu",
-        seed=42,
-    )
+    app = Backmapper(model="S", num_timesteps=5, device="cpu", seed=42)
+    app._ensure_primary_model()
     assert app.model is not None
     assert app.model.num_timesteps == 5
 
     load_calls = []
-    orig_build = app._build_and_load_model
+    orig_load = cgback.backmapper.load_diffuser_model
 
-    def spy_build(*args, **kwargs):
+    def spy_load(*args, **kwargs):
         load_calls.append(args)
-        return orig_build(*args, **kwargs)
+        return orig_load(*args, **kwargs)
 
-    monkeypatch.setattr(app, "_build_and_load_model", spy_build)
+    monkeypatch.setattr(cgback.backmapper, "load_diffuser_model", spy_load)
 
     observed_fix_timesteps = []
-    orig_denoise = app.denoise_graphs
+    orig_denoise = app._denoise_dataset_streaming
 
-    def spy_denoise(dataloader, *, model=None):
+    def spy_denoise(dataset, *, model, **kwargs):
         observed_fix_timesteps.append(model.num_timesteps)
         assert model is app.model
-        return orig_denoise(dataloader, model=model)
+        return orig_denoise(dataset, model=model, **kwargs)
 
-    monkeypatch.setattr(app, "denoise_graphs", spy_denoise)
+    monkeypatch.setattr(app, "_denoise_dataset_streaming", spy_denoise)
 
     system = cgback.load(DATA_DIR / "aa_1a0s_with_penetration.pdb")
-    app.fix_structure(system, skip_fix_structure_clashes=True)
+    app.backmap(
+        system,
+        skip_sampling=True,
+        skip_add_hydrogen=True,
+        refinement=RefinementConfig(check_clashes=False),
+        inplace=True,
+    )
 
     assert load_calls == []
     assert observed_fix_timesteps and all(t == 20 for t in observed_fix_timesteps)
     assert app.model.num_timesteps == 5
 
-    # Even if an error occurs mid-fix_structure, finally restores timesteps
-    def fail_denoise(dataloader, *, model=None):
+    # Even if an error occurs mid-refinement, finally restores timesteps
+    def fail_denoise(dataset, *, model, **kwargs):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(app, "denoise_graphs", fail_denoise)
+    monkeypatch.setattr(app, "_denoise_dataset_streaming", fail_denoise)
     system2 = cgback.load(DATA_DIR / "aa_1a0s_with_penetration.pdb")
     with pytest.raises(RuntimeError, match="boom"):
-        app.fix_structure(system2, skip_fix_structure_clashes=True)
+        app.backmap(
+            system2,
+            skip_sampling=True,
+            skip_add_hydrogen=True,
+            refinement=RefinementConfig(check_clashes=False),
+            inplace=True,
+        )
     assert app.model.num_timesteps == 5
 
 
 def test_fix_structure_caches_separate_fix_model_without_clobbering_primary():
-    app = Backmapper(model="S", fix_structure_model="M", device="cpu", seed=42)
+    app = Backmapper(
+        model="S",
+        device="cpu",
+        seed=42,
+        refinement=RefinementConfig(model="M"),
+    )
+    sys1 = cgback.load(DATA_DIR / "cg_2lcn.pdb")
+    app.backmap(sys1, inplace=True)
     primary_model = app.model
     assert primary_model is not None
     assert primary_model.num_layers == 2
-
-    sys1 = cgback.load(DATA_DIR / "cg_2lcn.pdb")
-    app.backmap(sys1, inplace=True)
-    assert app.model is primary_model
-    assert app.model.num_layers == 2
     assert app._fix_model is not None
     assert app._fix_model is not primary_model
     assert app._fix_model.num_layers == 3
@@ -306,48 +284,44 @@ def test_fix_structure_warns_on_unsolved_clashes_at_max_iterations(caplog):
     logger.setLevel(logging.INFO)
     app = Backmapper(
         model="S",
-        fix_structure_model="S",
-        fix_structure_max_iterations=0,
         device="cpu",
         seed=42,
+        refinement=RefinementConfig(max_iterations=0),
         logger=logger,
     )
     system = cgback.load(DATA_DIR / "aa_2lcn.pdb")
-    # Force an obvious sidechain clash between residues 0 and 5
     system.heavy_coordinates[0, 5] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
     system.heavy_coordinates[5, 5] = np.array([0.1, 0.0, 0.0], dtype=np.float32)
 
     with caplog.at_level(logging.WARNING, logger="cgback.test.unsolved_clashes"):
-        app.fix_structure(system)
+        app.backmap(system, skip_sampling=True, skip_add_hydrogen=True, inplace=True)
 
-    assert "Maximum number of iterations reached" in caplog.text
-    assert "Number of unsolved clashes:" in caplog.text
+    assert "Maximum refinement iterations" in caplog.text
+    assert "clashes" in caplog.text
 
 
 def test_fix_structure_incremental_matches_full_system():
     system = cgback.load(DATA_DIR / "cg_1a0s.pdb")
-    app = Backmapper(model="S", fix_structure_model="S", device="cpu", seed=42)
-    app.sampling(system)
-    app.add_hydrogen_atoms(system)
-    app.fix_structure(system)
+    app = Backmapper(model="S", device="cpu", seed=42)
+    app.backmap(system, inplace=True)
 
     ring_indexes = find_residues_with_rings(system)
     ring_nl = build_ring_neighbor_list(system, ring_indexes)
     ring_ds = initialize_ring_descriptors(system, ring_indexes)
     assert find_penetrations(system, ring_ds, ring_nl) == []
     assert find_incorrect_chiral_centers(system)[1] == 0
-    assert find_clashes(system, build_clash_neighbor_list(system)) == []
+    assert find_clashes(system) == []
+    assert find_peptide_geometry_errors(system) == []
 
 
 def test_fix_structure_handles_hetatm_clash(caplog):
     logger = logging.getLogger("cgback.test.hetatm_clash")
-    logger.setLevel(logging.INFO)
+    logger.setLevel(logging.DEBUG)
     app = Backmapper(
         model="S",
-        fix_structure_model="S",
-        fix_structure_max_iterations=1,
         device="cpu",
         seed=42,
+        refinement=RefinementConfig(max_iterations=1),
         logger=logger,
     )
     system = System(
@@ -359,19 +333,18 @@ def test_fix_structure_handles_hetatm_clash(caplog):
         heavy_mask=np.array([True], dtype=bool),
         hydrogen_mask=np.array([True], dtype=bool),
         hetatm_records=[
-            HetatmRecord("ZN", " ", "ZN", "A", 10, " ", 1.5, 0.0, 0.0, element="ZN")
+            HetatmRecord("ZN", " ", "ZN", "A", 10, " ", 2.0, 0.0, 0.0, element="ZN")
         ],
-        hetatm_coordinates=np.array([[1.5, 0.0, 0.0]], dtype=np.float32),
+        hetatm_coordinates=np.array([[2.0, 0.0, 0.0]], dtype=np.float32),
     )
     system.heavy_coordinates[0, 0] = np.array([-1.4, 0.0, 0.0], dtype=np.float32)
     system.heavy_coordinates[0, 1] = np.array([0.0, 0.0, 0.0], dtype=np.float32)
     system.heavy_coordinates[0, 2] = np.array([0.5, 1.4, 0.0], dtype=np.float32)
     system.heavy_coordinates[0, 3] = np.array([1.7, 1.5, 0.0], dtype=np.float32)
     system.heavy_coordinates[0, 4] = np.array([-0.2, 2.4, 0.0], dtype=np.float32)
-    # CB clashing directly with HETATM at [1.5, 0.0, 0.0]
     system.heavy_coordinates[0, 5] = np.array([1.5, 0.0, 0.0], dtype=np.float32)
 
-    with caplog.at_level(logging.INFO, logger="cgback.test.hetatm_clash"):
-        app.fix_structure(system)
+    with caplog.at_level(logging.DEBUG, logger="cgback.test.hetatm_clash"):
+        app.backmap(system, skip_sampling=True, skip_add_hydrogen=True, inplace=True)
 
     assert "Clash between ALA:0 and HETATM" in caplog.text
