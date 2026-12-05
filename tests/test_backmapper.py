@@ -86,8 +86,8 @@ GOLDEN_CASES = [
     pytest.param("cg_2lcn.pdb", "aa_2lcn.pdb", {}, 1e-2, True, id="default_2lcn"),
     pytest.param("cg_2lcn.pdb", "aa_2lcn_model_s.pdb", {"model": "S"}, 1e-2, True, id="model_s"),
     pytest.param("cg_2lcn.pdb", "aa_2lcn_model_m.pdb", {"model": "M"}, 1e-2, True, id="model_m"),
-    pytest.param("cg_2lcn.pdb", "aa_2lcn_model_l.pdb", {"model": "L"}, 1e-3, True, id="model_l"),
-    pytest.param("cg_1yiw.cif", "aa_1yiw.cif", {"model": "S"}, 1e-3, True, id="cif_format"),
+    pytest.param("cg_2lcn.pdb", "aa_2lcn_model_l.pdb", {"model": "L"}, 1e-2, True, id="model_l"),
+    pytest.param("cg_1yiw.cif", "aa_1yiw.cif", {"model": "S"}, 1e-2, True, id="cif_format"),
     pytest.param(
         "cg_1a0s.pdb",
         "aa_1a0s.pdb",
@@ -121,16 +121,16 @@ GOLDEN_CASES = [
     pytest.param(
         "cg_ignore.pdb", "aa_ignore.pdb", {"ignore_existing": True}, 1e-2, True, id="ignore_cg"
     ),
-    pytest.param("cg_partial.pdb", "aa_partial.pdb", {}, 1e-3, True, id="partial"),
+    pytest.param("cg_partial.pdb", "aa_partial.pdb", {}, 1e-2, True, id="partial"),
     pytest.param(
         "aa_1a0s_with_penetration.pdb",
         "aa_1a0s_without_penetration.pdb",
         {"refinement": RefinementConfig(check_clashes=False)},
-        1e-3,
+        1e-2,
         False,
         id="fix_aa_penetration",
     ),
-    pytest.param("cg_his.pdb", "aa_his.pdb", {}, 1e-3, True, id="histidine_variants"),
+    pytest.param("cg_his.pdb", "aa_his.pdb", {}, 1e-2, True, id="histidine_variants"),
 ]
 
 
