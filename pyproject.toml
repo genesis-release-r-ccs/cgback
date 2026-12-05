@@ -4,7 +4,7 @@ version = "1.3.0"
 description = "Deep learning tool for backmapping coarse-grained to all-atom"
 readme = "README.md"
 authors = [
-    { name = "Diego Ugarte", email = "diego.ugarte@outlook.com" }
+    { name = "Diego Ugarte", email = "diego.ugarte.latorre@gmail.com" }
 ]
 requires-python = ">=3.10.0"
 dependencies = [
