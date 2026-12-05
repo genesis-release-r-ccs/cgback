@@ -21,12 +21,13 @@ uv sync --dev
 pip install -e . --group dev
 ```
 
-## 2. Linting & Targeted Unit Tests
+## 2. Linting, Type Checking & Targeted Unit Tests
 
-Run `ruff` and match edited modules to their focused test suites first:
+Run `ruff`, `mypy`, and match edited modules to their focused test suites first:
 
 ```bash
 uvx ruff check src/ tests/
+uv run mypy src/cgback
 ```
 
 | Modified module(s) | Focused test command |
@@ -37,11 +38,15 @@ uvx ruff check src/ tests/
 | `hydrogen.py` | `uv run pytest tests/test_hydrogen.py` |
 | `clash.py` | `uv run pytest tests/test_clash.py` |
 | `penetration.py` | `uv run pytest tests/test_penetration.py` |
+| `refinement.py` | `uv run pytest tests/test_refinement.py` |
+| `trajectory.py` | `uv run pytest tests/test_trajectory.py` |
+| `ui.py` | `uv run pytest tests/test_ui.py` |
 | `dataset.py`, `dataloader.py` | `uv run pytest tests/test_dataset.py` |
 | `schedulers.py` | `uv run pytest tests/test_schedulers.py` |
 | `egnn.py` | `uv run pytest tests/test_egcl.py tests/test_egnn.py` |
 | `diffuser.py` | `uv run pytest tests/test_diffuser.py` |
-| `__init__.py`, `backmapper.py`, `backmapper_app.py` | `uv run pytest tests/test_api.py tests/test_backmapper.py` |
+| `__init__.py`, `config.py`, `models.py`, `backmapper.py`, `backmapper_app.py` | `uv run pytest tests/test_api.py tests/test_backmapper.py` |
+| End-to-end CLI / formats / invariants | `uv run pytest tests/test_e2e_cli_and_formats.py tests/test_e2e_invariants.py` |
 
 ## 3. Full Test Suite
 
@@ -55,7 +60,7 @@ uv run pytest
 
 `tests/test_backmapper.py` compares generated outputs against fixtures in `tests/data/`:
 - Non-coordinate columns and non-`ATOM` records (`TER`, `END`, `CRYST1`, `HETATM`, mmCIF headers) are compared for **exact** string equality.
-- Coordinates use `abs_tol=1e-2` on selected full-pipeline tests and `abs_tol=1e-3` on others, alongside physical-invariant assertions (0 clashes, 0 penetrations, 0 chirality errors, valid `C[i]-N[i+1]` peptide bond lengths).
+- Neural full-pipeline golden cases use `abs_tol=1e-2` (to tolerate 0.001 Å cross-CPU/BLAS rounding across Linux/macOS/Windows CI), while deterministic geometry-only cases (e.g. `skip_backmapping`) use `abs_tol=1e-3`, alongside physical-invariant assertions (0 clashes, 0 penetrations, 0 chirality errors, 0 peptide errors, valid `C[i]-N[i+1]` peptide bond lengths).
 - Do not loosen tolerances or regenerate `tests/data/` fixtures to hide unintended numerical drift.
 
 ## 4. CLI & Python API Smoke Tests
@@ -83,4 +88,4 @@ tar -tzf dist/cgback-*.tar.gz
 rm -rf dist/
 ```
 
-Confirm only the three slimmed `S`/`M`/`L` `.pt` checkpoints under `src/cgback/checkpoints/` are packaged, `.agents/` and `AGENTS.md` are excluded from both wheel and sdist, and `git status` shows no untracked artifacts (`out.pdb`, `dist/`, `build/`).
+Confirm only the three slimmed `S`/`M`/`L` `.pt` checkpoints under `src/cgback/checkpoints/` are packaged, `.agents/`, `AGENTS.md`, and `assets/` are excluded from both wheel and sdist, and `git status` shows no untracked artifacts (`out.pdb`, `dist/`, `build/`).

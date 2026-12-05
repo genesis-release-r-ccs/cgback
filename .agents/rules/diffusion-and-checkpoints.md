@@ -12,7 +12,8 @@ description: "Constraints for diffusion models, EGNN layers, noise schedulers, g
   - `BaseScheduler` timesteps are 1-indexed (`1 <= t <= num_timesteps`); keep non-persistent precomputed reverse-step buffers (`persistent=False` so `state_dict()` stays checkpoint-compatible), zero GPU syncs in reverse loops, safe `t == 1` handling (`alpha_bar_prev = 1.0`), and no in-place mutation of caller `noise_sampling`.
   - Setting `model.num_timesteps` recreates `self.scheduler` and moves it to the model's current device.
   - `collate_fn` casts `num_h` and `num_u` to `torch.int32` (never `uint8`) and offsets edge indices `e` safely; streaming denoising keeps `O(batch)` graph memory and supports `EdgeBudgetBatchSampler` (`--max-edges`).
+  - Under `torch.autocast` (`bf16`/`fp16`), cast scattered message tensors to match the destination accumulator dtype before `index_add_` (e.g. `msg.to(h.dtype)` / `msg.to(x.dtype)` in `egnn.py`).
 - **Preserve determinism and library/CLI boundaries**:
-  - Use local `torch.Generator` + `torch.random.fork_rng` on model init so `Backmapper` never mutates global Python/NumPy/PyTorch RNGs.
+  - Use local `torch.Generator` (including explicit `generator=...` on `DataLoader`) + `torch.random.fork_rng` on model init so `Backmapper` never mutates global Python/NumPy/PyTorch RNGs.
   - Keep `Backmapper` reusable, lazily loaded, and library-safe (`NullHandler` logging, no `sys.exit`): raise typed `CGBackError` subclasses in library code and translate errors to non-zero `sys.exit(1)` only at the CLI boundary in `backmapper_app.py`.
   - All CLI terminal output (zero-dependency `isolf`-style `ui.py`) writes strictly to `stderr`; never depend on `rich`.

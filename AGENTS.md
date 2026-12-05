@@ -9,7 +9,7 @@ CGBack (`cgback`) is a Python package, library API, and CLI that backmaps coarse
 Authoritative package metadata lives in `pyproject.toml`:
 - **Package**: `cgback` (CLI entry point: `cgback = cgback.backmapper_app:main`, public Python API in `cgback/__init__.py`, PEP 561 `src/cgback/py.typed`)
 - **Python**: `>=3.10.0` (tested on `3.10–3.13`; `.python-version` is `3.10`)
-- **Build backend**: Hatchling (`hatchling.build`); packaged checkpoints live under `src/cgback/checkpoints/`, and `.agents`/`AGENTS.md` are excluded from sdists via `[tool.hatch.build.targets.sdist]`
+- **Build backend**: Hatchling (`hatchling.build`); packaged checkpoints live under `src/cgback/checkpoints/`, and `.agents`/`AGENTS.md`/`assets` are excluded from sdists via `[tool.hatch.build.targets.sdist]`
 - **Runtime dependencies**: `numpy>=1.26.0`, `scipy>=1.13.0`, `torch>=2.4.0` (zero `rich`/UI dependencies; custom `isolf`-style terminal UI in `src/cgback/ui.py`)
 - **Optional extras**: `openmm` (`openmm>=8.2.0`), `openmm-cuda12` (`openmm[cuda12]>=8.2.0`) — mutually exclusive in `[tool.uv] conflicts` — and `traj` (`mdtraj>=1.10.0`)
 - **Dev dependencies**: PEP 735 `[dependency-groups] dev` (`pytest>=8.3.5`, `mypy>=1.11.0`)
@@ -73,6 +73,9 @@ Common verification commands:
 # Lint with ruff
 uvx ruff check src/ tests/
 
+# Static type check
+uv run mypy src/cgback
+
 # Run full test suite (CPU-only, no OpenMM required)
 uv run pytest
 
@@ -92,15 +95,15 @@ uv build
 
 ## Core Invariants & Engineering Conventions
 
-- **Determinism & golden tolerances**: `Backmapper.setup_rng_seed` seeds `random`, `numpy`, `torch`, and `torch.cuda`. Golden tests in `tests/test_backmapper.py` check exact header/column formatting, coordinate tolerances (`abs_tol=1e-2` or `1e-3`), and physical invariants (0 clashes, 0 penetrations, 0 chirality errors, valid peptide bond lengths). Preserve deterministic execution order and RNG consumption unless intentionally updating goldens.
-- **Single-source-of-truth topology**: `src/cgback/topology.py` owns all canonical residue/atom/hydrogen encoders, bond tables, cyclic ring groups, and X–H lengths. Keep `dataset.py`, `backmapper.py` (`coordinates_from_batches`), `hydrogen.py`, `clash.py`, `penetration.py`, `parser.py`, and `minimization.py` synchronized with `topology.py`.
+- **Determinism & golden tolerances**: `Backmapper` uses an isolated local `torch.Generator` (including on `DataLoader`) and `torch.random.fork_rng` on model init so global RNG state is never mutated. Golden tests in `tests/test_backmapper.py` check exact header/column formatting, coordinate tolerances (`abs_tol=1e-2` for neural backmapping cases across CPUs; `abs_tol=1e-3` for deterministic geometry-only cases), and physical invariants (0 clashes, 0 penetrations, 0 chirality errors, 0 peptide errors). Preserve deterministic execution order and RNG consumption unless intentionally updating goldens.
+- **Single-source-of-truth topology**: `src/cgback/topology.py` owns all canonical residue/atom/hydrogen encoders, bond tables, cyclic ring groups, and X–H lengths. Keep `dataset.py`, `backmapper.py` (`_scatter_batch_coordinates`), `hydrogen.py`, `clash.py`, `penetration.py`, `parser.py`, and `minimization.py` synchronized with `topology.py`.
 - **Metadata-preserving PDB/mmCIF formats**: Preserve original chain IDs, residue numbering, insertion codes, `TER` breaks, `CRYST1`, and passthrough `HETATM` records. In PDB inputs with multiple proteins, `TER` records delimit separate chains even when chain letters repeat.
 - **In-process structure fixing**: `parser.py`, `clash.py`, and `penetration.py` run in-process without `multiprocessing.Pool`. Keep vectorized and incremental paths (`find_clashes`/`update_clashes`, `find_penetrations`/`update_penetrations`) strictly equivalent to their scalar reference paths (`find_clash`, `find_penetration`).
-- **Checkpoint & CLI compatibility**: Do not change `CompleteLocalFrameEGNN` (including its batch-mean centering for `v1.2.x` weight fidelity) or `Diffuser` parameter names/shapes or checkpoint filenames without migrating weights. Packaged `S`/`M`/`L` checkpoints store weights only and load with `weights_only=True` (with legacy fallback for `-m C`). Preserve public CLI flags, Python API signatures, and typed exceptions unless explicitly tasked to change them.
+- **Checkpoint & CLI compatibility**: Do not change `CompleteLocalFrameEGNN` (`center_batch=False` CA-centered default for strict batch-size invariance) or `Diffuser` parameter names/shapes or checkpoint filenames without migrating weights. Packaged `S`/`M`/`L` checkpoints store weights only and load with `weights_only=True` (with legacy fallback for `-m C`). Preserve public CLI flags, Python API signatures, and typed exceptions unless explicitly tasked to change them.
 - **Optional OpenMM boundary**: `cgback` and `cgback.backmapper` must continue to import and run cleanly without `openmm` installed.
 - **Code quality & style**: Follow `[tool.ruff]` in `pyproject.toml` (`uvx ruff check src/ tests/`). Add type hints to new public helpers without unnecessary churn.
 - **Clean workspace & artifacts**: Never commit generated outputs (`out.pdb`, intermediate files, `dist/`, `build/`, `.venv/`, caches). Only modify `tests/data/` fixtures when intentionally updating expected behavior.
-- **Git & branching conventions**: Use very short lowercase conventional commit messages (`feat: ...`, `fix: ...`, `perf: ...`, `docs: ...`, `test: ...`); never amend commits already pushed to `origin`. If `git commit` reports missing author identity on this host, pass `-c user.name="Diego Ugarte" -c user.email="diego.ugarte.latorre@gmail.com"`. Develop on `work`, keep `work` across releases, fast-forward merge `work` into `main` for releases, and keep `AGENTS.md`/`.agents/` refreshed when architecture or workflows change.
+- **Git & branching conventions**: Use very short lowercase conventional commit messages (`feat: ...`, `fix: ...`, `perf: ...`, `docs: ...`, `test: ...`); never amend commits already pushed to `origin`. If `git commit` reports missing author identity on this host, pass `-c user.name="Diego Ugarte" -c user.email="diego.ugarte.latorre@gmail.com"`. Default remote is `origin` (`bondrewd/cgback`, private; pass `-R bondrewd/cgback` to `gh`); `sugitalab` (`genesis-release-r-ccs/cgback`) is the public release mirror (and host for raw `README.md` media URLs). Develop on `work`, keep `work` across releases, fast-forward merge `work` into `main` for releases, mirror `main` and release tags to `sugitalab`, and keep `AGENTS.md`/`.agents/` refreshed when architecture or workflows change.
 
 ## Workspace Customizations (`.agents/`)
 
