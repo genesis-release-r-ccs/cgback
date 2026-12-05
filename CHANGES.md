@@ -1,5 +1,22 @@
 # Changes
 
+## 1.3.1 - 2026-12-05
+
+Changes since version 1.3.0:
+
+### Fixes
+
+- **Protonation & chemistry**: Added carboxylic proton (`HD2`/`HE2`) support for `ASH`/`GLH` and preserved explicit protonation states (`HID`, `HIE`, `HIP`, `CYX`, `CYM`, `ASH`, `GLH`, `LYN`) across hydrogen masking, sidechain placement, PDB/mmCIF output, and OpenMM minimization (including skipping `CYM` disulfide wiring).
+- **PDB/mmCIF I/O**: Implemented Hybrid-36 5-character PDB atom serial encoding/decoding above `99,999`, clamped >3-character `HETATM` residue names to preserve fixed PDB columns, assigned distinct mmCIF `label_asym_id` chains for `HETATM`/water records, and preserved relative ordering and `TER` boundaries for non-protein `ATOM` passthrough records.
+- **Hydrogen sync**: Fixed full-system hydrogen updates (`residue_indexes=None`) to synchronize follower amide-`H` and disulfide-partner `HG` atoms.
+- **Refinement & guidance**: Eliminated CUDA stream-sync stalls during guided refinement, included fixed `CA` atoms and finite cross-batch peptide anchors of resampled residues in guidance, applied exact 1–2/1–3 and disulfide `SG–SG` pair exclusions, scaled guidance start steps dynamically with model timesteps, switched anti-starvation to per-artifact locality, and handled `CA=NaN` residues in incremental clash updates.
+- **Trajectories & SDEdit**: Streamed `mdtraj` trajectories via `iterload` without materializing all frames, filtered trajectory `CA` selection strictly to protein residues (excluding `Ca2+` ions and PTMs), updated passthrough `HETATM` coordinates per frame, guarded against all-zero trajectory boxes, and stabilized collinear local-frame transport (`< 0.1 Å` continuous motion across 180° bends).
+- **Thread safety**: Made shared `Backmapper` instances thread-safe across lazy model loading, shared RNG sampling, `warm_start_from`, and temporary refinement timestep switching.
+- **Torch compile & batching**: Removed the `aten.nonzero.default` Dynamo graph break in `CompleteLocalFrameEGNN` (0 graph breaks), enabled dynamic-shape `torch.compile`, and implemented `pin_memory()` on collated graph batches.
+- **OpenMM minimization**: Fixed `HETATM` obstacle parameters on `CustomGBForce` (`gbn2`/`obc2` non-zero offset radius `or = 0.15 nm`), clamped obstacle cutoffs for small PBC boxes, pinned unmasked existing `CA` atoms when `ignore_existing=False`, and refreshed the post-minimization `CA` neighbor tree when `CA`s relax.
+- **Python API & ensembles**: Honored per-call `refinement.model` overrides, validated all target heavy-atom slots before SDEdit warm-start, forwarded all `BackmapConfig` options in `cgback.backmap_trajectory()`, and preserved base `seed` while aggregating warnings across multi-sample ensembles.
+- **CI**: Added `tests/test_minimization.py` and real OpenMM CPU `HETATM` smoke tests under both `gbn2` and `obc` to GitHub Actions CI.
+
 ## 1.3.0 - 2026-12-05
 
 Changes since version 1.2.0:
