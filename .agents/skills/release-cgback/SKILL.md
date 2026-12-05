@@ -12,8 +12,8 @@ description: >-
 ## 1. Update Version and Release Notes
 
 1. Bump `version` in `pyproject.toml`.
-2. Add a dated release section in `CHANGES.md` summarizing performance, correctness, CLI, and documentation changes since the previous release.
-3. Update `README.md` if installation instructions, dependencies, CLI flags, or usage examples changed.
+2. Add a concise, dated release section in `CHANGES.md` summarizing breaking changes, features, performance, and fixes since the previous release.
+3. Update `README.md` if installation instructions, dependencies, CLI flags, Python API, or usage examples changed.
 
 ## 2. Synchronize Lockfiles
 
@@ -28,9 +28,10 @@ Check `git diff pyproject.toml uv.lock pylock.toml` to confirm only intended ver
 
 ## 3. Run Full Verification
 
-Run the complete test suite and a CLI smoke test writing to `/tmp`:
+Run linting, the complete test suite, and CLI smoke tests writing to `/tmp`:
 
 ```bash
+uvx ruff check src/ tests/
 uv run pytest
 uv run cgback --version
 uv run cgback tests/data/cg_2lcn.pdb -o /tmp/cgback_release_check.pdb -m S -d cpu -v
@@ -47,7 +48,7 @@ rm -rf dist/
 uv build
 ```
 
-Verify that all four `.pt` checkpoints (matching `MANIFEST.in`) and package sources are present, and that `.agents/` or generated temp files are not accidentally shipped inside `cgback/` package data:
+Verify that only the three slimmed `.pt` checkpoints and package sources are present, and that `.agents/`, `AGENTS.md`, or generated temp files are not shipped in wheel or sdist:
 
 ```bash
 python3 -m zipfile -l dist/cgback-*.whl
@@ -55,7 +56,6 @@ tar -tzf dist/cgback-*.tar.gz
 ```
 
 Expected checkpoints in wheel and sdist:
-- `protein-carbon-alpha-cutoff-008-steps-010-layers-003-hidden-128.pt`
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-002-hidden-128.pt`
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-003-hidden-128.pt`
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-004-hidden-128.pt`

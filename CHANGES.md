@@ -1,6 +1,6 @@
 # Changes
 
-## 1.2.0 - 2026-12-04
+## 1.2.0 - 2026-12-05
 
 Changes since version 1.1.1:
 
