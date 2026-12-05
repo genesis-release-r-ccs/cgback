@@ -104,6 +104,7 @@ uv build
 - **Optional OpenMM boundary**: `cgback` and `cgback.backmapper` must continue to import and run cleanly without `openmm` installed.
 - **Code quality & style**: Follow `[tool.ruff]` in `pyproject.toml` (`uvx ruff check src/ tests/`). Add type hints to new public helpers without unnecessary churn.
 - **Clean workspace & artifacts**: Never commit generated outputs (`out.pdb`, intermediate files, `dist/`, `build/`, `.venv/`, caches). Only modify `tests/data/` fixtures when intentionally updating expected behavior.
+- **Git & branching conventions**: Use very short lowercase conventional commit messages (`feat: ...`, `fix: ...`, `perf: ...`, `docs: ...`, `test: ...`); never amend commits already pushed to `origin`. If `git commit` reports missing author identity on this host, pass `-c user.name="Diego Ugarte" -c user.email="diego.ugarte@outlook.com"`. Develop on `work`, keep `work` across releases, fast-forward merge `work` into `main` for releases, and keep `AGENTS.md`/`.agents/` refreshed when architecture or workflows change.
 
 ## Workspace Customizations (`.agents/`)
 
