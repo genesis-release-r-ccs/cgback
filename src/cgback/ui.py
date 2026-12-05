@@ -68,8 +68,6 @@ WORDMARK: tuple[str, ...] = (
     " ╚═════╝  ╚═════╝  ╚═════╝  ╚═╝  ╚═╝  ╚═════╝ ╚═╝  ╚═╝",
 )
 
-_SUBBLOCKS: tuple[str, ...] = (" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█")
-
 _ASCII_TRANSLITERATION: dict[str, str] = {
     "Å": "A",
     "→": "->",
@@ -276,21 +274,19 @@ def render_proportion_bar(
     color: bool,
     unicode_mode: bool,
 ) -> str:
-    """Render a 10-cell proportion bar (1/8th sub-blocks in Unicode, #/. in ASCII)."""
+    """Render a solid 10-cell proportion bar (█/░ in Unicode, #/. in ASCII, zero sub-block holes)."""
     if pct_int <= 0 or pct <= 0.0:
         empty_char = "░" if unicode_mode else "."
-        return empty_char * bar_width
+        return empty_char * bar_width if unicode_mode else paint(empty_char * bar_width, "2", color)
 
+    on = max(0, min(bar_width, round((pct / 100.0) * bar_width)))
     if unicode_mode:
-        # 80 visual steps across 10 cells (minimum 1/8th block whenever pct_int >= 1)
-        eighths = max(1, min(bar_width * 8, round((pct / 100.0) * bar_width * 8)))
-        full = eighths // 8
-        rem = eighths % 8
-        filled = "█" * full + (_SUBBLOCKS[rem] if rem > 0 else "")
-        empty_cells = bar_width - len(filled)
-        return rgb(filled, color_rgb, depth) + ("░" * empty_cells)
+        if on == 0:
+            return "░" * bar_width
+        return rgb("█" * on, color_rgb, depth) + ("░" * (bar_width - on))
 
-    on = max(1, min(bar_width, round((pct / 100.0) * bar_width)))
+    if on == 0:
+        return paint("." * bar_width, "2", color)
     return rgb("#" * on, color_rgb, depth) + paint("." * (bar_width - on), "2", color)
 
 
@@ -793,25 +789,53 @@ class Reporter:
         def key(k: str) -> str:
             return paint(f"{k:<10}", "2", self.color)
 
-        # Left panel: structure & quality
-        struct_rows: list[str] = []
-        if data.num_frames > 1:
-            struct_rows.append(f"{key('frames')} {thousands(data.num_frames)}")
-        struct_rows.append(f"{key('chains')} {thousands(data.chains)}")
-        struct_rows.append(f"{key('residues')} {thousands(data.residues)}")
-        h_note = paint(f"({thousands(data.hydrogen_atoms)} H)", "2", self.color)
-        struct_rows.append(f"{key('atoms')} {thousands(total_atoms)} {h_note}")
-        if data.disulfides > 0 or data.hetatms > 0:
-            extras: list[str] = []
-            if data.disulfides > 0:
-                extras.append(f"{thousands(data.disulfides)} S-S")
-            if data.hetatms > 0:
-                extras.append(f"{thousands(data.hetatms)} HETATM")
-            struct_rows.append(f"{key('extras')} {f' {g.dot} '.join(extras)}")
+        # Left panel: structure body + divider + quality footer (mirrors timing's divider + total)
+        struct_body: list[str] = []
+        chains_val = thousands(data.chains)
+        if data.disulfides > 0:
+            ss_note = paint(f"({thousands(data.disulfides)} S-S)", "2", self.color)
+            chains_val = f"{chains_val} {ss_note}"
+        struct_body.append(f"{key('chains')} {chains_val}")
 
+        res_val = thousands(data.residues)
+        if data.num_frames > 1:
+            fr_note = paint(f"({plural(data.num_frames, 'frame')})", "2", self.color)
+            res_val = f"{res_val} {fr_note}"
+        struct_body.append(f"{key('residues')} {res_val}")
+
+        atom_parts = [f"{thousands(data.hydrogen_atoms)} H"]
+        if data.hetatms > 0:
+            atom_parts.append(f"{thousands(data.hetatms)} het")
+        h_note = paint(f"({f' {g.dot} '.join(atom_parts)})", "2", self.color)
+        struct_body.append(f"{key('atoms')} {thousands(total_atoms)} {h_note}")
+
+        if not data.check_only and data.model is not None:
+            seed_txt = f"seed {data.seed}" if data.seed is not None else "unseeded"
+            model_meta = f"{data.model} {g.dot} {data.device}"
+            if data.precision != "fp32":
+                model_meta += f" {g.dot} {data.precision}"
+            model_meta += f" {g.dot} {seed_txt}"
+            struct_body.append(f"{key('model')} {model_meta}")
+
+        if (
+            data.minimization_ran
+            and data.initial_energy_kj is not None
+            and data.final_energy_kj is not None
+        ):
+            struct_body.append(
+                f"{key('energy')} {data.initial_energy_kj:,.0f} {g.arrow} "
+                f"{data.final_energy_kj:,.0f} kJ/mol"
+            )
+
+        if not data.check_only:
+            out_base = os.path.basename(data.output_label) or data.output_label
+            out_disp = _truncate_cells(out_base, 26, self.unicode_mode)
+            struct_body.append(f"{key('output')} {out_disp}")
+
+        struct_footer: list[str] = ["__DIVIDER__"]
         if data.total_artifacts == 0:
             q_val = paint(f"{g.ok} 0 artifacts", "32", self.color)
-            struct_rows.append(f"{key('quality')} {q_val}")
+            struct_footer.append(f"{key('quality')} {q_val}")
         else:
             breakdown = [
                 f"{tag}:{thousands(val)}"
@@ -826,31 +850,15 @@ class Reporter:
             head = paint(f"{g.warn} {thousands(data.total_artifacts)} unresolved", "33", self.color)
             detail_str = f"({' '.join(breakdown)})" if breakdown else ""
             if detail_str and display_width(f"{head} {detail_str}") <= 30:
-                struct_rows.append(f"{key('quality')} {head} {paint(detail_str, '2', self.color)}")
+                struct_footer.append(f"{key('quality')} {head} {paint(detail_str, '2', self.color)}")
             else:
-                struct_rows.append(f"{key('quality')} {head}")
+                struct_footer.append(f"{key('quality')} {head}")
                 if detail_str:
-                    struct_rows.append(f"{key('')} {paint(detail_str, '2', self.color)}")
+                    struct_footer.append(f"{key('')} {paint(detail_str, '2', self.color)}")
 
-        if (
-            data.minimization_ran
-            and data.initial_energy_kj is not None
-            and data.final_energy_kj is not None
-        ):
-            struct_rows.append(
-                f"{key('energy')} {data.initial_energy_kj:,.0f} {g.arrow} "
-                f"{data.final_energy_kj:,.0f} kJ/mol"
-            )
+        struct_rows = [*struct_body, *struct_footer]
 
-        if not data.check_only and data.model is not None:
-            seed_txt = f"seed {data.seed}" if data.seed is not None else "unseeded"
-            model_meta = f"{data.model} {g.dot} {data.device}"
-            if data.precision != "fp32":
-                model_meta += f" {g.dot} {data.precision}"
-            model_meta += f" {g.dot} {seed_txt}"
-            struct_rows.append(f"{key('model')} {model_meta}")
-
-        # Right panel: dynamic stage timing rows with Hamilton 100% rounding & 1/8th bars
+        # Right panel: dynamic stage timing rows with Hamilton 100% rounding & solid bars
         canonical_order: tuple[str, ...] = (
             ("load", "check")
             if data.check_only
@@ -894,7 +902,7 @@ class Reporter:
 
         # Decide side-by-side vs stacked BEFORE balancing heights/widths
         left_inner = max(
-            (display_width(r) for r in struct_rows), default=0
+            (display_width(r) for r in struct_rows if r != "__DIVIDER__"), default=0
         )
         left_inner = max(left_inner, display_width("structure") + 2)
         right_inner = max(
@@ -905,13 +913,19 @@ class Reporter:
         side_by_side = self._term_width() >= combined_w
 
         if side_by_side:
-            # Pad shorter row list so both rounded panels end flush on the same row
-            diff = len(timing_rows) - len(struct_rows)
-            if diff > 0:
-                struct_rows.extend([""] * diff)
-            elif diff < 0:
-                # Insert blanks above the divider+total footer so total stays bottom-anchored
-                timing_rows = [*stage_rows, *([""] * (-diff)), *footer_rows]
+            # Align horizontal dividers and bottom borders cleanly across both panels
+            body_diff = len(stage_rows) - len(struct_body)
+            if body_diff > 0:
+                struct_body.extend([""] * body_diff)
+            elif body_diff < 0:
+                stage_rows.extend([""] * (-body_diff))
+            foot_diff = len(footer_rows) - len(struct_footer)
+            if foot_diff > 0:
+                struct_footer.extend([""] * foot_diff)
+            elif foot_diff < 0:
+                footer_rows.extend([""] * (-foot_diff))
+            struct_rows = [*struct_body, *struct_footer]
+            timing_rows = [*stage_rows, *footer_rows]
             left_panel = render_panel(
                 "structure", struct_rows, unicode_mode=self.unicode_mode, depth=self.depth
             )

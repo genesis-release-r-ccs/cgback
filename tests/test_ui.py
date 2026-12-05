@@ -101,12 +101,17 @@ def test_hamilton_percentages_and_proportion_bar():
 
     assert hamilton_percentages([0.0, 0.0]) == [0, 0]
 
-    # 1% bar uses 1/8th sub-block (not a full 10% block) and always has exact 10 visible cells
+    # Solid full-cell blocks only (no fractional ▏▎▍▌▋▊▉ sub-blocks that leave cell holes)
     bar_1 = render_proportion_bar(
         1.0, 1, color_rgb=(59, 130, 246), depth=ColorDepth.TRUE, color=True, unicode_mode=True
     )
     assert display_width(bar_1) == 10
-    assert "█" not in _strip_ansi(bar_1)  # sub-block only, no exaggeration to full cell
+    assert _strip_ansi(bar_1) == "░" * 10
+    bar_39 = render_proportion_bar(
+        39.0, 39, color_rgb=(59, 130, 246), depth=ColorDepth.TRUE, color=True, unicode_mode=True
+    )
+    assert display_width(bar_39) == 10
+    assert _strip_ansi(bar_39) == "████░░░░░░"
 
     bar_asc = render_proportion_bar(
         50.0, 50, color_rgb=(59, 130, 246), depth=ColorDepth.NONE, color=False, unicode_mode=False
