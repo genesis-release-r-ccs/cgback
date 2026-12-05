@@ -5,6 +5,8 @@ into all-atom models using a diffusion-based generative model. It supports
 various model sizes, GPU acceleration, energy minimization with OpenMM, and
 reproducibility features.
 
+<p align="center"><img src="assets/demo.gif" alt="CGBack all-atom backmapping demo" width="760"></p>
+
 ---
 
 ## 📦 Installation

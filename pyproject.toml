@@ -34,6 +34,7 @@ build-backend = "hatchling.build"
 exclude = [
     "/.agents",
     "/AGENTS.md",
+    "/assets",
 ]
 
 [project.optional-dependencies]
