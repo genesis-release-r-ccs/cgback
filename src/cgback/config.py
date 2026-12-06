@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ import torch
 
 from cgback.exceptions import (
     ConfigurationError,
+    DeviceError,
     InputFormatError,
     OutputFormatError,
 )
@@ -85,16 +88,54 @@ def validate_input_path(input_path: str | Path) -> Path:
     return path
 
 
+def validate_writable_file_path(path: Path, role: str) -> None:
+    """Validate that ``path`` can be written as a regular file."""
+    if path.exists():
+        if path.is_dir():
+            raise ConfigurationError(f"{role} path is a directory: '{path}'.")
+        if not os.access(path, os.W_OK):
+            raise ConfigurationError(f"{role} path is not writable: '{path}'.")
+        return
+
+    check_path = path.resolve(strict=False) if path.is_symlink() else path
+    parent = check_path.parent
+    if not parent.exists():
+        raise ConfigurationError(f"{role} parent directory does not exist: '{parent}'.")
+    if not parent.is_dir():
+        raise ConfigurationError(f"{role} parent is not a directory: '{parent}'.")
+    if not os.access(parent, os.W_OK | os.X_OK):
+        raise ConfigurationError(f"{role} parent directory is not writable: '{parent}'.")
+
+
 def validate_output_path(output_path: str | Path) -> Path:
     if output_path is None or str(output_path).strip() == "":
         raise OutputFormatError(
             f"Unsupported output file format: {output_path!r}. Expected '.pdb', '.cif', '.pdb.gz', or '.cif.gz'."
         )
+    raw_str = str(output_path).strip()
     path = Path(output_path)
     if structure_format_from_path(path) is None:
         raise OutputFormatError(
             f"Unsupported output file format: '{path}'. Expected '.pdb', '.cif', '.pdb.gz', or '.cif.gz'."
         )
+    if raw_str.endswith(("/", os.sep)):
+        raise ConfigurationError(f"Output path is a directory: '{output_path}'.")
+    validate_writable_file_path(path, "Output")
+    return path
+
+
+def validate_report_path(report_path: str | Path) -> Path:
+    if report_path is None:
+        raise ConfigurationError("Report path must be a non-empty file path, got None.")
+    raw_str = str(report_path).strip()
+    if raw_str in ("", "."):
+        raise ConfigurationError(
+            f"Report path must be a non-empty file path, got {report_path!r}."
+        )
+    if raw_str.endswith(("/", os.sep)):
+        raise ConfigurationError(f"Report path is a directory: '{report_path}'.")
+    path = Path(report_path)
+    validate_writable_file_path(path, "Report")
     return path
 
 
@@ -102,21 +143,56 @@ def resolve_torch_device(device: str | torch.device | None) -> torch.device:
     """Resolve 'auto', 'cpu', 'cuda', 'cuda:N', 'mps', or torch.device."""
     if device is None:
         return torch.device("cpu")
+
+    raw_cuda_index: int | None = None
     if isinstance(device, torch.device):
-        return device
-    if not isinstance(device, str) or not device.strip():
-        raise ConfigurationError(f"Invalid device {device!r}.")
-    dev_str = device.strip().lower()
-    if dev_str == "auto":
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
-    try:
-        return torch.device(dev_str)
-    except (RuntimeError, ValueError, TypeError) as exc:
-        raise ConfigurationError(f"Invalid device '{device}': {exc}") from exc
+        dev = device
+    else:
+        if not isinstance(device, str) or not device.strip():
+            raise ConfigurationError(f"Invalid device {device!r}.")
+        dev_str = device.strip().lower()
+        if dev_str == "auto":
+            if torch.cuda.is_available():
+                return torch.device("cuda")
+            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                return torch.device("mps")
+            return torch.device("cpu")
+        try:
+            dev = torch.device(dev_str)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            raise ConfigurationError(f"Invalid device '{device}': {exc}") from exc
+        if dev.type == "cuda" and ":" in dev_str:
+            idx_part = dev_str.split(":", 1)[1].strip()
+            try:
+                raw_cuda_index = int(idx_part)
+            except ValueError as exc:
+                raise ConfigurationError(f"Invalid device '{device}': {exc}") from exc
+
+    if dev.type not in ("cpu", "cuda", "mps"):
+        raise ConfigurationError(
+            f"Unsupported device '{dev}'. Expected 'cpu', 'cuda', 'mps', or 'auto'."
+        )
+
+    if dev.type == "cuda":
+        if not torch.cuda.is_available():
+            raise DeviceError(f"Device '{dev}' is not available: CUDA is not available.")
+        device_count = torch.cuda.device_count()
+        if raw_cuda_index is not None and raw_cuda_index != dev.index:
+            raise DeviceError(
+                f"Device '{device}' is not available: CUDA device index {raw_cuda_index} "
+                f"out of range (available: {device_count})."
+            )
+        if dev.index is not None and (dev.index < 0 or dev.index >= device_count):
+            raise DeviceError(
+                f"Device '{dev}' is not available: CUDA device index {dev.index} "
+                f"out of range (available: {device_count})."
+            )
+    elif dev.type == "mps":
+        mps_avail = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+        if not mps_avail:
+            raise DeviceError(f"Device '{dev}' is not available: MPS is not available.")
+
+    return dev
 
 
 def parse_ca_restraint(value: str | float | int) -> str | float:
@@ -127,7 +203,7 @@ def parse_ca_restraint(value: str | float | int) -> str | float:
         )
     if isinstance(value, str):
         norm = value.strip().lower()
-        if norm in {"frozen", "freeze", "pin", "pinned", "inf"}:
+        if norm in {"frozen", "freeze", "pin", "pinned", "inf", "+inf", "infinity", "+infinity"}:
             return "frozen"
         if norm in {"free", "none", "off"}:
             return "free"
@@ -137,16 +213,20 @@ def parse_ca_restraint(value: str | float | int) -> str | float:
             raise ConfigurationError(
                 f"ca_restraint must be 'frozen', 'free', or a non-negative number, got {value!r}."
             ) from exc
-        if not np.isfinite(num) or num < 0.0:
+        if math.isinf(num) and num > 0.0:
+            return "frozen"
+        if not math.isfinite(num) or num < 0.0:
             raise ConfigurationError(
-                f"ca_restraint must be non-negative and finite, got {value!r}."
+                f"ca_restraint must be non-negative and finite (or +inf/'frozen'), got {value!r}."
             )
         return "free" if num == 0.0 else float(num)
     if isinstance(value, (int, float, np.number)):
         num = float(value)
-        if not np.isfinite(num) or num < 0.0:
+        if math.isinf(num) and num > 0.0:
+            return "frozen"
+        if not math.isfinite(num) or num < 0.0:
             raise ConfigurationError(
-                f"ca_restraint must be non-negative and finite, got {value!r}."
+                f"ca_restraint must be non-negative and finite (or +inf/'frozen'), got {value!r}."
             )
         return "free" if num == 0.0 else num
     raise ConfigurationError(
@@ -163,7 +243,7 @@ class CustomModelConfig:
     cutoff: float
 
     def __post_init__(self) -> None:
-        if self.checkpoint_path is None or str(self.checkpoint_path).strip() == "":
+        if self.checkpoint_path is None or str(self.checkpoint_path).strip() in ("", "."):
             raise ConfigurationError("custom_model.checkpoint_path must be a non-empty path.")
         object.__setattr__(self, "checkpoint_path", Path(self.checkpoint_path))
         if not is_positive_int(self.num_timesteps):
@@ -279,6 +359,13 @@ class MinimizationConfig:
 
 @dataclass(frozen=True)
 class BackmapConfig:
+    """Validated configuration for CGBack backmapping runs.
+
+    Note:
+        When ``seed`` is provided, deterministic reproducibility holds for a fixed
+        ``(batch_size, max_edges)`` streaming schedule.
+    """
+
     model: str = "M"
     num_timesteps: int | None = None
     device: str | torch.device = "cpu"
@@ -317,8 +404,14 @@ class BackmapConfig:
             raise ConfigurationError(
                 f"Unsupported precision '{self.precision}'. Expected one of {sorted(VALID_PRECISIONS)}."
             )
-        if self.seed is not None and (isinstance(self.seed, bool) or not isinstance(self.seed, (int, np.integer))):
-            raise ConfigurationError(f"seed must be an integer or None, got {self.seed!r}.")
+        if self.seed is not None:
+            if isinstance(self.seed, bool) or not isinstance(self.seed, (int, np.integer)):
+                raise ConfigurationError(f"seed must be an integer or None, got {self.seed!r}.")
+            seed_int = int(self.seed)
+            if not (-(2**63) <= seed_int < 2**64):
+                raise ConfigurationError(
+                    f"seed must be in [-2**63, 2**64 - 1], got {self.seed!r}."
+                )
         if not is_non_negative_number(self.chain_break_cutoff):
             raise ConfigurationError(
                 f"chain_break_cutoff must be >= 0, got {self.chain_break_cutoff!r}."
@@ -361,4 +454,6 @@ __all__ = [
     "structure_format_from_path",
     "validate_input_path",
     "validate_output_path",
+    "validate_report_path",
+    "validate_writable_file_path",
 ]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
+from dataclasses import dataclass
 from enum import Enum
 from typing import Final
 
@@ -675,6 +676,11 @@ ELEMENT_XH_BOND_LENGTHS: dict[str, float] = {
     "S": 1.34,
 }
 
+# Intra-residue heavy-heavy covalent bond length bounds in Angstroms
+BOND_LENGTH_MIN: Final[float] = 0.85
+BOND_LENGTH_MAX: Final[float] = 1.90
+BOND_LENGTH_SULFUR_MAX: Final[float] = 2.15
+
 # Standard Bondi van der Waals radii (Angstroms) for steric obstacle calculations
 ELEMENT_VDW_RADII: dict[str, float] = {
     "H": 1.20,
@@ -747,14 +753,30 @@ def cell_params_to_box_vectors(
     if abs(sin_g) < 1e-12:
         return None
 
-    # Snap orthogonal cosines cleanly to 0
+    # Snap 60, 90, and 120 degree cosines cleanly to exact values
     if abs(alpha_deg - 90.0) < 1e-6:
         cos_a = 0.0
+    elif abs(alpha_deg - 60.0) < 1e-6:
+        cos_a = 0.5
+    elif abs(alpha_deg - 120.0) < 1e-6:
+        cos_a = -0.5
+
     if abs(beta_deg - 90.0) < 1e-6:
         cos_b = 0.0
+    elif abs(beta_deg - 60.0) < 1e-6:
+        cos_b = 0.5
+    elif abs(beta_deg - 120.0) < 1e-6:
+        cos_b = -0.5
+
     if abs(gamma_deg - 90.0) < 1e-6:
         cos_g = 0.0
         sin_g = 1.0
+    elif abs(gamma_deg - 60.0) < 1e-6:
+        cos_g = 0.5
+        sin_g = math.sqrt(0.75)
+    elif abs(gamma_deg - 120.0) < 1e-6:
+        cos_g = -0.5
+        sin_g = math.sqrt(0.75)
 
     ax, ay, az = a, 0.0, 0.0
     bx, by, bz = b * cos_g, b * sin_g, 0.0
@@ -779,9 +801,14 @@ def box_vectors_to_cell_params(
     c = float(np.linalg.norm(v[2]))
     if a <= 0.0 or b <= 0.0 or c <= 0.0:
         return None
+    det = float(np.linalg.det(v))
+    if abs(det) <= 1e-6 * a * b * c:
+        return None
     alpha = math.degrees(math.acos(float(np.clip(np.dot(v[1], v[2]) / (b * c), -1.0, 1.0))))
     beta = math.degrees(math.acos(float(np.clip(np.dot(v[0], v[2]) / (a * c), -1.0, 1.0))))
     gamma = math.degrees(math.acos(float(np.clip(np.dot(v[0], v[1]) / (a * b), -1.0, 1.0))))
+    if not (0.0 < alpha < 180.0 and 0.0 < beta < 180.0 and 0.0 < gamma < 180.0):
+        return None
     return a, b, c, alpha, beta, gamma
 
 
@@ -819,6 +846,30 @@ def parse_cryst1_box(cryst1: str | None) -> NDArray[np.float64] | None:
     return cell_params_to_box_vectors(a, b, c, alpha, beta, gamma)
 
 
+def _format_cryst1_length(val: float) -> str:
+    for fmt in ("9.3f", "9.2f", "9.1f", "9.0f"):
+        s = format(val, fmt)
+        if len(s) == 9:
+            return s
+    if val >= 1e9:
+        return "999999999"
+    if val <= -1e8:
+        return "-99999999"
+    return format(val, "9.0f")[:9]
+
+
+def _format_cryst1_angle(val: float) -> str:
+    for fmt in ("7.2f", "7.1f", "7.0f"):
+        s = format(val, fmt)
+        if len(s) == 7:
+            return s
+    if val >= 1e7:
+        return "9999999"
+    if val <= -1e6:
+        return "-999999"
+    return format(val, "7.0f")[:7]
+
+
 def format_cryst1_from_cell(
     a: float,
     b: float,
@@ -831,8 +882,232 @@ def format_cryst1_from_cell(
 ) -> str:
     """Format a standard 70-character PDB CRYST1 record from cell parameters."""
     sg = (space_group.strip() or "P 1")[:11]
+    z_clamped = max(-999, min(9999, int(z_value)))
     return (
-        f"CRYST1{a:9.3f}{b:9.3f}{c:9.3f}{alpha:7.2f}{beta:7.2f}{gamma:7.2f} {sg:<11}{z_value:4d}"
+        f"CRYST1"
+        f"{_format_cryst1_length(a)}{_format_cryst1_length(b)}{_format_cryst1_length(c)}"
+        f"{_format_cryst1_angle(alpha)}{_format_cryst1_angle(beta)}{_format_cryst1_angle(gamma)}"
+        f" {sg:<11}{z_clamped:4d}"
+    )
+
+
+_NON_HYDROGEN_H_ELEMENTS: Final[frozenset[str]] = frozenset({"HG", "HE", "HF", "HO", "HS"})
+_UNAMBIGUOUS_TWO_LETTER_ELEMENTS: Final[frozenset[str]] = frozenset(
+    {"FE", "ZN", "CL", "BR", "MG", "MN", "CU", "SE"}
+)
+
+
+def is_hydrogen_hetatm_name(atom_name: str, element: str = "") -> bool:
+    """Return True if a HETATM/passthrough atom represents hydrogen or deuterium."""
+    elem = element.strip().upper()
+    if elem and elem not in (".", "?"):
+        return elem in ("H", "D")
+    stripped = atom_name.strip().lstrip("0123456789").upper()
+    if not stripped:
+        return False
+    if stripped.startswith("H"):
+        return stripped not in _NON_HYDROGEN_H_ELEMENTS
+    return stripped == "D" or (len(stripped) >= 2 and stripped[0] == "D" and stripped[1].isdigit())
+
+
+def infer_hetatm_element(atom_name: str, element: str = "", res_name: str = "") -> str:
+    """Infer a canonical uppercase element symbol for a HETATM/passthrough record."""
+    elem = element.strip().upper()
+    if elem and elem not in (".", "?"):
+        return elem
+    raw = atom_name.strip().upper()
+    if not raw:
+        return "C"
+    if is_hydrogen_hetatm_name(atom_name, ""):
+        core_h = raw.lstrip("0123456789")
+        return "D" if core_h.startswith("D") else "H"
+
+    core = raw.lstrip("0123456789")
+    if not core:
+        return "C"
+
+    res = res_name.strip().upper()
+    if len(core) >= 2 and (len(core) == 2 or not core[2].isalpha()):
+        prefix2 = core[:2]
+        if prefix2 in _UNAMBIGUOUS_TWO_LETTER_ELEMENTS:
+            return prefix2
+        if prefix2 == "HG" and (core == "HG" or res == "HG"):
+            return "HG"
+        if prefix2 == "CA":
+            return "CA" if (not res or res in {"CA", "CA2", "CAL"}) else "C"
+        if prefix2 == "NA":
+            return "NA" if (not res or res in {"NA", "NA1", "SOD"}) else "N"
+
+    for ch in core:
+        if ch.isalpha():
+            return ch
+    return "C"
+
+
+@dataclass(frozen=True)
+class TerminalCaps:
+    """Detected covalent N-terminal ACE and C-terminal NME caps mapped by protein residue index."""
+
+    ace_by_res: dict[int, list[int]]
+    nme_by_res: dict[int, list[int]]
+    ace_c_idx: dict[int, int]
+    nme_n_idx: dict[int, int]
+
+
+def detect_terminal_caps(system: System) -> TerminalCaps:
+    """Detect N-terminal ACE and C-terminal NME caps attached to chain termini."""
+    ace_by_res: dict[int, list[int]] = {}
+    nme_by_res: dict[int, list[int]] = {}
+    ace_c_idx: dict[int, int] = {}
+    nme_n_idx: dict[int, int] = {}
+
+    n_res = len(system)
+    if n_res == 0 or not system.hetatm_records:
+        return TerminalCaps(
+            ace_by_res=ace_by_res,
+            nme_by_res=nme_by_res,
+            ace_c_idx=ace_c_idx,
+            nme_n_idx=nme_n_idx,
+        )
+
+    hetatms = system.hetatm_records
+    groups: list[tuple[str, list[int]]] = []
+    cur_key: tuple[str, int, str, str] | None = None
+    cur_indices: list[int] = []
+    for idx, rec in enumerate(hetatms):
+        rname = rec.res_name.strip().upper()
+        if rname in ("ACE", "NME"):
+            key = (rec.chain_name, int(rec.res_num), rec.ins_code, rname)
+            if cur_key == key:
+                cur_indices.append(idx)
+            else:
+                if cur_key is not None:
+                    groups.append((cur_key[3], cur_indices))
+                cur_key = key
+                cur_indices = [idx]
+        else:
+            if cur_key is not None:
+                groups.append((cur_key[3], cur_indices))
+                cur_key = None
+                cur_indices = []
+    if cur_key is not None:
+        groups.append((cur_key[3], cur_indices))
+
+    if not groups:
+        return TerminalCaps(
+            ace_by_res=ace_by_res,
+            nme_by_res=nme_by_res,
+            ace_c_idx=ace_c_idx,
+            nme_n_idx=nme_n_idx,
+        )
+
+    nter_flag = LOC_TYPE_ENCODER["NTER"]
+    cter_flag = LOC_TYPE_ENCODER["CTER"]
+    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
+    ca_slot = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    chain_names = system.chain_names
+
+    for cap_type, group_idxs in groups:
+        anchor_name = "C" if cap_type == "ACE" else "N"
+        anchor_idx: int | None = None
+        for k in group_idxs:
+            if hetatms[k].atom_name.strip().upper() == anchor_name:
+                anchor_idx = k
+                break
+
+        matched_r: int | None = None
+        group_chain = hetatms[group_idxs[0]].chain_name.strip()
+        before_vals: set[int] = set()
+        for k in group_idxs:
+            b_idx = hetatms[k].before_residue_idx
+            if b_idx is not None:
+                before_vals.add(b_idx)
+
+        if cap_type == "ACE":
+            any_ter_after = any(hetatms[k].ter_after for k in group_idxs)
+            if not any_ter_after and len(before_vals) == 1:
+                cand_r = next(iter(before_vals))
+                if (
+                    0 <= cand_r < n_res
+                    and (int(system.loc_types[cand_r]) & nter_flag) != 0
+                    and (chain_names is None or group_chain == str(chain_names[cand_r]).strip())
+                ):
+                    matched_r = cand_r
+
+            if matched_r is None and anchor_idx is not None:
+                c_rec = hetatms[anchor_idx]
+                if math.isfinite(c_rec.x) and math.isfinite(c_rec.y) and math.isfinite(c_rec.z):
+                    c_pos = np.array([c_rec.x, c_rec.y, c_rec.z], dtype=np.float64)
+                    best_dist = float("inf")
+                    for r_idx in range(n_res):
+                        if (int(system.loc_types[r_idx]) & nter_flag) == 0:
+                            continue
+                        if chain_names is not None and group_chain != str(chain_names[r_idx]).strip():
+                            continue
+                        prot_n = system.heavy_coordinates[r_idx, n_slot]
+                        if np.isfinite(prot_n).all():
+                            dist = float(np.linalg.norm(c_pos - prot_n.astype(np.float64)))
+                            if dist <= 1.8 and dist < best_dist:
+                                best_dist = dist
+                                matched_r = r_idx
+                        else:
+                            prot_ca = system.heavy_coordinates[r_idx, ca_slot]
+                            if np.isfinite(prot_ca).all():
+                                dist = float(np.linalg.norm(c_pos - prot_ca.astype(np.float64)))
+                                if dist <= 3.0 and dist < best_dist:
+                                    best_dist = dist
+                                    matched_r = r_idx
+
+            if matched_r is not None:
+                ace_by_res.setdefault(matched_r, []).extend(group_idxs)
+                if anchor_idx is not None and matched_r not in ace_c_idx:
+                    ace_c_idx[matched_r] = anchor_idx
+        else:
+            any_ter_before = any(hetatms[k].ter_before for k in group_idxs)
+            if not any_ter_before and len(before_vals) == 1:
+                cand_r = next(iter(before_vals)) - 1
+                if (
+                    0 <= cand_r < n_res
+                    and (int(system.loc_types[cand_r]) & cter_flag) != 0
+                    and (chain_names is None or group_chain == str(chain_names[cand_r]).strip())
+                ):
+                    matched_r = cand_r
+
+            if matched_r is None and anchor_idx is not None:
+                n_rec = hetatms[anchor_idx]
+                if math.isfinite(n_rec.x) and math.isfinite(n_rec.y) and math.isfinite(n_rec.z):
+                    n_pos = np.array([n_rec.x, n_rec.y, n_rec.z], dtype=np.float64)
+                    best_dist = float("inf")
+                    for r_idx in range(n_res):
+                        if (int(system.loc_types[r_idx]) & cter_flag) == 0:
+                            continue
+                        if chain_names is not None and group_chain != str(chain_names[r_idx]).strip():
+                            continue
+                        prot_c = system.heavy_coordinates[r_idx, c_slot]
+                        if np.isfinite(prot_c).all():
+                            dist = float(np.linalg.norm(n_pos - prot_c.astype(np.float64)))
+                            if dist <= 1.8 and dist < best_dist:
+                                best_dist = dist
+                                matched_r = r_idx
+                        else:
+                            prot_ca = system.heavy_coordinates[r_idx, ca_slot]
+                            if np.isfinite(prot_ca).all():
+                                dist = float(np.linalg.norm(n_pos - prot_ca.astype(np.float64)))
+                                if dist <= 3.0 and dist < best_dist:
+                                    best_dist = dist
+                                    matched_r = r_idx
+
+            if matched_r is not None:
+                nme_by_res.setdefault(matched_r, []).extend(group_idxs)
+                if anchor_idx is not None and matched_r not in nme_n_idx:
+                    nme_n_idx[matched_r] = anchor_idx
+
+    return TerminalCaps(
+        ace_by_res=ace_by_res,
+        nme_by_res=nme_by_res,
+        ace_c_idx=ace_c_idx,
+        nme_n_idx=nme_n_idx,
     )
 
 
@@ -841,6 +1116,9 @@ def detect_disulfide_bonds_from_arrays(
     heavy_coordinates: NDArray[np.float32],
     max_distance: float = 2.5,
     min_distance: float = 1.5,
+    *,
+    protonation_states: NDArray[np.object_] | None = None,
+    exclude_mask: NDArray[np.bool_] | None = None,
 ) -> list[tuple[int, int]]:
     """Detect unique disulfide bonds (CYS SG-SG pairs within [min_distance, max_distance] Å)."""
     if max_distance < 0.0 or min_distance > max_distance:
@@ -849,6 +1127,17 @@ def detect_disulfide_bonds_from_arrays(
     cys_type = RESIDUE_TYPE_ENCODER["CYS"]
     sg_slot = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
     cys_indices = np.flatnonzero(residue_types == cys_type)
+    if len(cys_indices) < 2:
+        return []
+
+    if exclude_mask is not None:
+        cys_indices = cys_indices[~exclude_mask[cys_indices]]
+    if protonation_states is not None and len(cys_indices) > 0:
+        keep = np.array(
+            [str(protonation_states[idx] or "").strip().upper() != "CYM" for idx in cys_indices],
+            dtype=bool,
+        )
+        cys_indices = cys_indices[keep]
     if len(cys_indices) < 2:
         return []
 
@@ -898,13 +1187,20 @@ def detect_disulfide_bonds(
     system: System,
     max_distance: float = 2.5,
     min_distance: float = 1.5,
+    *,
+    exclude_single_residue: bool = False,
 ) -> list[tuple[int, int]]:
     """Detect unique disulfide bonds (CYS SG-SG pairs within [min_distance, max_distance] Å)."""
+    exclude_mask: NDArray[np.bool_] | None = None
+    if exclude_single_residue:
+        exclude_mask = (system.loc_types & 0b11) == 0b11
     return detect_disulfide_bonds_from_arrays(
         system.residue_types,
         system.heavy_coordinates,
         max_distance=max_distance,
         min_distance=min_distance,
+        protonation_states=system.protonation_states,
+        exclude_mask=exclude_mask,
     )
 
 
@@ -912,6 +1208,8 @@ def detect_disulfide_residues(
     system: System,
     max_distance: float = 2.5,
     min_distance: float = 1.5,
+    *,
+    exclude_single_residue: bool = False,
 ) -> set[int]:
     """Return the set of residue indices participating in disulfide bonds."""
     return {
@@ -920,6 +1218,7 @@ def detect_disulfide_residues(
             system,
             max_distance=max_distance,
             min_distance=min_distance,
+            exclude_single_residue=exclude_single_residue,
         )
         for idx in pair
     }

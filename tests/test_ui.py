@@ -251,3 +251,53 @@ def test_thread_safe_spinner_and_gradient_coalescing():
     # Adjacent ANSI16 gradient characters should coalesce SGR runs
     g16 = gradient_line("██████████", 10, ColorDepth.ANSI16)
     assert g16.count("\x1b[") < 10
+
+
+def test_bug04_bug39_bug48_re07_re11_ui_safety_and_alignment():
+    # BUG-48: hamilton_percentages handles NaN, Inf, and negative inputs safely
+    assert hamilton_percentages([float("nan"), float("inf"), -2.0, 3.0, 1.0]) == [0, 0, 0, 75, 25]
+    assert hamilton_percentages([float("nan"), -1.0]) == [0, 0]
+
+    # BUG-39: ASCII mode panel border alignment on wide CJK & transliterated arrow filenames
+    buf_asc = io.StringIO()
+    rep_asc = Reporter(
+        version="1.3.1",
+        stream=buf_asc,
+        color=False,
+        unicode_mode=False,
+        terminal_width=100,
+    )
+    summary_wide = _sample_summary()
+    summary_wide.output_label = "/tmp/蛋白→out_🧬.pdb"
+    rep_asc.summary(summary_wide)
+    out_asc = buf_asc.getvalue()
+    assert all(ord(ch) < 128 for ch in out_asc)
+    box_lines = [ln for ln in out_asc.splitlines() if ln.strip().startswith("+")]
+    assert len(box_lines) >= 2
+    assert len({display_width(ln) for ln in box_lines}) == 1
+
+    # BUG-04 & RE-07: bond_errors breakdown + unfixable_ca_clashes warning when total_artifacts==0
+    buf_ca = io.StringIO()
+    rep_ca = Reporter(version="1.3.1", stream=buf_ca, color=False, unicode_mode=True, terminal_width=100)
+    sum_ca = _sample_summary()
+    sum_ca.unfixable_ca_clashes = 2
+    rep_ca.summary(sum_ca)
+    txt_ca = buf_ca.getvalue()
+    assert "0 artifacts" not in txt_ca
+    assert "2 unfixable CA clashes" in txt_ca
+
+    buf_b = io.StringIO()
+    rep_b = Reporter(version="1.3.1", stream=buf_b, color=False, unicode_mode=True, terminal_width=100)
+    sum_b = _sample_summary()
+    sum_b.bond_errors = 3
+    sum_b.total_artifacts = 3
+    rep_b.summary(sum_b)
+    assert "B:3" in buf_b.getvalue()
+
+    # RE-11: Narrow terminal (< box width) renders compact borderless summary without box borders
+    buf_narrow = io.StringIO()
+    rep_narrow = Reporter(version="1.3.1", stream=buf_narrow, color=False, unicode_mode=True, terminal_width=20)
+    rep_narrow.summary(_sample_summary())
+    txt_narrow = buf_narrow.getvalue()
+    assert "structure" in txt_narrow and "timing" in txt_narrow
+    assert "╭" not in txt_narrow and "┌" not in txt_narrow

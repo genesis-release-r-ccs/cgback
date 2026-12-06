@@ -622,3 +622,412 @@ def test_run_refinement_dynamic_start_step_and_local_anti_starvation():
     assert bool(sys_b6.heavy_mask[1]) is True
     assert qrep.total_artifacts == 0
     assert iters <= 22
+
+
+def test_bug04_bond_errors_check_quality_refinement_and_isolated_stagnation_guard(caplog):
+    import torch
+
+    from cgback.refinement import run_refinement
+
+    # 1. check_quality catches distorted bond and includes it in total_artifacts & bond_score_pct
+    sys_clean = cgback.load(DATA_DIR / "aa_2lcn.pdb")
+    sys_bad_bond = sys_clean.clone()
+    # Residue 0 is ALA/TRP/etc; explode O (slot 3) far from C (slot 2)
+    sys_bad_bond.heavy_coordinates[0, 3] = [100.0, 0.0, 0.0]
+    q_bad = check_quality(sys_bad_bond)
+    assert q_bad.num_bond_errors >= 1
+    assert q_bad.bond_score_pct > 0.0
+    assert q_bad.total_artifacts >= q_bad.num_bond_errors
+    assert not q_bad.is_clean
+
+    # 2. run_refinement fixes distorted bond when denoise produces valid coordinates
+    class _FakeModel20:
+        num_timesteps = 20
+
+    def _fix_bond_denoise(ds, model, guidance_factory=None):
+        out = np.full((len(ds), 15, 3), np.nan, dtype=np.float32)
+        for pos, r_idx in enumerate(ds.indexes.tolist()):
+            ca = sys_clean.heavy_coordinates[r_idx, 1]
+            out[pos] = sys_clean.heavy_coordinates[r_idx] - ca
+        return out
+
+    sys_to_fix = sys_bad_bond.clone()
+    sys_to_fix.heavy_mask[0] = True
+    iters, conv, q_fixed = run_refinement(
+        sys_to_fix,
+        config=RefinementConfig(guided=False, max_iterations=5, strict=True),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_fix_bond_denoise,
+        logger=logging.getLogger("cgback.test.bug04.fix"),
+    )
+    assert conv is True
+    assert q_fixed.num_bond_errors == 0
+    assert iters == 1
+
+    # 3. Isolated single-residue (NTER|CTER) OOD stagnation guard stops around 20 iterations instead of 50
+    sys_iso = _make_guidance_system(["ARG"], chain_ids=[0])
+    sys_iso.loc_types[0] = 0b11
+    sys_iso.heavy_mask[0] = True
+    sys_iso.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys_iso.heavy_coordinates[0, 0] = [-1.45, 0.0, 0.0]
+    sys_iso.heavy_coordinates[0, 2] = [1.45, 0.0, 0.0]
+    sys_iso.heavy_coordinates[0, 3] = [1.45, 1.23, 0.0]
+    sys_iso.heavy_coordinates[0, 4] = [2.2, -0.8, 0.0]
+    sys_iso.heavy_coordinates[0, 5] = [0.0, -1.5, 0.0]
+    # Explode CG far away (bond error persists every iteration)
+    sys_iso.heavy_coordinates[0, 6] = [0.0, -25.0, 0.0]
+
+    def _still_broken_denoise(ds, model, guidance_factory=None):
+        out = np.full((len(ds), 15, 3), np.nan, dtype=np.float32)
+        out[0] = sys_iso.heavy_coordinates[0]
+        return out
+
+    logger_iso = logging.getLogger("cgback.test.bug04.iso")
+    with caplog.at_level(logging.WARNING, logger="cgback.test.bug04.iso"):
+        iters_iso, conv_iso, q_iso = run_refinement(
+            sys_iso,
+            config=RefinementConfig(guided=False, max_iterations=50, strict=False),
+            fix_model=_FakeModel20(),  # type: ignore[arg-type]
+            fix_cutoff=8.0,
+            device=torch.device("cpu"),
+            batch_size=32,
+            max_edges=None,
+            precision="fp32",
+            generator=None,
+            ca_tree=None,
+            skip_add_hydrogen=True,
+            keep_intermediate=False,
+            output_path=None,
+            write_intermediate=None,
+            denoise_fn=_still_broken_denoise,
+            logger=logger_iso,
+        )
+    assert conv_iso is False
+    assert iters_iso <= 21
+    assert q_iso.num_bond_errors >= 1
+    assert "isolated single-residue" in caplog.text.lower()
+
+    # strict=True raises RefinementError on unresolved bond errors
+    with pytest.raises(RefinementError):
+        run_refinement(
+            sys_iso.clone(),
+            config=RefinementConfig(guided=False, max_iterations=2, strict=True),
+            fix_model=_FakeModel20(),  # type: ignore[arg-type]
+            fix_cutoff=8.0,
+            device=torch.device("cpu"),
+            batch_size=32,
+            max_edges=None,
+            precision="fp32",
+            generator=None,
+            ca_tree=None,
+            skip_add_hydrogen=True,
+            keep_intermediate=False,
+            output_path=None,
+            write_intermediate=None,
+            denoise_fn=_still_broken_denoise,
+            logger=logger_iso,
+        )
+
+
+def test_bug05_hydrogens_active_and_bug08_disulfide_sync_and_bug22_peptide_margin():
+    import torch
+
+    from cgback.refinement import run_refinement
+
+    class _FakeModel20:
+        num_timesteps = 20
+
+    # BUG-05: All-NaN hydrogens on input still get populated when skip_add_hydrogen=False
+    sys_h = _make_guidance_system(["GLY", "GLY"], chain_ids=[0, 0])
+    sys_h.heavy_mask[:] = [True, False]
+    sys_h.hydrogen_mask[:] = [True, True]
+    sys_h.heavy_coordinates[0, 1] = [0.0, 0.7, 0.0]
+    sys_h.heavy_coordinates[0, 0] = [0.5, 0.7, 0.0]  # intra clash triggers 1 resample
+    sys_h.heavy_coordinates[0, 2] = [0.6, 0.7, 0.0]
+    sys_h.heavy_coordinates[0, 3] = [0.5, 1.9, 0.0]
+    sys_h.heavy_coordinates[1, 0] = [2.53, 0.0, 0.0]
+    sys_h.heavy_coordinates[1, 1] = [3.2, -1.25, 0.0]
+    sys_h.heavy_coordinates[1, 2] = [4.7, -1.25, 0.0]
+    sys_h.heavy_coordinates[1, 3] = [5.3, -2.3, 0.0]
+    sys_h.heavy_coordinates[1, 4] = [5.3, -0.2, 0.0]
+    assert np.isnan(sys_h.hydrogen_coordinates).all()
+
+    def _clean_gly_denoise(ds, model, guidance_factory=None):
+        out = np.full((len(ds), 15, 3), np.nan, dtype=np.float32)
+        out[0, 0] = [-1.45, 0.0, 0.0]
+        out[0, 1] = [0.0, 0.0, 0.0]
+        out[0, 2] = [1.2, -0.7, 0.0]  # world [1.2, 0.0, 0.0], d(CA-C)=1.39 A, d(C-N)=1.33 A
+        out[0, 3] = [1.2, -1.93, 0.0]  # world [1.2, -1.23, 0.0], d(C-O)=1.23 A
+        return out
+
+    _, conv_h, q_h = run_refinement(
+        sys_h,
+        config=RefinementConfig(guided=False, max_iterations=5),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=False,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_clean_gly_denoise,
+        logger=logging.getLogger("cgback.test.bug05"),
+    )
+    assert conv_h is True and q_h.is_clean
+    assert np.isfinite(sys_h.hydrogen_coordinates[0, HYDROGEN_ATOM_TYPE_ENCODER["GLY"]["HA2"]]).all()
+
+    # BUG-08: Resampling masked CYS 2 shifts greedy disulfide from (1, 2) to (0, 1);
+    # unmasked CYS 0 and CYS 1 must NOT be overwritten due to stale clash!
+    sys_ss = _make_guidance_system(["CYS", "CYS", "CYS"], chain_ids=[0, 1, 2])
+    cys = HEAVY_ATOM_TYPE_ENCODER["CYS"]
+    sys_ss.heavy_mask[:] = [False, False, True]
+    sys_ss.hydrogen_mask[:] = [False, False, False]
+    for idx, pos_ca in ((0, [0.0, 0.0, 0.0]), (1, [3.8, 0.0, 0.0])):
+        ca_v = np.array(pos_ca, dtype=np.float32)
+        sys_ss.heavy_coordinates[idx, cys["N"]] = ca_v + [-1.45, 0.0, 0.0]
+        sys_ss.heavy_coordinates[idx, cys["CA"]] = ca_v
+        sys_ss.heavy_coordinates[idx, cys["C"]] = ca_v + [0.5, 1.4, 0.0]
+        sys_ss.heavy_coordinates[idx, cys["O"]] = ca_v + [1.6, 1.8, 0.0]
+        sys_ss.heavy_coordinates[idx, cys["OXT"]] = ca_v + [-0.1, 2.4, 0.0]
+    sys_ss.heavy_coordinates[2, cys["CA"]] = [6.5, -4.5, -1.5]
+    sys_ss.heavy_coordinates[2, cys["N"]] = [6.5, -5.95, -1.5]
+    sys_ss.heavy_coordinates[2, cys["C"]] = [7.9, -4.5, -1.5]
+    sys_ss.heavy_coordinates[2, cys["O"]] = [8.5, -5.6, -1.5]
+    sys_ss.heavy_coordinates[2, cys["OXT"]] = [8.5, -3.4, -1.5]
+    sys_ss.heavy_coordinates[0, cys["CB"]] = [0.3, -1.0, -0.9]
+    sys_ss.heavy_coordinates[1, cys["CB"]] = [3.5, -1.0, -0.9]
+    sys_ss.heavy_coordinates[2, cys["CB"]] = [5.2, -3.5, -1.0]
+    # Initially SG[1]-SG[2] = 1.55 A (closer disulfide) while SG[0]-SG[1] = 1.58 A (clashes!)
+    sys_ss.heavy_coordinates[0, cys["SG"]] = [1.17, -2.0, -0.5]
+    sys_ss.heavy_coordinates[1, cys["SG"]] = [2.75, -2.0, -0.5]
+    sys_ss.heavy_coordinates[2, cys["SG"]] = [4.30, -2.0, -0.5]
+
+    def _move_cys2_away(ds, model, guidance_factory=None):
+        assert ds.indexes.tolist() == [2]  # CYS 0 and 1 must never be unmasked/resampled!
+        out = np.full((1, 15, 3), np.nan, dtype=np.float32)
+        out[0] = sys_ss.heavy_coordinates[2] - sys_ss.heavy_coordinates[2, 1]
+        out[0, cys["SG"]] = [-1.7, 2.5, -0.3]  # world [4.8, -2.0, -1.8], far away so (0, 1) becomes disulfide
+        return out
+
+    iters_ss, conv_ss, q_ss = run_refinement(
+        sys_ss,
+        config=RefinementConfig(guided=False, max_iterations=5, check_peptide_geometry=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_move_cys2_away,
+        logger=logging.getLogger("cgback.test.bug08"),
+    )
+    assert conv_ss is True and q_ss.disulfide_bonds == [(0, 1)]
+    assert bool(sys_ss.heavy_mask[0]) is False and bool(sys_ss.heavy_mask[1]) is False
+    assert iters_ss <= 2
+
+    # BUG-22: 1.548 A peptide bond (within [1.15, 1.55], outside [1.155, 1.545]) passes strict & is_clean
+    sys_p = _make_guidance_system(["GLY", "GLY"], chain_ids=[0, 0])
+    sys_p.heavy_mask[:] = [False, False]
+    sys_p.heavy_coordinates[0, 1] = [0.0, 1.5, 0.0]
+    sys_p.heavy_coordinates[0, 0] = [-1.45, 1.5, 0.0]
+    sys_p.heavy_coordinates[0, 2] = [0.0, 0.0, 0.0]
+    sys_p.heavy_coordinates[0, 3] = [-1.0, -0.7, 0.0]
+    sys_p.heavy_coordinates[1, 0] = [1.548, 0.0, 0.0]
+    sys_p.heavy_coordinates[1, 1] = [1.548, -1.5, 0.0]
+    sys_p.heavy_coordinates[1, 2] = [3.0, -1.5, 0.0]
+    sys_p.heavy_coordinates[1, 3] = [3.5, -2.5, 0.0]
+    sys_p.heavy_coordinates[1, 4] = [3.5, -0.4, 0.0]
+    _, conv_p, q_p = run_refinement(
+        sys_p,
+        config=RefinementConfig(guided=False, max_iterations=0, strict=True),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=lambda *a, **kw: np.empty((0, 15, 3), dtype=np.float32),
+        logger=logging.getLogger("cgback.test.bug22"),
+    )
+    assert conv_p is True and q_p.num_peptide_errors == 0 and q_p.is_clean
+
+
+def test_bug18_cap_guidance_bug21_dual_hetatm_bug34_json_nan_re06_re07(tmp_path):
+    import torch
+
+    from cgback.clash import build_hetatm_tree
+    from cgback.dataloader import collate_fn
+    from cgback.dataset import ProteinDataset
+    from cgback.refinement import BackmapReport, build_guidance_fn, run_refinement
+
+    # BUG-18: ACE/NME guidance excludes 1-2/1-3 cap collisions and tethers N-ACE.C / C-NME.N toward 1.33 A
+    sys_cap = _make_guidance_system(["ALA"], chain_ids=[0])
+    sys_cap.loc_types[0] = 0b11
+    sys_cap.chain_names = np.array(["A"], dtype=object)
+    sys_cap.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    ace_c = np.array([-2.8, 0.0, 0.0], dtype=np.float32)  # C=0, N at -1.0 -> dist 1.80 A (tethered toward 1.33 in -x!)
+    sys_cap.hetatm_records = [
+        HetatmRecord("C", " ", "ACE", "A", 0, " ", float(ace_c[0]), float(ace_c[1]), float(ace_c[2]), record_type="ATOM", before_residue_idx=0),
+    ]
+    sys_cap.hetatm_coordinates = np.asarray([ace_c], dtype=np.float32)
+    ds_cap = ProteinDataset(sys_cap, 8.0, indexes=[0], noise=True)
+    b_cap = collate_fn([ds_cap[0]])
+    fn_cap = build_guidance_fn(
+        sys_cap,
+        [0],
+        b_cap,
+        all_resampled_set={0},
+        ca_tree=None,
+        hetatm_tree=build_hetatm_tree(sys_cap),
+        device=torch.device("cpu"),
+        strength=0.25,
+        start_step=10,
+    )
+    assert fn_cap is not None
+    x0_cap = torch.zeros_like(b_cap.xw)
+    x0_cap[0] = torch.tensor([-1.0, 0.0, 0.0])  # N[0] stretched to 1.8 A from ACE.C=[-2.8, 0, 0]
+    x0_cap[1] = torch.tensor([1.0, 1.0, 0.0])
+    x0_cap[2] = torch.tensor([1.0, 2.0, 0.0])
+    x0_cap[3] = torch.tensor([0.0, -1.5, 0.0])
+    out_cap = fn_cap(x0_cap, torch.zeros_like(x0_cap), 10, b_cap.mask)
+    assert out_cap[0, 0].item() < -0.02  # tethered toward ACE.C (-x), NOT repelled (+x)!
+
+    # BUG-21: Dual HETATM (one unfixable at CA[0], one fixable clashing with CB[0])
+    sys_dual = _make_guidance_system(["ALA"], chain_ids=[0])
+    sys_dual.loc_types[0] = 0b11
+    sys_dual.heavy_mask[0] = True
+    sys_dual.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys_dual.heavy_coordinates[0, 0] = [-1.45, 0.0, 0.0]
+    sys_dual.heavy_coordinates[0, 2] = [0.5, 1.4, 0.0]
+    sys_dual.heavy_coordinates[0, 3] = [1.6, 1.8, 0.0]
+    sys_dual.heavy_coordinates[0, 4] = [-0.1, 2.4, 0.0]
+    sys_dual.heavy_coordinates[0, 5] = [0.0, -1.5, 0.0]
+    sys_dual.hetatm_records = [
+        HetatmRecord("ZN", " ", "ZN", "Z", 1, " ", 0.2, 0.0, 0.0),
+        HetatmRecord("MG", " ", "MG", "Z", 2, " ", 0.0, -1.8, 0.0),
+    ]
+    sys_dual.hetatm_coordinates = np.array([[0.2, 0.0, 0.0], [0.0, -1.8, 0.0]], dtype=np.float32)
+    q_dual = check_quality(sys_dual, check_hetatm=True)
+    assert q_dual.num_unfixable_ca_clashes == 1
+    assert q_dual.num_clashes == 1  # fixable CB-MG clash NOT masked by unfixable ZN-CA!
+    # RE-07: QualityReport.is_clean is False when num_unfixable_ca_clashes > 0 even with total_artifacts == 0
+    q_only_ca = QualityReport(num_residues=1, num_chains=1, num_unfixable_ca_clashes=1)
+    assert q_only_ca.total_artifacts == 0
+    assert q_only_ca.is_clean is False
+
+    # BUG-34: write_json rejects NaN / Inf
+    with pytest.raises(ValueError):
+        QualityReport(ring_score_pct=float("nan")).write_json(tmp_path / "bad_q.json")
+    with pytest.raises(ValueError):
+        BackmapReport(minimization_initial_energy_kj=float("inf")).write_json(tmp_path / "bad_b.json")
+
+    # RE-06: Linked peptide pair with CA-CA = 20 A stops immediately without spinning max_iterations
+    sys_gap = _make_guidance_system(["GLY", "GLY"], chain_ids=[0, 0])
+    sys_gap.heavy_mask[:] = False
+    sys_gap.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys_gap.heavy_coordinates[0, 0] = [-1.45, 0.0, 0.0]
+    sys_gap.heavy_coordinates[0, 2] = [1.45, 0.0, 0.0]
+    sys_gap.heavy_coordinates[0, 3] = [1.45, 1.23, 0.0]
+    sys_gap.heavy_coordinates[1, 1] = [20.0, 0.0, 0.0]
+    sys_gap.heavy_coordinates[1, 0] = [18.55, 0.0, 0.0]
+    sys_gap.heavy_coordinates[1, 2] = [21.45, 0.0, 0.0]
+    sys_gap.heavy_coordinates[1, 3] = [21.45, 1.23, 0.0]
+    sys_gap.heavy_coordinates[1, 4] = [22.0, -1.0, 0.0]
+
+    class _FakeModel20:
+        num_timesteps = 20
+
+    iters_gap, conv_gap, q_gap = run_refinement(
+        sys_gap,
+        config=RefinementConfig(guided=False, max_iterations=25, strict=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not resample")),
+        logger=logging.getLogger("cgback.test.re06"),
+    )
+    assert iters_gap == 0
+    assert conv_gap is False
+    assert q_gap.num_peptide_errors == 1 and not q_gap.is_clean
+
+
+def test_gate2_on_iteration_callback_receives_bad_bonds():
+    import torch
+
+    from cgback.refinement import run_refinement
+
+    sys_clean = cgback.load(DATA_DIR / "aa_2lcn.pdb")
+    sys_bad = sys_clean.clone()
+    sys_bad.heavy_mask[0] = True
+    sys_bad.heavy_coordinates[0, 3] = [100.0, 0.0, 0.0]  # C-O bond explosion
+
+    class _FakeModel20:
+        num_timesteps = 20
+
+    def _fix_denoise(ds, model, guidance_factory=None):
+        out = np.full((len(ds), 15, 3), np.nan, dtype=np.float32)
+        for pos, r_idx in enumerate(ds.indexes.tolist()):
+            out[pos] = sys_clean.heavy_coordinates[r_idx] - sys_clean.heavy_coordinates[r_idx, 1]
+        return out
+
+    seen_iters: list[dict] = []
+    _, conv, q = run_refinement(
+        sys_bad,
+        config=RefinementConfig(guided=False, max_iterations=5, strict=True),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_fix_denoise,
+        on_iteration=seen_iters.append,
+        logger=logging.getLogger("cgback.test.gate2.bad_bonds"),
+    )
+    assert conv is True and q.is_clean
+    assert seen_iters and "bad_bonds" in seen_iters[0]
+    assert seen_iters[0]["bad_bonds"] >= 1
+    assert seen_iters[-1]["bad_bonds"] == 0

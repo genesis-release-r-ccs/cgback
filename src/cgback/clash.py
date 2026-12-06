@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 
@@ -19,7 +20,11 @@ from cgback.topology import (
     INTRA_BONDED_HY,
     INTRA_BONDED_YY,
     LOC_TYPE_ENCODER,
+    RESIDUE_TYPE_DECODER,
+    TerminalCaps,
     detect_disulfide_bonds,
+    detect_terminal_caps,
+    is_hydrogen_hetatm_name,
 )
 
 # Pair-class steric clash cutoffs (Angstroms)
@@ -43,7 +48,12 @@ _MAX_CUTOFF = max(
 )
 _CLASH_BATCH_SIZE = 4096
 
+_N_SLOT = BACKBONE_ATOM_TYPE_ENCODER["N"]
 _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+_C_SLOT = BACKBONE_ATOM_TYPE_ENCODER["C"]
+_O_SLOT = BACKBONE_ATOM_TYPE_ENCODER["O"]
+_PRO_CD_SLOT = HEAVY_ATOM_TYPE_ENCODER["PRO"]["CD"]
+_AMIDE_H_SLOT = 3
 _SG_SLOT = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
 _CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
 _NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
@@ -93,12 +103,164 @@ def build_hetatm_tree(system: System) -> tuple[cKDTree, NDArray[np.float32]] | N
     return cKDTree(valid_coords), valid_coords
 
 
+def _hetatm_orig_indices(system: System, num_tree_pts: int) -> NDArray[np.intp]:
+    """Map compressed ``build_hetatm_tree`` indices back to original ``hetatm_coordinates`` indices."""
+    hetatm = getattr(system, "hetatm_coordinates", None)
+    if hetatm is not None:
+        valid_idx = np.flatnonzero(np.isfinite(hetatm).all(axis=1))
+        if len(valid_idx) == num_tree_pts:
+            return valid_idx
+        if len(hetatm) == num_tree_pts:
+            return np.arange(num_tree_pts, dtype=np.intp)
+    return np.arange(num_tree_pts, dtype=np.intp)
+
+
+def _hetatm_record_to_coord_index(system: System) -> dict[int, int]:
+    """Map ``system.hetatm_records`` indices to ``system.hetatm_coordinates`` indices."""
+    records = system.hetatm_records
+    coords = getattr(system, "hetatm_coordinates", None)
+    if not records or coords is None or len(coords) == 0:
+        return {}
+    if len(records) == len(coords):
+        return {i: i for i in range(len(records))}
+
+    mapping: dict[int, int] = {}
+    coord_idx = 0
+    for rec_idx, rec in enumerate(records):
+        if (
+            not is_hydrogen_hetatm_name(rec.atom_name, rec.element)
+            and math.isfinite(rec.x)
+            and math.isfinite(rec.y)
+            and math.isfinite(rec.z)
+        ):
+            if coord_idx < len(coords):
+                mapping[rec_idx] = coord_idx
+            coord_idx += 1
+    if coord_idx == len(coords):
+        return mapping
+
+    mapping_all_heavy: dict[int, int] = {}
+    c_idx = 0
+    for rec_idx, rec in enumerate(records):
+        if not is_hydrogen_hetatm_name(rec.atom_name, rec.element):
+            if c_idx < len(coords):
+                mapping_all_heavy[rec_idx] = c_idx
+            c_idx += 1
+    return mapping_all_heavy if c_idx == len(coords) else mapping
+
+
+def _build_cap_hetatm_exclusions(
+    system: System,
+    terminal_caps: TerminalCaps | None = None,
+) -> tuple[dict[int, dict[int, set[int]]], dict[int, dict[int, set[int]]]]:
+    """Build exact 1-2/1-3 (res_idx -> {orig_het_coord_idx: {atom_slots}}) cap exclusions."""
+    excl_heavy: dict[int, dict[int, set[int]]] = {}
+    excl_hydro: dict[int, dict[int, set[int]]] = {}
+    if not system.hetatm_records:
+        return excl_heavy, excl_hydro
+
+    rec_to_coord = _hetatm_record_to_coord_index(system)
+    if not rec_to_coord:
+        return excl_heavy, excl_hydro
+
+    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
+    hetatms = system.hetatm_records
+
+    for r_idx in caps.ace_c_idx:
+        is_pro = RESIDUE_TYPE_DECODER[int(system.residue_types[r_idx])] == "PRO"
+        h_map = excl_heavy.setdefault(r_idx, {})
+        y_map = excl_hydro.setdefault(r_idx, {})
+        for het_idx in caps.ace_by_res.get(r_idx, ()):
+            coord_idx = rec_to_coord.get(het_idx)
+            if coord_idx is None:
+                continue
+            aname = hetatms[het_idx].atom_name.strip().upper()
+            if aname == "C":
+                h_slots = h_map.setdefault(coord_idx, set())
+                h_slots.add(_N_SLOT)
+                h_slots.add(_CA_SLOT)
+                if is_pro:
+                    h_slots.add(_PRO_CD_SLOT)
+                else:
+                    y_map.setdefault(coord_idx, set()).add(_AMIDE_H_SLOT)
+            elif aname in ("CH3", "O"):
+                h_map.setdefault(coord_idx, set()).add(_N_SLOT)
+
+    for r_idx in caps.nme_n_idx:
+        h_map = excl_heavy.setdefault(r_idx, {})
+        for het_idx in caps.nme_by_res.get(r_idx, ()):
+            coord_idx = rec_to_coord.get(het_idx)
+            if coord_idx is None:
+                continue
+            aname = hetatms[het_idx].atom_name.strip().upper()
+            if aname == "N":
+                h_slots = h_map.setdefault(coord_idx, set())
+                h_slots.add(_C_SLOT)
+                h_slots.add(_CA_SLOT)
+                h_slots.add(_O_SLOT)
+            elif aname in ("C", "CH3", "H", "HN"):
+                h_map.setdefault(coord_idx, set()).add(_C_SLOT)
+
+    return excl_heavy, excl_hydro
+
+
+def find_unfixable_ca_hetatm_pairs(
+    system: System,
+    *,
+    ca_tree: cKDTree | None = None,
+    hetatm_tree: cKDTree | tuple[cKDTree, NDArray[np.float32]] | None = None,
+    terminal_caps: TerminalCaps | None = None,
+) -> set[tuple[int, int]]:
+    """Return exact ``(res_i, orig_het_idx)`` pairs where fixed CA[res_i] clashes with HETATM."""
+    del ca_tree
+    unfixable_het: set[tuple[int, int]] = set()
+    n = len(system)
+    if n == 0:
+        return unfixable_het
+
+    ca_all = system.heavy_coordinates[:, _CA_SLOT]
+    valid_mask = np.isfinite(ca_all).all(axis=1)
+    valid_indices = np.flatnonzero(valid_mask)
+    if len(valid_indices) == 0:
+        return unfixable_het
+
+    if hetatm_tree is None:
+        built = build_hetatm_tree(system)
+    elif isinstance(hetatm_tree, tuple):
+        built = hetatm_tree
+    else:
+        built = (hetatm_tree, np.asarray(hetatm_tree.data, dtype=np.float32))
+    if built is None or len(built[1]) == 0:
+        return unfixable_het
+
+    htree, hdata = built
+    orig_het_map = _hetatm_orig_indices(system, len(hdata))
+    excl_heavy, _ = _build_cap_hetatm_exclusions(system, terminal_caps=terminal_caps)
+
+    ca_valid = ca_all[valid_indices]
+    cands_list = htree.query_ball_point(ca_valid, r=CLASH_CUTOFF_HETATM_HEAVY + 1e-6)
+    for res_i, pt, cands in zip(valid_indices.tolist(), ca_valid, cands_list, strict=True):
+        if not cands:
+            continue
+        res_excl = excl_heavy.get(res_i)
+        for c_idx in cands:
+            orig_h = int(orig_het_map[c_idx])
+            if res_excl is not None and _CA_SLOT in res_excl.get(orig_h, ()):
+                continue
+            diff = pt - hdata[c_idx]
+            if float(np.sum(diff * diff)) <= _HET_H_SQ:
+                unfixable_het.add((res_i, orig_h))
+
+    return unfixable_het
+
+
 def find_unfixable_ca_clashes(
     system: System,
     *,
     ca_tree: cKDTree | None = None,
     hetatm_tree: cKDTree | tuple[cKDTree, NDArray[np.float32]] | None = None,
     check_hetatm: bool = True,
+    terminal_caps: TerminalCaps | None = None,
 ) -> set[tuple[int, int]]:
     """Detect residue pairs whose fixed CA atoms already clash (cannot be resolved by resampling)."""
     unfixable: set[tuple[int, int]] = set()
@@ -124,22 +286,10 @@ def find_unfixable_ca_clashes(
                     unfixable.add((ia, ib))
 
     if check_hetatm and len(valid_indices) > 0:
-        if hetatm_tree is None:
-            built = build_hetatm_tree(system)
-        elif isinstance(hetatm_tree, tuple):
-            built = hetatm_tree
-        else:
-            built = (hetatm_tree, np.asarray(hetatm_tree.data, dtype=np.float32))
-        if built is not None:
-            htree, hdata = built
-            ca_valid = ca_all[valid_indices]
-            cands_list = htree.query_ball_point(ca_valid, r=CLASH_CUTOFF_HETATM_HEAVY + 1e-6)
-            for res_i, pt, cands in zip(valid_indices.tolist(), ca_valid, cands_list, strict=True):
-                if not cands:
-                    continue
-                diff = pt - hdata[cands]
-                if bool(np.any(np.sum(diff * diff, axis=-1) <= _HET_H_SQ)):
-                    unfixable.add((res_i, -1))
+        for res_i, _ in find_unfixable_ca_hetatm_pairs(
+            system, ca_tree=ca_tree, hetatm_tree=hetatm_tree, terminal_caps=terminal_caps
+        ):
+            unfixable.add((res_i, -1))
 
     return unfixable
 
@@ -221,26 +371,47 @@ def find_clash(
     return None
 
 
-def find_hetatm_clash(system: System, i: int) -> tuple[int, int] | None:
+def find_hetatm_clash(
+    system: System,
+    i: int,
+    *,
+    excluded_hetatm_pairs: AbstractSet[tuple[int, int]] | None = None,
+    terminal_caps: TerminalCaps | None = None,
+) -> tuple[int, int] | None:
     hetatm = getattr(system, "hetatm_coordinates", None)
     if hetatm is None or len(hetatm) == 0:
         return None
     valid_mask = np.isfinite(hetatm).all(axis=1)
     if not np.any(valid_mask):
         return None
+    orig_het_indices = np.flatnonzero(valid_mask)
     het_pts = hetatm[valid_mask]
 
+    excl_heavy, excl_hydro = _build_cap_hetatm_exclusions(system, terminal_caps=terminal_caps)
+    res_excl_h = excl_heavy.get(i, {})
+    res_excl_y = excl_hydro.get(i, {})
+
     ri = system.heavy_coordinates[i]
-    ri_valid = ri[np.isfinite(ri).all(axis=1)]
-    if len(ri_valid) > 0:
-        d2_h = np.sum((ri_valid[:, None, :] - het_pts[None, :, :]) ** 2, axis=-1)
+    if np.isfinite(ri).all(axis=1).any():
+        d2_h = np.sum((ri[:, None, :] - het_pts[None, :, :]) ** 2, axis=-1)
+        for h_pos, orig_h in enumerate(orig_het_indices.tolist()):
+            if excluded_hetatm_pairs and (i, orig_h) in excluded_hetatm_pairs:
+                d2_h[:, h_pos] = np.nan
+            elif orig_h in res_excl_h:
+                for slot in res_excl_h[orig_h]:
+                    d2_h[slot, h_pos] = np.nan
         if bool(np.any(d2_h <= _HET_H_SQ)):
             return int(i), -1
 
     hi = system.hydrogen_coordinates[i]
-    hi_valid = hi[np.isfinite(hi).all(axis=1)]
-    if len(hi_valid) > 0:
-        d2_y = np.sum((hi_valid[:, None, :] - het_pts[None, :, :]) ** 2, axis=-1)
+    if np.isfinite(hi).all(axis=1).any():
+        d2_y = np.sum((hi[:, None, :] - het_pts[None, :, :]) ** 2, axis=-1)
+        for h_pos, orig_h in enumerate(orig_het_indices.tolist()):
+            if excluded_hetatm_pairs and (i, orig_h) in excluded_hetatm_pairs:
+                d2_y[:, h_pos] = np.nan
+            elif orig_h in res_excl_y:
+                for slot in res_excl_y[orig_h]:
+                    d2_y[slot, h_pos] = np.nan
         if bool(np.any(d2_y <= _HET_Y_SQ)):
             return int(i), -1
 
@@ -251,6 +422,9 @@ def find_hetatm_clashes(
     system: System,
     residue_indexes: Sequence[int] | NDArray | None = None,
     hetatm_tree: cKDTree | tuple[cKDTree, NDArray[np.float32]] | None = None,
+    *,
+    excluded_hetatm_pairs: AbstractSet[tuple[int, int]] | None = None,
+    terminal_caps: TerminalCaps | None = None,
 ) -> list[int]:
     num_residues = len(system)
     if num_residues == 0:
@@ -279,6 +453,13 @@ def find_hetatm_clashes(
             return []
         target_arr = np.asarray(target_list, dtype=np.intp)
 
+    orig_het_map = _hetatm_orig_indices(system, len(tree_data))
+    excl_heavy, excl_hydro = _build_cap_hetatm_exclusions(system, terminal_caps=terminal_caps)
+    excl_het_by_res: dict[int, set[int]] = {}
+    if excluded_hetatm_pairs:
+        for r_i, h_i in excluded_hetatm_pairs:
+            excl_het_by_res.setdefault(int(r_i), set()).add(int(h_i))
+
     clashing: set[int] = set()
 
     # Check protein heavy atoms vs HETATM (1.6 A)
@@ -286,13 +467,32 @@ def find_hetatm_clashes(
     heavy_valid = np.isfinite(heavy_sub).all(axis=-1)
     if np.any(heavy_valid):
         res_grid = np.broadcast_to(target_arr[:, None], heavy_valid.shape)
+        slot_grid = np.broadcast_to(
+            np.arange(heavy_sub.shape[1], dtype=np.intp)[None, :], heavy_valid.shape
+        )
         pts = heavy_sub[heavy_valid]
         pt_res = res_grid[heavy_valid]
+        pt_slot = slot_grid[heavy_valid]
         cands_list = tree.query_ball_point(pts, r=CLASH_CUTOFF_HETATM_HEAVY + 1e-6)
-        for pt, res_id, cands in zip(pts, pt_res, cands_list, strict=True):
+        for pt, res_id, slot_id, cands in zip(pts, pt_res, pt_slot, cands_list, strict=True):
             ri = int(res_id)
             if ri in clashing or not cands:
                 continue
+            res_excl_slots = excl_heavy.get(ri)
+            res_excl_hets = excl_het_by_res.get(ri)
+            if res_excl_slots is not None or res_excl_hets is not None:
+                si = int(slot_id)
+                cands = [
+                    c
+                    for c in cands
+                    if (
+                        (orig_h := int(orig_het_map[c]))
+                        not in (res_excl_hets or ())
+                    )
+                    and (res_excl_slots is None or si not in res_excl_slots.get(orig_h, ()))
+                ]
+                if not cands:
+                    continue
             diff = pt - tree_data[cands]
             if bool(np.any(np.sum(diff * diff, axis=-1) <= _HET_H_SQ)):
                 clashing.add(ri)
@@ -304,13 +504,32 @@ def find_hetatm_clashes(
         h_valid = np.isfinite(h_sub).all(axis=-1)
         if np.any(h_valid):
             res_grid = np.broadcast_to(rem_arr[:, None], h_valid.shape)
+            slot_grid = np.broadcast_to(
+                np.arange(h_sub.shape[1], dtype=np.intp)[None, :], h_valid.shape
+            )
             pts = h_sub[h_valid]
             pt_res = res_grid[h_valid]
+            pt_slot = slot_grid[h_valid]
             cands_list = tree.query_ball_point(pts, r=CLASH_CUTOFF_HETATM_HYDROGEN + 1e-6)
-            for pt, res_id, cands in zip(pts, pt_res, cands_list, strict=True):
+            for pt, res_id, slot_id, cands in zip(pts, pt_res, pt_slot, cands_list, strict=True):
                 ri = int(res_id)
                 if ri in clashing or not cands:
                     continue
+                res_excl_slots = excl_hydro.get(ri)
+                res_excl_hets = excl_het_by_res.get(ri)
+                if res_excl_slots is not None or res_excl_hets is not None:
+                    si = int(slot_id)
+                    cands = [
+                        c
+                        for c in cands
+                        if (
+                            (orig_h := int(orig_het_map[c]))
+                            not in (res_excl_hets or ())
+                        )
+                        and (res_excl_slots is None or si not in res_excl_slots.get(orig_h, ()))
+                    ]
+                    if not cands:
+                        continue
                 diff = pt - tree_data[cands]
                 if bool(np.any(np.sum(diff * diff, axis=-1) <= _HET_Y_SQ)):
                     clashing.add(ri)
@@ -503,6 +722,18 @@ def _find_clashes_batch(
     return [(int(a), int(b)) for a, b in zip(i[has_clash].tolist(), j[has_clash].tolist(), strict=True)]
 
 
+def _per_residue_max_ca_radius(system: System) -> NDArray[np.float64]:
+    ca_all = system.heavy_coordinates[:, _CA_SLOT].astype(np.float64)
+    ca_exp = ca_all[:, None, :]
+    h_diff = system.heavy_coordinates.astype(np.float64) - ca_exp
+    h_d2 = np.sum(h_diff * h_diff, axis=-1)
+    h_d2 = np.where(np.isfinite(h_d2), h_d2, 0.0)
+    y_diff = system.hydrogen_coordinates.astype(np.float64) - ca_exp
+    y_d2 = np.sum(y_diff * y_diff, axis=-1)
+    y_d2 = np.where(np.isfinite(y_d2), y_d2, 0.0)
+    return np.sqrt(np.maximum(np.max(h_d2, axis=1), np.max(y_d2, axis=1)))
+
+
 def find_clashes(
     system: System,
     neighbor_list: NDArray[np.int32] | None = None,
@@ -513,6 +744,8 @@ def find_clashes(
     ca_tree: cKDTree | None = None,
     disulfide_pairs: AbstractSet[tuple[int, int]] | None = None,
     check_intra: bool = True,
+    excluded_hetatm_pairs: AbstractSet[tuple[int, int]] | None = None,
+    terminal_caps: TerminalCaps | None = None,
 ) -> list[tuple[int, int]]:
     num_residues = len(system)
     if num_residues == 0:
@@ -560,7 +793,11 @@ def find_clashes(
             ca_all = system.heavy_coordinates[:, _CA_SLOT]
             valid_dirty = [idx for idx in dirty_list if np.isfinite(ca_all[idx]).all()]
             if valid_dirty:
-                nbr_lists = ca_tree.query_ball_point(ca_all[valid_dirty], r=20.0)
+                res_max_r = _per_residue_max_ca_radius(system)
+                dirty_max_r = float(np.max(res_max_r[valid_dirty]))
+                global_max_r = float(np.max(res_max_r))
+                query_r = max(20.0, dirty_max_r + global_max_r + _MAX_CUTOFF + 1e-5)
+                nbr_lists = ca_tree.query_ball_point(ca_all[valid_dirty], r=query_r)
                 for d_idx, nbrs in zip(valid_dirty, nbr_lists, strict=True):
                     for n_idx in nbrs:
                         ni = int(n_idx)
@@ -584,7 +821,11 @@ def find_clashes(
                 local_tree = cKDTree(ca_all[valid_mask])
                 valid_dirty = [idx for idx in dirty_list if valid_mask[idx]]
                 if valid_dirty:
-                    nbr_lists = local_tree.query_ball_point(ca_all[valid_dirty], r=20.0)
+                    res_max_r = _per_residue_max_ca_radius(system)
+                    dirty_max_r = float(np.max(res_max_r[valid_dirty]))
+                    global_max_r = float(np.max(res_max_r[valid_indices]))
+                    query_r = max(20.0, dirty_max_r + global_max_r + _MAX_CUTOFF + 1e-5)
+                    nbr_lists = local_tree.query_ball_point(ca_all[valid_dirty], r=query_r)
                     for d_idx, nbrs in zip(valid_dirty, nbr_lists, strict=True):
                         for raw_n in nbrs:
                             ni = int(valid_indices[raw_n])
@@ -631,7 +872,11 @@ def find_clashes(
 
     if check_hetatm:
         for res_idx in find_hetatm_clashes(
-            system, residue_indexes=dirty_list, hetatm_tree=hetatm_tree
+            system,
+            residue_indexes=dirty_list,
+            hetatm_tree=hetatm_tree,
+            excluded_hetatm_pairs=excluded_hetatm_pairs,
+            terminal_caps=terminal_caps,
         ):
             clashes.append((res_idx, -1))
 
@@ -649,6 +894,8 @@ def update_clashes(
     ca_tree: cKDTree | None = None,
     disulfide_pairs: AbstractSet[tuple[int, int]] | None = None,
     check_intra: bool = True,
+    excluded_hetatm_pairs: AbstractSet[tuple[int, int]] | None = None,
+    terminal_caps: TerminalCaps | None = None,
 ) -> list[tuple[int, int]]:
     num_residues = len(system)
     dirty_set = {int(i) for i in dirty_indexes if 0 <= int(i) < num_residues}
@@ -669,5 +916,7 @@ def update_clashes(
         ca_tree=ca_tree,
         disulfide_pairs=disulfide_pairs,
         check_intra=check_intra,
+        excluded_hetatm_pairs=excluded_hetatm_pairs,
+        terminal_caps=terminal_caps,
     )
     return sorted(set(kept + rechecked), key=lambda p: (p[1] < 0, p[0], p[1]))

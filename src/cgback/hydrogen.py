@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 
 import numpy as np
@@ -12,15 +12,23 @@ from numpy.typing import NDArray
 from cgback.system import System
 from cgback.topology import (
     BACKBONE_ATOM_TYPE_ENCODER,
+    BOND_LENGTH_MAX,
+    BOND_LENGTH_MIN,
+    BOND_LENGTH_SULFUR_MAX,
     CHIRAL_CENTER_SPECS,
     CHIRAL_CENTERS,
     ELEMENT_XH_BOND_LENGTHS,
+    HEAVY_ATOM_ELEMENTS,
+    HEAVY_ATOM_TYPE_DECODER,
     HEAVY_ATOM_TYPE_ENCODER,
     HYDROGEN_ATOM_TYPE_ENCODER,
     LOC_TYPE_ENCODER,
+    RESIDUE_HEAVY_HEAVY_BOND_INDEXES,
     RESIDUE_TYPE_DECODER,
     RESIDUE_TYPE_ENCODER,
+    TerminalCaps,
     detect_disulfide_residues,
+    detect_terminal_caps,
 )
 
 COS5475 = math.cos(math.pi * 54.75 / 180.0)
@@ -239,12 +247,17 @@ def calculate_cx2h1(
 def place_oxt_atoms(
     system: System,
     residue_indexes: Sequence[int] | NDArray | None = None,
+    *,
+    overwrite_masked: bool = True,
+    terminal_caps: TerminalCaps | None = None,
 ) -> int:
     """Place C-terminal OXT heavy atoms independently of hydrogen placement.
 
-    Places OXT on every C-terminal residue that was regenerated (``heavy_mask``)
-    or is missing a finite ``OXT`` coordinate (never overwriting existing ``OXT``
-    on unmasked residues). Returns the number of ``OXT`` atoms placed.
+    Places OXT on every uncapped C-terminal residue that was regenerated
+    (``heavy_mask``, when ``overwrite_masked=True``) or is missing a finite
+    ``OXT`` coordinate (never overwriting existing ``OXT`` on unmasked
+    residues, or on residues C-capped with NME). Returns the number of
+    ``OXT`` atoms placed.
     """
     n = len(system)
     if n == 0:
@@ -265,8 +278,17 @@ def place_oxt_atoms(
         return 0
     cter_idx = cand[is_cter]
 
+    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
+    if caps.nme_n_idx:
+        keep_uncapped = np.array(
+            [int(r) not in caps.nme_n_idx for r in cter_idx.tolist()], dtype=bool
+        )
+        cter_idx = cter_idx[keep_uncapped]
+        if len(cter_idx) == 0:
+            return 0
+
     oxt_missing = ~np.isfinite(system.heavy_coordinates[cter_idx, _OXT_SLOT]).all(axis=-1)
-    needs_oxt = system.heavy_mask[cter_idx] | oxt_missing
+    needs_oxt = (system.heavy_mask[cter_idx] | oxt_missing) if overwrite_masked else oxt_missing
     if not np.any(needs_oxt):
         return 0
     target = cter_idx[needs_oxt]
@@ -284,6 +306,7 @@ def _place_sidechain_hydrogens_for_type(
     res_name: str,
     idxs: NDArray[np.intp],
     disulfide_set: AbstractSet[int],
+    ace_c_idx: Mapping[int, int] | None = None,
 ) -> None:
     """Vectorized sidechain + HA hydrogen placement for all target residues of one amino-acid type."""
     if len(idxs) == 0:
@@ -621,19 +644,46 @@ def _place_sidechain_hydrogens_for_type(
     # Backbone N-H / N-terminal hydrogens
     is_nter = (system.loc_types[idxs] & _NTER_FLAG) != 0
     if np.any(is_nter):
-        ni = np.flatnonzero(is_nter)
-        if res_name == "PRO":
-            cd = heavy[ni, he["CD"]]
-            h1, h2 = _batch_cx2h2(n[ni], ca[ni], cd, _D_NH)
-            hydro[ni, hy["H1"]] = h1
-            hydro[ni, hy["H2"]] = h2
+        ni_all = np.flatnonzero(is_nter)
+        if ace_c_idx:
+            is_capped = np.array(
+                [int(idxs[pos]) in ace_c_idx for pos in ni_all.tolist()], dtype=bool
+            )
         else:
-            ref_h = hydro[ni, hy["HA2"]] if res_name == "GLY" else hydro[ni, hy["HA"]]
-            h1 = n[ni] + _D_NH * _batch_u12(ref_h, ca[ni])
-            h2, h3 = _batch_cx2h2(n[ni], h1, ca[ni], _D_NH)
-            hydro[ni, hy["H1"]] = h1
-            hydro[ni, hy["H2"]] = h2
-            hydro[ni, hy["H3"]] = h3
+            is_capped = np.zeros(len(ni_all), dtype=bool)
+        ni = ni_all[~is_capped]
+        ni_capped = ni_all[is_capped]
+
+        if len(ni) > 0:
+            if res_name == "PRO":
+                cd = heavy[ni, he["CD"]]
+                h1, h2 = _batch_cx2h2(n[ni], ca[ni], cd, _D_NH)
+                hydro[ni, hy["H1"]] = h1
+                hydro[ni, hy["H2"]] = h2
+            else:
+                ref_h = hydro[ni, hy["HA2"]] if res_name == "GLY" else hydro[ni, hy["HA"]]
+                h1 = n[ni] + _D_NH * _batch_u12(ref_h, ca[ni])
+                h2, h3 = _batch_cx2h2(n[ni], h1, ca[ni], _D_NH)
+                hydro[ni, hy["H1"]] = h1
+                hydro[ni, hy["H2"]] = h2
+                hydro[ni, hy["H3"]] = h3
+
+        if len(ni_capped) > 0 and res_name != "PRO" and system.hetatm_records:
+            assert ace_c_idx is not None
+            ace_c_coords = np.array(
+                [
+                    [
+                        system.hetatm_records[ace_c_idx[int(idxs[pos])]].x,
+                        system.hetatm_records[ace_c_idx[int(idxs[pos])]].y,
+                        system.hetatm_records[ace_c_idx[int(idxs[pos])]].z,
+                    ]
+                    for pos in ni_capped.tolist()
+                ],
+                dtype=np.float32,
+            )
+            hydro[ni_capped, hy["H"]] = _batch_cx2h1(
+                n[ni_capped], ca[ni_capped], ace_c_coords, _D_NH
+            )
 
     if res_name != "PRO" and np.any(~is_nter):
         mi = np.flatnonzero(~is_nter)
@@ -656,6 +706,8 @@ def update_hydrogen_coordinates(
     disulfide_residues: AbstractSet[int] | None = None,
     *,
     place_oxt: bool = True,
+    overwrite_masked_oxt: bool = True,
+    terminal_caps: TerminalCaps | None = None,
 ) -> list[int]:
     """Place idealized hydrogens (and optionally OXT) for masked or specified residues.
 
@@ -684,9 +736,12 @@ def update_hydrogen_coordinates(
         active_mask = system.heavy_mask[primary_arr] | system.hydrogen_mask[primary_arr]
         active_primary = primary_arr[active_mask]
         active_set = set(active_primary.tolist())
+        follower_source = active_set if active_set else primary_set
         follower_list = sorted(
-            {i + 1 for i in primary_set if i + 1 < num_residues} - primary_set
+            {i + 1 for i in follower_source if i + 1 < num_residues} - active_set
         )
+
+    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
 
     extra_cys_partners: list[int] = []
     has_cys = bool(np.any(system.residue_types[active_primary] == _CYS_TYPE)) if len(active_primary) > 0 else False
@@ -729,7 +784,11 @@ def update_hydrogen_coordinates(
         for r_type in np.unique(res_types_active).tolist():
             sub_idxs = active_primary[res_types_active == r_type]
             _place_sidechain_hydrogens_for_type(
-                system, RESIDUE_TYPE_DECODER[r_type], sub_idxs, disulfide_set
+                system,
+                RESIDUE_TYPE_DECODER[r_type],
+                sub_idxs,
+                disulfide_set,
+                ace_c_idx=caps.ace_c_idx,
             )
 
     # Update follower amide H whenever residue i moved (even if follower i+1 was unmasked!)
@@ -758,7 +817,12 @@ def update_hydrogen_coordinates(
                 updated_followers = f_upd.tolist()
 
     if place_oxt:
-        place_oxt_atoms(system, residue_indexes=residue_indexes)
+        place_oxt_atoms(
+            system,
+            residue_indexes=residue_indexes,
+            overwrite_masked=overwrite_masked_oxt,
+            terminal_caps=caps,
+        )
 
     return sorted(set(active_primary.tolist()) | set(updated_followers) | set(extra_cys_partners))
 
@@ -934,6 +998,80 @@ def find_peptide_geometry_errors(
     return errors
 
 
+def find_bond_length_errors(
+    system: System,
+    residue_indexes: Sequence[int] | NDArray | None = None,
+    *,
+    min_length: float = BOND_LENGTH_MIN,
+    max_length: float = BOND_LENGTH_MAX,
+    max_sulfur_length: float = BOND_LENGTH_SULFUR_MAX,
+) -> list[tuple[int, str]]:
+    """Detect missing/non-finite or out-of-range intra-residue heavy-heavy covalent bonds."""
+    num_residues = len(system)
+    if num_residues == 0:
+        return []
+
+    if residue_indexes is None:
+        target = list(range(num_residues))
+    else:
+        target = sorted({int(i) for i in residue_indexes if 0 <= int(i) < num_residues})
+        if not target:
+            return []
+
+    errors: list[tuple[int, str]] = []
+    for idx in target:
+        r_type = int(system.residue_types[idx])
+        res_name = RESIDUE_TYPE_DECODER[r_type]
+        atom_names = HEAVY_ATOM_TYPE_DECODER[r_type]
+        elems = HEAVY_ATOM_ELEMENTS[r_type]
+        coords = system.heavy_coordinates[idx]
+        is_cter = (int(system.loc_types[idx]) & _CTER_FLAG) != 0
+        oxt_finite = bool(np.isfinite(coords[_OXT_SLOT]).all())
+
+        for a1, a2 in RESIDUE_HEAVY_HEAVY_BOND_INDEXES[res_name]:
+            if (a1 == _OXT_SLOT or a2 == _OXT_SLOT) and not (is_cter and oxt_finite):
+                continue
+            p1 = coords[a1]
+            p2 = coords[a2]
+            n1 = atom_names[a1]
+            n2 = atom_names[a2]
+            if not (np.isfinite(p1).all() and np.isfinite(p2).all()):
+                errors.append((idx, f"{n1}-{n2}:nan"))
+                continue
+            dist = float(np.linalg.norm(p2.astype(np.float64) - p1.astype(np.float64)))
+            hi_bound = max_sulfur_length if (elems[a1] == "S" or elems[a2] == "S") else max_length
+            if not np.isfinite(dist) or dist < min_length or dist > hi_bound:
+                errors.append((idx, f"{n1}-{n2}:{dist:.2f}"))
+
+    errors.sort(key=lambda item: (item[0], item[1]))
+    return errors
+
+
+def find_unfixable_peptide_bonds(
+    system: System,
+    max_ca_ca: float = 5.0,
+) -> set[tuple[int, int]]:
+    """Detect linked peptide pairs ``(i, i + 1)`` whose CA-CA distance exceeds ``max_ca_ca`` Å."""
+    n = len(system)
+    if n < 2:
+        return set()
+
+    linked = (
+        (system.chain_ids[:-1] == system.chain_ids[1:])
+        & ((system.loc_types[:-1] & _CTER_FLAG) == 0)
+        & ((system.loc_types[1:] & _NTER_FLAG) == 0)
+    )
+    unfixable: set[tuple[int, int]] = set()
+    for i in np.flatnonzero(linked).tolist():
+        ca0 = system.heavy_coordinates[i, _CA_SLOT]
+        ca1 = system.heavy_coordinates[i + 1, _CA_SLOT]
+        if np.isfinite(ca0).all() and np.isfinite(ca1).all():
+            dist = float(np.linalg.norm(ca1.astype(np.float64) - ca0.astype(np.float64)))
+            if dist > max_ca_ca:
+                unfixable.add((int(i), int(i + 1)))
+    return unfixable
+
+
 __all__ = [
     "CHIRAL_CENTERS",
     "CHIRAL_CENTER_SPECS",
@@ -948,8 +1086,10 @@ __all__ = [
     "calculate_num_chiral_centers",
     "calculate_num_peptide_bonds",
     "calculate_u12",
+    "find_bond_length_errors",
     "find_incorrect_chiral_centers",
     "find_peptide_geometry_errors",
+    "find_unfixable_peptide_bonds",
     "place_oxt_atoms",
     "update_hydrogen_coordinates",
 ]

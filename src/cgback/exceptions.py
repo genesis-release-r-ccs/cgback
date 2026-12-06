@@ -23,7 +23,7 @@ class OutputFormatError(UnsupportedFormatError):
     """Unsupported output structure or trajectory file format."""
 
 
-class InputFileError(CGBackError, FileNotFoundError):
+class InputFileError(CGBackError):
     """Missing, unreadable, malformed, or empty input structure file."""
 
 

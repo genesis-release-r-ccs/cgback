@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -20,6 +21,7 @@ from cgback.topology import (
     ATOM_NAME_LIST,
     CONNECTIVITY_DECODER,
     CONNECTIVITY_ENCODER,
+    LOC_TYPE_ENCODER,
     RESIDUE_DECODER,
     RESIDUE_ENCODER,
     RESIDUE_NAME_LIST,
@@ -57,6 +59,8 @@ _NUM_NODE_FEATURES = _NUM_ATOM_CLASSES + _NUM_RESIDUE_CLASSES + _NUM_CONNECTIVIT
 _RESIDUE_OFFSET = _NUM_ATOM_CLASSES
 _CONNECTIVITY_OFFSET = _NUM_ATOM_CLASSES + _NUM_RESIDUE_CLASSES
 _CA_ATOM_IDX = ATOM_ENCODER["CA"]
+_NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
+_CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
 
 _RESIDUE_TYPE_TO_ONE_LETTER: tuple[str, ...] = tuple(
     RESIDUE_TYPE_321[res3] for res3 in RESIDUE_TYPE_DECODER
@@ -286,6 +290,7 @@ class ProteinDataset(torch.utils.data.Dataset):
         else:
             self.ca_coords = np.empty((0, 3), dtype=np.float32)
         self.chain_ids = system.chain_ids
+        self.loc_types = system.loc_types
         self.residue_types = system.residue_types
 
         if len(self.indexes) > 0:
@@ -364,11 +369,23 @@ class ProteinDataset(torch.utils.data.Dataset):
 
         if other_neighbors:
             chn_idx = self.chain_ids[idx]
+            loc_idx = int(self.loc_types[idx])
             for row, jdx in enumerate(other_neighbors, start=num_h + 1):
                 j_res_idx = _RESIDUE_TYPE_TO_DATASET_IDX[int(self.residue_types[jdx])]
-                if idx == jdx + 1 and chn_idx == self.chain_ids[jdx]:
+                loc_jdx = int(self.loc_types[jdx])
+                if (
+                    idx == jdx + 1
+                    and chn_idx == self.chain_ids[jdx]
+                    and (loc_jdx & _CTER_FLAG) == 0
+                    and (loc_idx & _NTER_FLAG) == 0
+                ):
                     c_val = Connectivity.N_TERMINAL.value
-                elif idx == jdx - 1 and chn_idx == self.chain_ids[jdx]:
+                elif (
+                    idx == jdx - 1
+                    and chn_idx == self.chain_ids[jdx]
+                    and (loc_idx & _CTER_FLAG) == 0
+                    and (loc_jdx & _NTER_FLAG) == 0
+                ):
                     c_val = Connectivity.C_TERMINAL.value
                 else:
                     c_val = Connectivity.DISCONNECTED.value
@@ -388,7 +405,9 @@ class ProteinDataset(torch.utils.data.Dataset):
             if self.generator is not None:
                 x = torch.randn((num_h, 3), dtype=torch.float32, generator=self.generator)
             else:
-                x = torch.randn((num_h, 3), dtype=torch.float32)
+                local_gen = torch.Generator(device="cpu")
+                local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+                x = torch.randn((num_h, 3), dtype=torch.float32, generator=local_gen)
         else:
             slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
             x = torch.from_numpy(

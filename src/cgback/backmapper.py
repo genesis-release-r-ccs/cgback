@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import os
 import socket
@@ -24,13 +25,15 @@ from cgback.config import (
     CustomModelConfig,
     MinimizationConfig,
     RefinementConfig,
+    is_non_negative_int,
+    is_positive_int,
     structure_format_from_path,
     validate_input_path,
     validate_output_path,
 )
 from cgback.dataloader import GraphDataloaderItem, collate_fn
 from cgback.dataset import EdgeBudgetBatchSampler, ProteinDataset
-from cgback.diffuser import Diffuser, GuidanceFn
+from cgback.diffuser import Diffuser, GuidanceFn, resolve_effective_precision
 from cgback.exceptions import (
     CGBackError,
     CheckpointLoadError,
@@ -51,6 +54,7 @@ from cgback.minimization import MinimizationResult, minimize_energy
 from cgback.models import is_openmm_available, load_diffuser_model, release_device_memory
 from cgback.parser import (
     BACKBONE_ATOM_TYPE_ENCODER,
+    determine_hydrogen_mask,
     make_intermediate_path,
     system_from_cif_path,
     system_from_pdb_path,
@@ -61,7 +65,13 @@ from cgback.parser import (
 )
 from cgback.refinement import BackmapReport, QualityReport, check_quality, run_refinement
 from cgback.system import System
-from cgback.topology import HEAVY_ATOM_TYPE_ENCODER, NUM_HEAVY_SLOTS, RESIDUE_TYPE_DECODER
+from cgback.topology import (
+    HEAVY_ATOM_TYPE_ENCODER,
+    NUM_HEAVY_SLOTS,
+    RESIDUE_TYPE_DECODER,
+    TerminalCaps,
+    detect_terminal_caps,
+)
 from cgback.trajectory import align_previous_frame_to_ca, iter_trajectory_frames
 
 _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
@@ -79,9 +89,121 @@ def _build_target_heavy_slot_mask() -> NDArray[np.bool_]:
 
 
 _TARGET_HEAVY_SLOT_MASK: NDArray[np.bool_] = _build_target_heavy_slot_mask()
+_UNSET: Any = object()
 
 BatchStepCallback = Callable[[int, int, int, int], None]
 StageCallback = Callable[[str, dict[str, Any]], None]
+
+
+def _validate_seed(seed: Any) -> int | None:
+    if seed is None:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ConfigurationError(f"seed must be an integer or None, got {seed!r}.")
+    seed_int = int(seed)
+    if not (-(2**63) <= seed_int < 2**64):
+        raise ConfigurationError(f"seed must be in [-2**63, 2**64 - 1], got {seed!r}.")
+    return seed_int
+
+
+def _resolve_backmap_config(
+    config: BackmapConfig | None,
+    *,
+    model: Any = _UNSET,
+    num_timesteps: Any = _UNSET,
+    device: Any = _UNSET,
+    batch_size: Any = _UNSET,
+    max_edges: Any = _UNSET,
+    precision: Any = _UNSET,
+    compile_model: Any = _UNSET,
+    seed: Any = _UNSET,
+    ignore_existing: Any = _UNSET,
+    skip_sampling: Any = _UNSET,
+    skip_add_hydrogen: Any = _UNSET,
+    keep_intermediate_files: Any = _UNSET,
+    chain_break_cutoff: Any = _UNSET,
+    refinement: Any = _UNSET,
+    minimization: Any = _UNSET,
+    custom_model: Any = _UNSET,
+) -> BackmapConfig:
+    overrides: dict[str, Any] = {}
+    for key, val in (
+        ("model", model),
+        ("num_timesteps", num_timesteps),
+        ("device", device),
+        ("batch_size", batch_size),
+        ("max_edges", max_edges),
+        ("precision", precision),
+        ("compile_model", compile_model),
+        ("seed", seed),
+        ("ignore_existing", ignore_existing),
+        ("skip_sampling", skip_sampling),
+        ("skip_add_hydrogen", skip_add_hydrogen),
+        ("keep_intermediate_files", keep_intermediate_files),
+        ("chain_break_cutoff", chain_break_cutoff),
+        ("custom_model", custom_model),
+    ):
+        if val is not _UNSET:
+            overrides[key] = val
+    if refinement is not _UNSET:
+        overrides["refinement"] = refinement if refinement is not None else RefinementConfig()
+    if minimization is not _UNSET:
+        overrides["minimization"] = (
+            minimization if minimization is not None else MinimizationConfig()
+        )
+    if config is None:
+        return BackmapConfig(**overrides)
+    if not overrides:
+        return config
+    return dataclasses.replace(config, **overrides)
+
+
+def _is_worse_quality(candidate: QualityReport, current: QualityReport | None) -> bool:
+    if current is None:
+        return True
+    cand_key = (
+        candidate.total_artifacts + candidate.num_unfixable_ca_clashes,
+        candidate.num_unfixable_ca_clashes,
+    )
+    curr_key = (
+        current.total_artifacts + current.num_unfixable_ca_clashes,
+        current.num_unfixable_ca_clashes,
+    )
+    return cand_key >= curr_key
+
+
+def _has_complete_hydrogens_for_minimization(
+    system: System,
+    *,
+    skip_add_hydrogen: bool,
+    terminal_caps: TerminalCaps | None = None,
+) -> tuple[bool, str | None]:
+    if system.num_hydrogen_atoms == 0:
+        return False, "Energy minimization skipped because structure contains no hydrogen atoms."
+    non_single = (system.loc_types & 0b11) != 0b11
+    has_finite_heavy = np.isfinite(system.heavy_coordinates).all(axis=-1).any(axis=-1)
+    has_finite_h = np.isfinite(system.hydrogen_coordinates).all(axis=-1).any(axis=-1)
+    if np.any(non_single & has_finite_heavy & (~has_finite_h)):
+        return (
+            False,
+            "Energy minimization skipped because one or more residues are missing hydrogen atoms.",
+        )
+    if skip_add_hydrogen:
+        caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
+        missing_h = determine_hydrogen_mask(
+            system.residue_types,
+            system.loc_types,
+            system.hydrogen_coordinates,
+            heavy_coordinates=system.heavy_coordinates,
+            protonation_states=system.protonation_states,
+            terminal_caps=caps,
+        )
+        if np.any(missing_h & non_single):
+            return (
+                False,
+                "Energy minimization skipped because structure is missing required hydrogen atoms.",
+            )
+    return True, None
 
 
 def _resolve_openmm_enabled() -> bool:
@@ -115,49 +237,53 @@ class Backmapper:
 
     Library-safe by default: does not mutate global RNGs or attach handlers to
     root/package loggers. Pass a :class:`BackmapConfig` or keyword arguments.
+
+    Note:
+        When ``seed`` is provided, seeded determinism holds for a fixed
+        ``(batch_size, max_edges)`` streaming schedule.
     """
 
     def __init__(
         self,
         config: BackmapConfig | None = None,
         *,
-        model: str = "M",
-        num_timesteps: int | None = None,
-        device: str | torch.device = "cpu",
-        batch_size: int = 1024,
-        max_edges: int | None = None,
-        precision: str = "fp32",
-        compile_model: bool = False,
-        seed: int | None = 42,
-        ignore_existing: bool = False,
-        skip_sampling: bool = False,
-        skip_add_hydrogen: bool = False,
-        keep_intermediate_files: bool = False,
-        chain_break_cutoff: float = 4.5,
-        refinement: RefinementConfig | None = None,
-        minimization: MinimizationConfig | None = None,
-        custom_model: CustomModelConfig | None = None,
+        model: str = _UNSET,
+        num_timesteps: int | None = _UNSET,
+        device: str | torch.device = _UNSET,
+        batch_size: int = _UNSET,
+        max_edges: int | None = _UNSET,
+        precision: str = _UNSET,
+        compile_model: bool = _UNSET,
+        seed: int | None = _UNSET,
+        ignore_existing: bool = _UNSET,
+        skip_sampling: bool = _UNSET,
+        skip_add_hydrogen: bool = _UNSET,
+        keep_intermediate_files: bool = _UNSET,
+        chain_break_cutoff: float = _UNSET,
+        refinement: RefinementConfig | None = _UNSET,
+        minimization: MinimizationConfig | None = _UNSET,
+        custom_model: CustomModelConfig | None = _UNSET,
         logger: logging.Logger | None = None,
     ) -> None:
-        if config is None:
-            config = BackmapConfig(
-                model=model,
-                num_timesteps=num_timesteps,
-                device=device,
-                batch_size=batch_size,
-                max_edges=max_edges,
-                precision=precision,
-                compile_model=compile_model,
-                seed=seed,
-                ignore_existing=ignore_existing,
-                skip_sampling=skip_sampling,
-                skip_add_hydrogen=skip_add_hydrogen,
-                keep_intermediate_files=keep_intermediate_files,
-                chain_break_cutoff=chain_break_cutoff,
-                refinement=refinement if refinement is not None else RefinementConfig(),
-                minimization=minimization if minimization is not None else MinimizationConfig(),
-                custom_model=custom_model,
-            )
+        config = _resolve_backmap_config(
+            config,
+            model=model,
+            num_timesteps=num_timesteps,
+            device=device,
+            batch_size=batch_size,
+            max_edges=max_edges,
+            precision=precision,
+            compile_model=compile_model,
+            seed=seed,
+            ignore_existing=ignore_existing,
+            skip_sampling=skip_sampling,
+            skip_add_hydrogen=skip_add_hydrogen,
+            keep_intermediate_files=keep_intermediate_files,
+            chain_break_cutoff=chain_break_cutoff,
+            refinement=refinement,
+            minimization=minimization,
+            custom_model=custom_model,
+        )
 
         self.config: BackmapConfig = config
         self.device: torch.device = (
@@ -182,7 +308,6 @@ class Backmapper:
         self._fix_default_timesteps: int | None = None
 
         self.last_report: BackmapReport | None = None
-        self._generator: torch.Generator | None = self._make_generator(config.seed)
 
         self.logger.debug(
             f"Backmapper initialized ({_safe_user()}@{_safe_hostname()} "
@@ -190,11 +315,13 @@ class Backmapper:
         )
 
     @staticmethod
-    def _make_generator(seed: int | None) -> torch.Generator | None:
-        if seed is None:
-            return None
+    def _make_generator(seed: int | None) -> torch.Generator:
         gen = torch.Generator(device="cpu")
-        gen.manual_seed(int(seed))
+        validated = _validate_seed(seed)
+        if validated is None:
+            gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+        else:
+            gen.manual_seed(validated)
         return gen
 
     def _effective_fix_model_name(self, refinement: RefinementConfig | None = None) -> str:
@@ -341,6 +468,7 @@ class Backmapper:
         *,
         model: Diffuser,
         generator: torch.Generator | None = None,
+        precision: str | None = None,
         start_timestep: int | None = None,
         warm_start_noise: bool = False,
         guidance_factory: Callable[[Sequence[int], GraphDataloaderItem], GuidanceFn | None] | None = None,
@@ -352,6 +480,9 @@ class Backmapper:
         if n_items == 0:
             return out_coords
 
+        eff_precision = resolve_effective_precision(
+            self.device, precision if precision is not None else self.config.precision
+        )
         dataloader = self._build_dataloader(dataset)
         total_batches = len(dataloader)
         cursor = 0
@@ -366,7 +497,9 @@ class Backmapper:
                 if generator is not None:
                     eps = torch.randn(batch.xw.shape, dtype=batch.xw.dtype, generator=generator)
                 else:
-                    eps = torch.randn_like(batch.xw)
+                    local_gen = torch.Generator(device="cpu")
+                    local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+                    eps = torch.randn(batch.xw.shape, dtype=batch.xw.dtype, generator=local_gen)
                 batch.xw = model.scheduler.add_noise_step(
                     batch.xw.to(self.device),
                     start_timestep,
@@ -388,7 +521,7 @@ class Backmapper:
                 device=self.device,
                 start_timestep=start_timestep,
                 generator=generator,
-                precision=self.config.precision,
+                precision=eff_precision,
                 guidance_fn=guidance_fn,
                 progress_callback=step_cb,
             )
@@ -398,6 +531,8 @@ class Backmapper:
 
     def load_system(self, input_path: str | Path) -> System:
         path = validate_input_path(input_path)
+        if path.exists() and path.is_dir():
+            raise InputFileError(f"Input path is a directory: '{path}'")
         fmt = structure_format_from_path(path)
         try:
             if fmt == "pdb":
@@ -412,6 +547,8 @@ class Backmapper:
                     logger=self.logger,
                     chain_break_cutoff=self.config.chain_break_cutoff,
                 )
+        except InputFileError:
+            raise
         except FileNotFoundError as exc:
             raise InputFileError(f"No such file or directory: '{path}'") from exc
 
@@ -459,6 +596,10 @@ class Backmapper:
             out_path = None
         if len(system) == 0:
             raise ConfigurationError("Input system contains no residues.")
+        if warm_start_step is not None and not is_positive_int(warm_start_step):
+            raise ConfigurationError(
+                f"warm_start_step must be a positive integer or None, got {warm_start_step!r}."
+            )
 
         eff_ignore = self.config.ignore_existing if ignore_existing is None else bool(ignore_existing)
         eff_skip_sampling = self.config.skip_sampling if skip_sampling is None else bool(skip_sampling)
@@ -477,13 +618,9 @@ class Backmapper:
                 "Please install cgback with OpenMM support to perform energy minimization."
             )
 
-        # Local per-call or instance generator (zero global RNG mutation!)
-        if seed is not None:
-            gen: torch.Generator | None = self._make_generator(seed)
-            used_seed: int | None = int(seed)
-        else:
-            gen = self._generator
-            used_seed = self.config.seed
+        # Fresh per-call local generator (zero global RNG mutation, per-call determinism)
+        used_seed: int | None = _validate_seed(seed) if seed is not None else self.config.seed
+        gen = self._make_generator(used_seed)
 
         working_system = system if inplace else system.clone()
         timings: dict[str, float] = {
@@ -497,15 +634,76 @@ class Backmapper:
         warnings_list: list[str] = []
         intermediate_files: list[str] = []
 
+        effective_precision = resolve_effective_precision(self.device, self.config.precision)
+        if effective_precision != self.config.precision:
+            prec_msg = (
+                f"Precision '{self.config.precision}' is not supported on device '{self.device.type}'; "
+                f"falling back to '{effective_precision}'."
+            )
+            self.logger.warning(prec_msg)
+            warnings_list.append(prec_msg)
+
         # 1. Setup
         t0 = time.perf_counter()
         if eff_ignore:
             self._apply_ignore_existing(working_system)
 
+        initial_caps = detect_terminal_caps(working_system)
+
         ca_tree: cKDTree | None = None
         if not eff_skip_sampling or eff_ref.enabled:
             ca_tree = self._build_ca_tree(working_system)
         timings["setup"] = time.perf_counter() - t0
+
+        if (not eff_skip_sampling or eff_ref.enabled) and bool(np.any(working_system.heavy_mask)):
+            single_masked = np.flatnonzero(
+                working_system.heavy_mask & ((working_system.loc_types & 0b11) == 0b11)
+            )
+            if len(single_masked) > 0:
+                check_cutoff = (
+                    self.config.custom_model.cutoff
+                    if self.config.model == "C" and self.config.custom_model is not None
+                    else 8.0
+                )
+                isolated_idxs: list[int] = []
+                ca_all = working_system.heavy_coordinates[:, _CA_SLOT, :]
+                if ca_tree is not None:
+                    nbr_lists = ca_tree.query_ball_point(ca_all[single_masked], r=check_cutoff)
+                    for r_i, nbrs in zip(single_masked.tolist(), nbr_lists, strict=True):
+                        if sum(1 for nb in nbrs if nb != r_i) == 0:
+                            isolated_idxs.append(r_i)
+                else:
+                    valid_ca: NDArray[np.bool_] = np.asarray(
+                        np.isfinite(ca_all).all(axis=1), dtype=bool
+                    )
+                    for r_i in single_masked.tolist():
+                        if not valid_ca[r_i]:
+                            continue
+                        other_valid = valid_ca.copy()
+                        other_valid[r_i] = False
+                        if not np.any(other_valid):
+                            isolated_idxs.append(r_i)
+                        else:
+                            dists = np.linalg.norm(ca_all[other_valid] - ca_all[r_i], axis=-1)
+                            if not np.any(dists <= check_cutoff):
+                                isolated_idxs.append(r_i)
+                if isolated_idxs:
+                    iso_msg = (
+                        f"Detected {len(isolated_idxs)} isolated single-residue (NTER|CTER) "
+                        "segment(s) with no CA neighbors within cutoff; diffusion backmapping "
+                        "on isolated 1-residue graphs is out-of-distribution and may produce "
+                        "distorted geometry."
+                    )
+                    self.logger.warning(iso_msg)
+                    warnings_list.append(iso_msg)
+
+        if eff_skip_sampling and bool(np.any(working_system.heavy_mask)) and eff_ref.enabled:
+            skip_msg = (
+                "skip_sampling=True on input with missing heavy atoms; refinement will still "
+                "sample residues with incomplete geometry unless refinement is disabled."
+            )
+            self.logger.warning(skip_msg)
+            warnings_list.append(skip_msg)
 
         def _write_inter(sys_obj: System, suffix: str) -> None:
             if eff_keep and out_path is not None:
@@ -514,7 +712,8 @@ class Backmapper:
 
         # 2. Sampling
         t0 = time.perf_counter()
-        uses_shared_gen = gen is not None and gen is self._generator
+        eff_start_step: int | None = None
+        warm_started = False
         sampling_indexes = np.flatnonzero(working_system.heavy_mask)
         if not eff_skip_sampling and len(sampling_indexes) > 0:
             with self._lock:
@@ -526,9 +725,9 @@ class Backmapper:
                     and self.config.num_timesteps != self._default_timesteps
                 )
             init_local = None
-            eff_start_step: int | None = None
             warm_noise = False
             if warm_start_from is not None and warm_start_step is not None:
+                requested_warm_step = int(warm_start_step)
                 aligned = align_previous_frame_to_ca(warm_start_from, working_system, sampling_indexes)
                 if aligned is not None:
                     slot_mask = _TARGET_HEAVY_SLOT_MASK[
@@ -536,10 +735,18 @@ class Backmapper:
                     ]
                     if np.isfinite(aligned[slot_mask]).all():
                         init_local = aligned
-                        eff_start_step = max(
-                            1, min(int(warm_start_step), primary_steps)
-                        )
+                        if requested_warm_step > primary_steps:
+                            ws_msg = (
+                                f"warm_start_step={requested_warm_step} exceeds model "
+                                f"num_timesteps={primary_steps}; clamping to {primary_steps}."
+                            )
+                            self.logger.warning(ws_msg)
+                            warnings_list.append(ws_msg)
+                            eff_start_step = primary_steps
+                        else:
+                            eff_start_step = requested_warm_step
                         warm_noise = True
+                        warm_started = True
             try:
                 dataset = ProteinDataset(
                     working_system,
@@ -553,16 +760,13 @@ class Backmapper:
             except ValueError as exc:
                 raise InputFileError(str(exc)) from exc
 
-            sample_lock_ctx = (
-                self._lock
-                if (uses_shared_gen or mutates_primary_steps)
-                else contextlib.nullcontext()
-            )
+            sample_lock_ctx = self._lock if mutates_primary_steps else contextlib.nullcontext()
             with sample_lock_ctx:
                 new_coords = self._denoise_dataset_streaming(
                     dataset,
                     model=primary_model,
                     generator=gen,
+                    precision=effective_precision,
                     start_timestep=eff_start_step,
                     warm_start_noise=warm_noise,
                     on_batch_step=on_batch_step,
@@ -570,11 +774,15 @@ class Backmapper:
             new_coords += working_system.heavy_coordinates[sampling_indexes, 1:2, :]
             working_system.heavy_coordinates[sampling_indexes] = new_coords
             # Always place C-terminal OXT heavy atoms right after heavy sampling
-            place_oxt_atoms(working_system, residue_indexes=sampling_indexes)
+            place_oxt_atoms(
+                working_system,
+                residue_indexes=sampling_indexes,
+                terminal_caps=initial_caps,
+            )
             _write_inter(working_system, "#1-SAMPLING")
         elif not eff_skip_sampling:
             # Ensure missing OXT on C-termini is still placed cleanly
-            place_oxt_atoms(working_system)
+            place_oxt_atoms(working_system, terminal_caps=initial_caps)
             _write_inter(working_system, "#1-SAMPLING")
 
         timings["sample"] = time.perf_counter() - t0
@@ -586,17 +794,27 @@ class Backmapper:
                     "elapsed": timings["sample"],
                     "model": self.config.model,
                     "device": str(self.device),
-                    "warm_started": warm_start_from is not None and warm_start_step is not None,
+                    "warm_started": warm_started,
+                    "warm_start_step": eff_start_step,
                 },
             )
 
         # 3. Hydrogen & OXT placement
         t0 = time.perf_counter()
         if not eff_skip_h:
-            update_hydrogen_coordinates(working_system, place_oxt=True)
+            update_hydrogen_coordinates(
+                working_system,
+                place_oxt=True,
+                overwrite_masked_oxt=not eff_skip_sampling,
+                terminal_caps=initial_caps,
+            )
             _write_inter(working_system, "#2-ADD-HYDROGEN")
         else:
-            place_oxt_atoms(working_system)
+            place_oxt_atoms(
+                working_system,
+                overwrite_masked=not eff_skip_sampling,
+                terminal_caps=initial_caps,
+            )
         timings["hydrogens"] = time.perf_counter() - t0
         if on_stage is not None:
             on_stage(
@@ -621,11 +839,7 @@ class Backmapper:
                     and self.config.num_timesteps is not None
                     and self.config.num_timesteps != fix_default_steps
                 )
-            refine_lock_ctx = (
-                self._lock
-                if (uses_shared_gen or needs_step_lock)
-                else contextlib.nullcontext()
-            )
+            refine_lock_ctx = self._lock if needs_step_lock else contextlib.nullcontext()
             with refine_lock_ctx:
                 prev_steps = fix_model.num_timesteps
                 if prev_steps != fix_default_steps:
@@ -639,7 +853,7 @@ class Backmapper:
                         device=self.device,
                         batch_size=self.config.batch_size,
                         max_edges=self.config.max_edges,
-                        precision=self.config.precision,
+                        precision=effective_precision,
                         generator=gen,
                         ca_tree=ca_tree,
                         skip_add_hydrogen=eff_skip_h,
@@ -652,19 +866,29 @@ class Backmapper:
                             ds,
                             model=model,
                             generator=gen,
+                            precision=effective_precision,
                             guidance_factory=guidance_factory,
                         ),
                         logger=self.logger,
                         on_iteration=on_refine_iter,
+                        terminal_caps=initial_caps,
                     )
                 finally:
                     if fix_model.num_timesteps != prev_steps:
                         fix_model.num_timesteps = prev_steps
             if not refine_converged:
-                warnings_list.append(
-                    f"Refinement reached max_iterations={eff_ref.max_iterations} with "
-                    f"{quality.total_artifacts} unresolved artifact(s)."
-                )
+                if refine_iters < eff_ref.max_iterations:
+                    early_msg = (
+                        f"Structure refinement stopped early after {refine_iters} iteration(s) "
+                        "with unresolved unfixable artifact(s)."
+                    )
+                    self.logger.warning(early_msg)
+                    warnings_list.append(early_msg)
+                else:
+                    warnings_list.append(
+                        f"Refinement reached max_iterations={eff_ref.max_iterations} with "
+                        f"{quality.total_artifacts} unresolved artifact(s)."
+                    )
         else:
             quality = check_quality(
                 working_system,
@@ -672,6 +896,7 @@ class Backmapper:
                 check_hetatm=eff_ref.check_hetatm,
                 check_peptide_geometry=eff_ref.check_peptide_geometry,
                 ca_tree=ca_tree,
+                terminal_caps=initial_caps,
             )
         timings["refine"] = time.perf_counter() - t0
         if on_stage is not None:
@@ -691,11 +916,15 @@ class Backmapper:
         min_ran = False
         min_result: MinimizationResult | None = None
         if eff_min.enabled:
-            has_hydrogens = working_system.num_hydrogen_atoms > 0
-            if not has_hydrogens:
-                msg = "Energy minimization skipped because structure contains no hydrogen atoms."
-                self.logger.warning(msg)
-                warnings_list.append(msg)
+            h_ok, h_reason = _has_complete_hydrogens_for_minimization(
+                working_system,
+                skip_add_hydrogen=eff_skip_h,
+                terminal_caps=initial_caps,
+            )
+            if not h_ok:
+                assert h_reason is not None
+                self.logger.warning(h_reason)
+                warnings_list.append(h_reason)
             else:
                 min_result = minimize_energy(
                     working_system,
@@ -713,6 +942,12 @@ class Backmapper:
                     hetatm_obstacles=eff_min.hetatm_obstacles,
                 )
                 min_ran = True
+                if min_result.skipped_single_residues > 0:
+                    warnings_list.append(
+                        f"Excluded {min_result.skipped_single_residues} isolated single-residue "
+                        "fragment(s) from OpenMM minimization (no single-residue AMBER template); "
+                        "their coordinates remain fixed."
+                    )
                 # Refresh quality metrics after minimization
                 quality = check_quality(
                     working_system,
@@ -720,6 +955,7 @@ class Backmapper:
                     check_hetatm=eff_ref.check_hetatm,
                     check_peptide_geometry=eff_ref.check_peptide_geometry,
                     ca_tree=(ca_tree if eff_min.ca_restraint == "frozen" else None),
+                    terminal_caps=initial_caps,
                 )
         timings["minimize"] = time.perf_counter() - t0
         if on_stage is not None and eff_min.enabled:
@@ -736,6 +972,15 @@ class Backmapper:
                 },
             )
 
+        if eff_ref.strict and not quality.is_clean:
+            raise RefinementError(
+                f"Structure quality check failed in strict mode with {quality.total_artifacts} "
+                f"artifact(s) and {quality.num_unfixable_ca_clashes} unfixable CA clash(es) "
+                f"(clashes={quality.num_clashes}, penetrations={quality.num_ring_penetrations}, "
+                f"chirality={quality.num_chirality_errors}, peptide={quality.num_peptide_errors}, "
+                f"bonds={quality.num_bond_errors})."
+            )
+
         # 6. Write output
         t0 = time.perf_counter()
         if out_path is not None:
@@ -748,8 +993,9 @@ class Backmapper:
             model=self.config.model,
             fix_model=self._effective_fix_model_name(eff_ref),
             device=str(self.device),
-            precision=self.config.precision,
+            precision=effective_precision,
             seed=used_seed,
+            warm_start_step_used=eff_start_step,
             num_frames=1,
             refinement_iterations=refine_iters,
             refinement_converged=refine_converged,
@@ -812,8 +1058,10 @@ class Backmapper:
     ) -> System:
         out_path = validate_output_path(output_path)
         in_path = validate_input_path(input_path)
-        if num_samples < 1:
-            raise ConfigurationError(f"num_samples must be >= 1, got {num_samples}")
+        if not is_positive_int(num_samples):
+            raise ConfigurationError(f"num_samples must be a positive integer, got {num_samples!r}")
+        num_samples = int(num_samples)
+        base_seed = _validate_seed(seed) if seed is not None else self.config.seed
 
         io_t0 = time.perf_counter()
         system = self.load_system(in_path)
@@ -835,7 +1083,7 @@ class Backmapper:
             result, report = self.backmap_with_report(
                 system,
                 inplace=True,
-                seed=seed,
+                seed=base_seed,
                 ignore_existing=ignore_existing,
                 skip_sampling=skip_sampling,
                 skip_add_hydrogen=skip_add_hydrogen,
@@ -864,7 +1112,6 @@ class Backmapper:
         samples: list[System] = []
         last_report: BackmapReport | None = None
         worst_quality: QualityReport | None = None
-        base_seed = seed if seed is not None else self.config.seed
         total_timings: dict[str, float] = {
             "setup": io_elapsed,
             "sample": 0.0,
@@ -876,8 +1123,11 @@ class Backmapper:
         total_iters = 0
         all_converged = True
         all_warnings: list[str] = []
+        any_min_ran = False
+        min_init_energies: list[float] = []
+        min_final_energies: list[float] = []
         for k in range(num_samples):
-            sample_seed = (base_seed + k) if base_seed is not None else None
+            sample_seed = ((base_seed + k) & 0xFFFFFFFFFFFFFFFF) if base_seed is not None else None
             sys_k, rep_k = self.backmap_with_report(
                 system,
                 inplace=False,
@@ -893,14 +1143,17 @@ class Backmapper:
             )
             samples.append(sys_k)
             last_report = rep_k
-            if (
-                worst_quality is None
-                or rep_k.quality.total_artifacts >= worst_quality.total_artifacts
-            ):
+            if _is_worse_quality(rep_k.quality, worst_quality):
                 worst_quality = rep_k.quality
             total_iters += rep_k.refinement_iterations
             all_converged = all_converged and rep_k.refinement_converged
             all_warnings.extend(rep_k.warnings)
+            if rep_k.minimization_ran:
+                any_min_ran = True
+                if rep_k.minimization_initial_energy_kj is not None:
+                    min_init_energies.append(rep_k.minimization_initial_energy_kj)
+                if rep_k.minimization_final_energy_kj is not None:
+                    min_final_energies.append(rep_k.minimization_final_energy_kj)
             for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
                 total_timings[tk] += rep_k.timings_s.get(tk, 0.0)
             if on_sample is not None:
@@ -919,6 +1172,13 @@ class Backmapper:
         last_report.num_frames = num_samples
         last_report.refinement_iterations = total_iters
         last_report.refinement_converged = all_converged
+        last_report.minimization_ran = any_min_ran
+        last_report.minimization_initial_energy_kj = (
+            sum(min_init_energies) / len(min_init_energies) if min_init_energies else None
+        )
+        last_report.minimization_final_energy_kj = (
+            sum(min_final_energies) / len(min_final_energies) if min_final_energies else None
+        )
         last_report.quality = worst_quality
         last_report.warnings = all_warnings
         last_report.timings_s = {k: round(v, 4) for k, v in total_timings.items()}
@@ -935,7 +1195,7 @@ class Backmapper:
         stop: int | None = None,
         stride: int = 1,
         temporal_coherence: bool = False,
-        warm_start_step: int = 8,
+        warm_start_step: int | None = 8,
         seed: int | None = None,
         ignore_existing: bool | None = None,
         skip_sampling: bool | None = None,
@@ -946,6 +1206,22 @@ class Backmapper:
     ) -> tuple[list[System], BackmapReport]:
         """Backmap all frames of a multi-MODEL structure or MD trajectory reusing loaded weights."""
         out_path = validate_output_path(output_path)
+        if not is_non_negative_int(start):
+            raise ConfigurationError(f"start must be an integer >= 0, got {start!r}")
+        if not is_positive_int(stride):
+            raise ConfigurationError(f"stride must be an integer >= 1, got {stride!r}")
+        if stop is not None and not is_non_negative_int(stop):
+            raise ConfigurationError(f"stop must be an integer >= 0 or None, got {stop!r}")
+        if warm_start_step is not None and not is_positive_int(warm_start_step):
+            raise ConfigurationError(
+                f"warm_start_step must be a positive integer or None, got {warm_start_step!r}."
+            )
+        base_seed = _validate_seed(seed) if seed is not None else self.config.seed
+        eff_warm_step: int | None = (
+            8
+            if (temporal_coherence and warm_start_step is None)
+            else (int(warm_start_step) if warm_start_step is not None else None)
+        )
         eff_ref = self.config.refinement if refinement is None else refinement
 
         if self.config.keep_intermediate_files:
@@ -955,7 +1231,6 @@ class Backmapper:
         t_start = time.perf_counter()
         results: list[System] = []
         prev_sys: System | None = None
-        base_seed = seed if seed is not None else self.config.seed
         total_timings: dict[str, float] = {
             "setup": 0.0,
             "sample": 0.0,
@@ -969,18 +1244,24 @@ class Backmapper:
         all_warnings: list[str] = []
         last_rep: BackmapReport | None = None
         worst_quality: QualityReport | None = None
+        any_min_ran = False
+        min_init_energies: list[float] = []
+        min_final_energies: list[float] = []
+        last_warm_step_used: int | None = None
 
         frame_iter = iter_trajectory_frames(
             topology_path,
             trajectory_path=trajectory_path,
-            start=start,
-            stop=stop,
-            stride=stride,
+            start=int(start),
+            stop=int(stop) if stop is not None else None,
+            stride=int(stride),
             chain_break_cutoff=self.config.chain_break_cutoff,
             logger=self.logger,
         )
         for pos, (_frame_idx, frame_sys) in enumerate(frame_iter):
-            frame_seed = (base_seed + pos) if base_seed is not None else None
+            frame_seed = (
+                ((base_seed + pos) & 0xFFFFFFFFFFFFFFFF) if base_seed is not None else None
+            )
             out_sys, rep = self.backmap_with_report(
                 frame_sys,
                 inplace=True,
@@ -993,19 +1274,24 @@ class Backmapper:
                 keep_intermediate_files=False,
                 output_path=None,
                 warm_start_from=prev_sys if temporal_coherence else None,
-                warm_start_step=warm_start_step if (temporal_coherence and prev_sys is not None) else None,
+                warm_start_step=eff_warm_step if (temporal_coherence and prev_sys is not None) else None,
             )
             results.append(out_sys)
             prev_sys = out_sys
             last_rep = rep
-            if (
-                worst_quality is None
-                or rep.quality.total_artifacts >= worst_quality.total_artifacts
-            ):
+            if rep.warm_start_step_used is not None:
+                last_warm_step_used = rep.warm_start_step_used
+            if _is_worse_quality(rep.quality, worst_quality):
                 worst_quality = rep.quality
             total_iters += rep.refinement_iterations
             all_converged = all_converged and rep.refinement_converged
             all_warnings.extend(rep.warnings)
+            if rep.minimization_ran:
+                any_min_ran = True
+                if rep.minimization_initial_energy_kj is not None:
+                    min_init_energies.append(rep.minimization_initial_energy_kj)
+                if rep.minimization_final_energy_kj is not None:
+                    min_final_energies.append(rep.minimization_final_energy_kj)
             for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
                 total_timings[tk] += rep.timings_s.get(tk, 0.0)
             if on_frame is not None:
@@ -1033,14 +1319,19 @@ class Backmapper:
             model=self.config.model,
             fix_model=self._effective_fix_model_name(eff_ref),
             device=str(self.device),
-            precision=self.config.precision,
+            precision=resolve_effective_precision(self.device, self.config.precision),
             seed=base_seed,
+            warm_start_step_used=last_warm_step_used,
             num_frames=n_frames,
             refinement_iterations=total_iters,
             refinement_converged=all_converged,
-            minimization_ran=last_rep.minimization_ran,
-            minimization_initial_energy_kj=last_rep.minimization_initial_energy_kj,
-            minimization_final_energy_kj=last_rep.minimization_final_energy_kj,
+            minimization_ran=any_min_ran,
+            minimization_initial_energy_kj=(
+                sum(min_init_energies) / len(min_init_energies) if min_init_energies else None
+            ),
+            minimization_final_energy_kj=(
+                sum(min_final_energies) / len(min_final_energies) if min_final_energies else None
+            ),
             timings_s={k: round(v, 4) for k, v in total_timings.items()},
             quality=worst_quality,
             warnings=all_warnings,

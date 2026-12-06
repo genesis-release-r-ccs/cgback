@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import cgback.parser as parser_mod
 from cgback.hydrogen import update_hydrogen_coordinates
@@ -1390,3 +1391,372 @@ def test_nter_cap_on_subsequent_chain_no_spurious_ter(tmp_path):
         "GLY",
         "TER",
     ]
+
+
+def test_bug03_blank_element_hydrogens_and_bug11_bug18_determine_hydrogen_mask(tmp_path):
+    from cgback.parser import determine_hydrogen_mask
+    from cgback.topology import detect_terminal_caps
+
+    # BUG-03: Blank-element HG, 1HG, HE on polymer ATOMs kept; HETATM HG stays heavy obstacle
+    pdb = tmp_path / "blank_elem_h.pdb"
+    pdb.write_text(
+        "ATOM      1  N   CYS A   1       0.000   0.000   0.000  1.00  0.00              \n"
+        "ATOM      2  CA  CYS A   1       1.450   0.000   0.000  1.00  0.00              \n"
+        "ATOM      3  C   CYS A   1       2.000   1.400   0.000  1.00  0.00              \n"
+        "ATOM      4  O   CYS A   1       1.300   2.400   0.000  1.00  0.00              \n"
+        "ATOM      5  CB  CYS A   1       1.900  -0.700   1.200  1.00  0.00              \n"
+        "ATOM      6  SG  CYS A   1       1.900  -2.500   1.200  1.00  0.00              \n"
+        "ATOM      7  HG  CYS A   1       1.900  -2.900   2.400  1.00  0.00              \n"
+        "ATOM      8  N   ARG A   2       3.300   1.400   0.000  1.00  0.00              \n"
+        "ATOM      9  CA  ARG A   2       4.000   2.600   0.000  1.00  0.00              \n"
+        "ATOM     10  HE  ARG A   2       5.000   4.000   0.000  1.00  0.00              \n"
+        "HETATM   11  HG  HG  Z 501      20.000  20.000  20.000  1.00  0.00              \n"
+        "END\n",
+        encoding="utf-8",
+    )
+    sys_h = system_from_pdb_path(pdb)
+    assert np.isfinite(sys_h.hydrogen_coordinates[0, HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]]).all()
+    assert np.isfinite(sys_h.hydrogen_coordinates[1, HYDROGEN_ATOM_TYPE_ENCODER["ARG"]["HE"]]).all()
+    assert sys_h.hetatm_records is not None and len(sys_h.hetatm_records) == 1
+    assert sys_h.hetatm_records[0].atom_name == "HG"
+
+    # BUG-11: determine_hydrogen_mask with protonation_states ignores CYM partner for disulfide HG stripping
+    cys_t = RESIDUE_TYPE_ENCODER["CYS"]
+    sg_slot = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+    hg_slot = HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]
+    heavy2 = np.full((2, 15, 3), np.nan, dtype=np.float32)
+    heavy2[0, sg_slot] = [0.0, 0.0, 0.0]
+    heavy2[1, sg_slot] = [2.03, 0.0, 0.0]
+    hydro2 = np.zeros((2, 16, 3), dtype=np.float32)  # all finite
+    # Without CYM tag, CYS 0 and CYS 1 form a disulfide -> HG not required, mask False even if HG NaN
+    hydro2[0, hg_slot] = np.nan
+    m_cym = determine_hydrogen_mask(
+        np.array([cys_t, cys_t], dtype=np.uint8),
+        np.array([LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["CTER"]], dtype=np.uint8),
+        hydro2,
+        heavy_coordinates=heavy2,
+        protonation_states=np.array(["", "CYM"], dtype=object),
+    )
+    assert bool(m_cym[0]) is True  # CYS 0 still needs HG when partner 1 is CYM
+
+    # BUG-18: determine_hydrogen_mask with terminal_caps requires single H (not H1/H2/H3) on ACE-capped NTER
+    ala_h = HYDROGEN_ATOM_TYPE_ENCODER["ALA"]
+    hydro1 = np.zeros((1, 16, 3), dtype=np.float32)
+    hydro1[0, ala_h["H2"]] = np.nan
+    hydro1[0, ala_h["H3"]] = np.nan
+    sys_cap = System(
+        chain_ids=np.array([0], dtype=np.uint32),
+        residue_types=np.array([RESIDUE_TYPE_ENCODER["ALA"]], dtype=np.uint8),
+        loc_types=np.array([LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"]], dtype=np.uint8),
+        heavy_coordinates=np.array([[[0.0, 0.0, 0.0], [1.45, 0.0, 0.0], [2.0, 1.4, 0.0], *([[np.nan] * 3] * 12)]], dtype=np.float32),
+        hydrogen_coordinates=hydro1,
+        heavy_mask=np.zeros(1, dtype=bool),
+        hydrogen_mask=np.zeros(1, dtype=bool),
+        chain_names=np.array(["A"], dtype=object),
+        hetatm_records=[HetatmRecord("C", " ", "ACE", "A", 0, " ", -1.33, 0.0, 0.0, record_type="ATOM", before_residue_idx=0)],
+        hetatm_coordinates=np.array([[-1.33, 0.0, 0.0]], dtype=np.float32),
+    )
+    caps = detect_terminal_caps(sys_cap)
+    m_cap = determine_hydrogen_mask(
+        sys_cap.residue_types, sys_cap.loc_types, sys_cap.hydrogen_coordinates, terminal_caps=caps
+    )
+    assert bool(m_cap[0]) is False
+
+
+def test_bug09_cif_quoting_bug19_passthrough_bug27_case_bug28_multiblock(tmp_path):
+    from cgback.parser import _format_cif_field
+
+    # BUG-09: Reserved CIF tokens must be quoted
+    assert _format_cif_field("") == "."
+    assert _format_cif_field(".") in ("'.'", '"."')
+    assert _format_cif_field("?") in ("'?'", '"?"')
+    assert _format_cif_field("#1") in ("'#1'", '"#1"')
+    assert _format_cif_field("_tag") in ("'_tag'", '"_tag"')
+    assert _format_cif_field("loop_") in ("'loop_'", '"loop_"')
+    assert _format_cif_field("data_foo") in ("'data_foo'", '"data_foo"')
+    assert _format_cif_field("save_bar") in ("'save_bar'", '"save_bar"')
+    both_quotes = _format_cif_field("a'b\"c")
+    assert ("'" in both_quotes or '"' in both_quotes) and "a'b\"c" in both_quotes
+
+    # Round-trip chain '#', atom '#1', and '.' chain via CIF
+    sys_q = System(
+        chain_ids=np.array([0], dtype=np.uint32),
+        residue_types=np.array([RESIDUE_TYPE_ENCODER["GLY"]], dtype=np.uint8),
+        loc_types=np.array([0b11], dtype=np.uint8),
+        heavy_coordinates=np.array([[[0.0, 0.0, 0.0], [1.45, 0.0, 0.0], [2.0, 1.4, 0.0], [1.3, 2.4, 0.0], *([[np.nan] * 3] * 11)]], dtype=np.float32),
+        hydrogen_coordinates=np.full((1, 16, 3), np.nan, dtype=np.float32),
+        heavy_mask=np.zeros(1, dtype=bool),
+        hydrogen_mask=np.ones(1, dtype=bool),
+        chain_names=np.array(["#"], dtype=object),
+        hetatm_records=[HetatmRecord("#1", " ", "LIG", "?", 1, " ", 10.0, 0.0, 0.0, element="C")],
+        hetatm_coordinates=np.array([[10.0, 0.0, 0.0]], dtype=np.float32),
+    )
+    cif_q = tmp_path / "quoted.cif"
+    write_cif_from_system(cif_q, sys_q)
+    rt_q = system_from_cif_path(cif_q)
+    assert rt_q.chain_names is not None and rt_q.chain_names[0] == "#"
+    assert rt_q.hetatm_records is not None
+    assert rt_q.hetatm_records[0].atom_name == "#1"
+    assert rt_q.hetatm_records[0].chain_name == "?"
+
+    # BUG-19: PDB -> mmCIF preserves inline passthrough ATOM positions, TER breaks, and repeated chains
+    pdb_p = tmp_path / "inline_pass.pdb"
+    pdb_p.write_text(
+        "ATOM      1  CH3 ACE A   0      -4.000   0.000   0.000  1.00 50.00           C  \n"
+        "ATOM      2  CA  ALA A   1       0.000   0.000   0.000  1.00 50.00           C  \n"
+        "TER\n"
+        "ATOM      3  CA  GLY A   1      20.000   0.000   0.000  1.00 50.00           C  \n"
+        "ATOM      4  P   DA  D   1      40.000   0.000   0.000  1.00 40.00           P  \n"
+        "END\n",
+        encoding="utf-8",
+    )
+    sys_p = system_from_pdb_path(pdb_p)
+    cif_p = tmp_path / "inline_pass.cif"
+    write_cif_from_system(cif_p, sys_p)
+    rt_p = system_from_cif_path(cif_p)
+    assert len(rt_p) == 2
+    assert rt_p.num_chains == 2
+    assert rt_p.hetatm_records is not None
+    assert [r.res_name for r in rt_p.hetatm_records] == ["ACE", "DA"]
+    assert rt_p.hetatm_records[0].before_residue_idx == 0
+    assert rt_p.hetatm_records[1].before_residue_idx == 2
+
+    # BUG-27: Uppercase/mixed-case mmCIF keywords & tags
+    cif_upper = tmp_path / "upper.cif"
+    cif_upper.write_text(
+        "DATA_UPPER\n"
+        "_CELL.LENGTH_A 50.123(4)\n"
+        "_CELL.LENGTH_B 50.000\n"
+        "_CELL.LENGTH_C 50.000\n"
+        "_CELL.ANGLE_ALPHA 90.00\n"
+        "_CELL.ANGLE_BETA 90.00\n"
+        "_CELL.ANGLE_GAMMA 90.00\n"
+        "_CELL.Z_PDB inf\n"
+        "LOOP_\n"
+        "_ATOM_SITE.GROUP_PDB\n"
+        "_ATOM_SITE.ID\n"
+        "_ATOM_SITE.TYPE_SYMBOL\n"
+        "_ATOM_SITE.LABEL_ATOM_ID\n"
+        "_ATOM_SITE.LABEL_COMP_ID\n"
+        "_ATOM_SITE.LABEL_ASYM_ID\n"
+        "_ATOM_SITE.LABEL_SEQ_ID\n"
+        "_ATOM_SITE.CARTN_X\n"
+        "_ATOM_SITE.CARTN_Y\n"
+        "_ATOM_SITE.CARTN_Z\n"
+        "ATOM 1 C CA ALA A 1 0.0 0.0 0.0\n",
+        encoding="utf-8",
+    )
+    sys_u = system_from_cif_path(cif_upper)
+    assert len(sys_u) == 1 and sys_u.cryst1 is not None and "50.123" in sys_u.cryst1  # BUG-26 + BUG-27 + RE-10 ESD
+
+    # BUG-28: Multiple data_ blocks sharing pdbx_PDB_model_num remain separate models
+    cif_blocks = tmp_path / "blocks.cif"
+    cif_blocks.write_text(
+        "data_b1\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+        "_atom_site.pdbx_PDB_model_num\n"
+        "ATOM 1 C CA ALA A 1 0.0 0.0 0.0 1\n"
+        "data_b2\n"
+        "loop_\n"
+        "_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n"
+        "_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+        "_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+        "_atom_site.pdbx_PDB_model_num\n"
+        "ATOM 1 C CA GLY A 1 5.0 0.0 0.0 1\n",
+        encoding="utf-8",
+    )
+    models_all = systems_from_cif_path(cif_blocks, all_models=True)
+    models_one = systems_from_cif_path(cif_blocks, all_models=False)
+    assert len(models_all) == 2 and len(models_all[0]) == 1 and len(models_all[1]) == 1
+    assert len(models_one) == 1 and models_one[0].sequence == "A"
+
+
+def test_bug10_bug24_bug25_bug26_bug29_bug40_bug41_bug43_bug45_re10_re11(tmp_path, caplog):
+    from cgback.exceptions import InputFileError, OutputFormatError
+
+    # BUG-10: Corrupt/truncated .pdb.gz & .cif.gz raise InputFileError
+    bad_pdb_gz = tmp_path / "bad.pdb.gz"
+    bad_pdb_gz.write_bytes(b"not-a-gzip")
+    with pytest.raises(InputFileError):
+        system_from_pdb_path(bad_pdb_gz)
+
+    trunc_cif_gz = tmp_path / "trunc.cif.gz"
+    raw_gz = gzip.compress(b"data_x\nloop_\n_atom_site.group_PDB\nATOM\n")
+    trunc_cif_gz.write_bytes(raw_gz[: len(raw_gz) - 6])
+    with pytest.raises(InputFileError):
+        system_from_cif_path(trunc_cif_gz)
+
+    # BUG-24: PDB fixed-width overflow (> 8 chars) raises OutputFormatError; large valid coords fit 80 cols
+    sys_big = System.from_ca_coords(np.array([[100000.0, -9999.0, 0.0]], dtype=np.float32), "A")
+    sys_big.heavy_b_factors = np.full((1, 15), 1234.5, dtype=np.float32)
+    sys_big.heavy_occupancies = np.full((1, 15), 100.0, dtype=np.float32)
+    pdb_big = tmp_path / "big.pdb"
+    write_pdb_from_system(pdb_big, sys_big)
+    pdb_str = pdb_big.read_text(encoding="utf-8")
+    assert all(len(ln) == 80 for ln in pdb_str.splitlines() if ln.startswith("ATOM  "))
+    with caplog.at_level(logging.WARNING, logger="cgback.test.big_coord"):
+        rt_big = system_from_pdb_path(pdb_big, logger=logging.getLogger("cgback.test.big_coord"))
+    assert np.isclose(rt_big.heavy_coordinates[0, 1, 0], 100000.0, atol=1.0)
+    assert "float32" in caplog.text.lower() or "magnitude" in caplog.text.lower()  # RE-11 large coord warning
+    sys_oob = System.from_ca_coords(np.array([[1e9, 0.0, 0.0]], dtype=np.float32), "A")
+    with pytest.raises(OutputFormatError):
+        write_pdb_from_system(tmp_path / "oob.pdb", sys_oob)
+
+    # BUG-25: NaN/Inf rejected in PDB & CIF parsers and HetatmRecord writers
+    nan_pdb = tmp_path / "nan.pdb"
+    nan_pdb.write_text("ATOM      1  CA  ALA A   1         nan   0.000   0.000  1.00  0.00           C  \n")
+    with pytest.raises(InputFileError):
+        system_from_pdb_path(nan_pdb)
+    nan_cif = tmp_path / "nan.cif"
+    nan_cif.write_text(
+        "data_x\nloop_\n_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+        "ATOM CA ALA A ? 0.0 0.0\n"
+    )
+    with pytest.raises(InputFileError):
+        system_from_cif_path(nan_cif)
+    sys_nan_het = System.from_ca_coords(np.array([[0.0, 0.0, 0.0]], dtype=np.float32), "A")
+    sys_nan_het.hetatm_records = [HetatmRecord("ZN", " ", "ZN", "Z", 1, " ", float("nan"), 0.0, 0.0)]
+    sys_nan_het.hetatm_coordinates = np.array([[np.nan, 0.0, 0.0]], dtype=np.float32)
+    with pytest.raises(OutputFormatError):
+        write_pdb_from_system(tmp_path / "nan_het.pdb", sys_nan_het)
+    with pytest.raises(OutputFormatError):
+        write_cif_from_system(tmp_path / "nan_het.cif", sys_nan_het)
+
+    # BUG-26 & BUG-37 & RE-10: System.from_ca_coords validations & protonation + space/slash
+    with pytest.raises(ValueError, match="finite"):
+        System.from_ca_coords(np.array([[np.nan, 0.0, 0.0]], dtype=np.float32), "A")
+    with pytest.raises(ValueError):
+        System.from_ca_coords(np.array([[0.0, 0.0, 0.0]], dtype=np.float32), "A", chain_ids=[-1])
+    with pytest.raises(ValueError):
+        System.from_ca_coords(np.array([[0.0, 0.0, 0.0]], dtype=np.float32), "A", chain_ids=np.array([-1], dtype=np.int64))
+    with pytest.raises(ValueError, match="CRYST1"):
+        System.from_ca_coords(np.array([[0.0, 0.0, 0.0]], dtype=np.float32), "A", cryst1="CRYST1 bad")
+    sys_sp = System.from_ca_coords(np.zeros((4, 3), dtype=np.float32), "A C / D E")
+    assert list(sys_sp.chain_ids) == [0, 0, 1, 1]
+    sys_prot = System.from_ca_coords(np.zeros((4, 3), dtype=np.float32), ["HID", "HIE", "CYX", "ASH"])
+    assert list(sys_prot.protonation_states) == ["HID", "HIE", "CYX", "ASH"]  # type: ignore[arg-type]
+
+    # BUG-29: Free HETATM MSE ligand stays HETATM while polymer MSE becomes MET
+    mse_pdb = tmp_path / "mse.pdb"
+    mse_pdb.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "TER\n"
+        "HETATM    2  CE  MSE B 501      20.000   0.000   0.000  1.00  0.00           C  \n"
+        "END\n"
+    )
+    sys_mse = system_from_pdb_path(mse_pdb)
+    assert len(sys_mse) == 1
+    assert sys_mse.hetatm_records is not None and sys_mse.hetatm_records[0].res_name == "MSE"
+
+    # BUG-40: Microheterogeneity res_alt_rank updated on ' ' atom so later altloc A does not wipe CA
+    alt_pdb = tmp_path / "alt.pdb"
+    alt_pdb.write_text(
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  CA AALA A   1       1.500   0.100   0.000  0.50  0.00           C  \n"
+        "END\n"
+    )
+    sys_alt = system_from_pdb_path(alt_pdb)
+    assert np.allclose(sys_alt.heavy_coordinates[0, 1], [1.45, 0.0, 0.0])
+
+    # BUG-41: Pre-MODEL records flush separately from MODEL 1
+    pre_pdb = tmp_path / "pre_model.pdb"
+    pre_pdb.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "MODEL        1\n"
+        "ATOM      1  CA  GLY A   1       5.000   0.000   0.000  1.00  0.00           C  \n"
+        "ENDMDL\n"
+    )
+    pre_models = systems_from_pdb_path(pre_pdb, all_models=True)
+    assert len(pre_models) == 2 and pre_models[0].sequence == "A" and pre_models[1].sequence == "G"
+
+    # BUG-43: Passthrough altloc dedup includes chain_group_id across TER with repeated chain letter
+    het_alt_pdb = tmp_path / "het_alt.pdb"
+    het_alt_pdb.write_text(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "HETATM    2  C1 ALIG A  10      10.000   0.000   0.000  0.50  0.00           C  \n"
+        "TER\n"
+        "HETATM    3  C1 BLIG A  10      20.000   0.000   0.000  0.50  0.00           C  \n"
+        "END\n"
+    )
+    sys_ha = system_from_pdb_path(het_alt_pdb)
+    assert sys_ha.hetatm_records is not None and len(sys_ha.hetatm_records) == 2
+
+    # BUG-45: write_models([]) creates valid minimal files for both PDB and CIF/.gz
+    empty_pdb = tmp_path / "empty_m.pdb"
+    empty_cif = tmp_path / "empty_m.cif.gz"
+    write_pdb_models(empty_pdb, [])
+    write_cif_models(empty_cif, [])
+    assert empty_pdb.read_text(encoding="utf-8") == "END\n"
+    assert gzip.decompress(empty_cif.read_bytes()).decode("utf-8") == "data_cgback\n"
+
+    # BUG-17: Per-frame CRYST1 preserved on multi-MODEL PDB read/write
+    c1 = "CRYST1   50.000   50.000   50.000  90.00  90.00  90.00 P 1           1"
+    c2 = "CRYST1   60.000   60.000   60.000  90.00  90.00  90.00 P 1           1"
+    f1 = System.from_ca_coords(np.array([[0.0, 0.0, 0.0]], dtype=np.float32), "A", cryst1=c1)
+    f2 = System.from_ca_coords(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), "A", cryst1=c2)
+    m_pdb = tmp_path / "multi_cryst.pdb"
+    write_pdb_models(m_pdb, [f1, f2])
+    loaded_m = systems_from_pdb_path(m_pdb, all_models=True)
+    assert [m.cryst1 for m in loaded_m] == [c1, c2]
+
+    # RE-10: Blank PDB chain ' ' preserved through CIF; _parse_pdb_int rejects 'BAD'; truncated CIF row raises; post-END ignored; empty MODEL 1 tracked; AMBER LYN HZ2/HZ3
+    with pytest.raises(ValueError):
+        _parse_pdb_int("BAD")
+    blank_pdb = tmp_path / "blank_chain.pdb"
+    blank_pdb.write_text(
+        "ATOM      1  CA  ALA     1       0.000   0.000   0.000  1.00  0.00           C  \n"
+        "END\n"
+        "ATOM      2  CA  GLY B   2       5.000   0.000   0.000  1.00  0.00           C  \n"
+    )
+    sys_blank = system_from_pdb_path(blank_pdb)
+    assert len(sys_blank) == 1  # post-END ignored
+    blank_cif = tmp_path / "blank_chain.cif"
+    write_cif_from_system(blank_cif, sys_blank)
+    rt_blank = system_from_cif_path(blank_cif)
+    assert rt_blank.chain_names is not None and rt_blank.chain_names[0] == " "
+
+    trunc_row_cif = tmp_path / "trunc_row.cif"
+    trunc_row_cif.write_text(
+        "data_x\nloop_\n_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+        "ATOM CA ALA A 0.0 0.0 0.0\nATOM CA GLY\n"
+    )
+    with pytest.raises(InputFileError):
+        system_from_cif_path(trunc_row_cif)
+
+    empty_m1 = tmp_path / "empty_m1.pdb"
+    empty_m1.write_text(
+        "MODEL        1\nENDMDL\n"
+        "MODEL        2\nATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \nENDMDL\n"
+    )
+    em_list = systems_from_pdb_path(empty_m1, all_models=True)
+    assert len(em_list) == 2 and len(em_list[0]) == 0 and len(em_list[1]) == 1
+
+    # AMBER LYN (HZ2 + HZ3, no HZ1) -> hydrogen_mask False
+    lyn_pdb = tmp_path / "lyn.pdb"
+    lyn_pdb.write_text(
+        "ATOM      1  N   LYN A   1       0.000   0.000   0.000  1.00  0.00           N  \n"
+        "ATOM      2  CA  LYN A   1       1.450   0.000   0.000  1.00  0.00           C  \n"
+        "ATOM      3  HA  LYN A   1       1.500   0.500   0.900  1.00  0.00           H  \n"
+        "ATOM      4  H1  LYN A   1      -0.400   0.800   0.000  1.00  0.00           H  \n"
+        "ATOM      5  H2  LYN A   1      -0.400  -0.800   0.000  1.00  0.00           H  \n"
+        "ATOM      6  H3  LYN A   1      -0.400   0.000   0.800  1.00  0.00           H  \n"
+        "ATOM      7  HB2 LYN A   1       2.000  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM      8  HB3 LYN A   1       2.000  -1.000   1.000  1.00  0.00           H  \n"
+        "ATOM      9  HG2 LYN A   1       3.000  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM     10  HG3 LYN A   1       3.000  -1.000   1.000  1.00  0.00           H  \n"
+        "ATOM     11  HD2 LYN A   1       4.000  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM     12  HD3 LYN A   1       4.000  -1.000   1.000  1.00  0.00           H  \n"
+        "ATOM     13  HE2 LYN A   1       5.000  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM     14  HE3 LYN A   1       5.000  -1.000   1.000  1.00  0.00           H  \n"
+        "ATOM     15  HZ2 LYN A   1       6.000  -1.000   0.000  1.00  0.00           H  \n"
+        "ATOM     16  HZ3 LYN A   1       6.000  -1.000   1.000  1.00  0.00           H  \n"
+        "END\n"
+    )
+    sys_lyn = system_from_pdb_path(lyn_pdb)
+    assert bool(sys_lyn.hydrogen_mask[0]) is False

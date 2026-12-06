@@ -9,12 +9,13 @@ from pathlib import Path
 
 import torch
 
-from cgback.backmapper import Backmapper
+from cgback.backmapper import _UNSET, Backmapper, _resolve_backmap_config
 from cgback.config import (
     BackmapConfig,
     CustomModelConfig,
     MinimizationConfig,
     RefinementConfig,
+    is_positive_int,
     structure_format_from_path,
     validate_input_path,
     validate_output_path,
@@ -97,6 +98,8 @@ def load(
 ) -> System:
     """Load a coarse-grained or all-atom protein structure from PDB/mmCIF (optionally .gz)."""
     in_path = validate_input_path(path)
+    if in_path.exists() and in_path.is_dir():
+        raise InputFileError(f"Input path is a directory: '{in_path}'")
     fmt = structure_format_from_path(in_path)
     try:
         if fmt == "pdb":
@@ -107,6 +110,8 @@ def load(
             system = system_from_cif_path(
                 in_path, logger=logger, chain_break_cutoff=chain_break_cutoff
             )
+    except InputFileError:
+        raise
     except FileNotFoundError as exc:
         raise InputFileError(f"No such file or directory: '{in_path}'") from exc
 
@@ -123,6 +128,8 @@ def load_models(
 ) -> list[System]:
     """Load all MODEL frames from a PDB/mmCIF (or .gz) file."""
     in_path = validate_input_path(path)
+    if in_path.exists() and in_path.is_dir():
+        raise InputFileError(f"Input path is a directory: '{in_path}'")
     fmt = structure_format_from_path(in_path)
     try:
         if fmt == "pdb":
@@ -133,10 +140,12 @@ def load_models(
             models = systems_from_cif_path(
                 in_path, logger=logger, all_models=True, chain_break_cutoff=chain_break_cutoff
             )
+    except InputFileError:
+        raise
     except FileNotFoundError as exc:
         raise InputFileError(f"No such file or directory: '{in_path}'") from exc
 
-    if not models or len(models[0]) == 0:
+    if not models or any(len(m) == 0 for m in models):
         raise InputFileError(f"Input file contains no valid residues: '{in_path}'")
     return models
 
@@ -168,49 +177,48 @@ def backmap(
     output_path: str | Path | None = None,
     *,
     config: BackmapConfig | None = None,
-    model: str = "M",
-    num_timesteps: int | None = None,
-    device: str | torch.device = "cpu",
-    batch_size: int = 1024,
-    max_edges: int | None = None,
-    precision: str = "fp32",
-    compile_model: bool = False,
-    seed: int | None = 42,
+    model: str = _UNSET,
+    num_timesteps: int | None = _UNSET,
+    device: str | torch.device = _UNSET,
+    batch_size: int = _UNSET,
+    max_edges: int | None = _UNSET,
+    precision: str = _UNSET,
+    compile_model: bool = _UNSET,
+    seed: int | None = _UNSET,
     inplace: bool = False,
-    ignore_existing: bool = False,
-    skip_sampling: bool = False,
-    skip_add_hydrogen: bool = False,
-    keep_intermediate_files: bool = False,
-    chain_break_cutoff: float = 4.5,
-    refinement: RefinementConfig | None = None,
-    minimization: MinimizationConfig | None = None,
-    custom_model: CustomModelConfig | None = None,
+    ignore_existing: bool = _UNSET,
+    skip_sampling: bool = _UNSET,
+    skip_add_hydrogen: bool = _UNSET,
+    keep_intermediate_files: bool = _UNSET,
+    chain_break_cutoff: float = _UNSET,
+    refinement: RefinementConfig | None = _UNSET,
+    minimization: MinimizationConfig | None = _UNSET,
+    custom_model: CustomModelConfig | None = _UNSET,
     logger: logging.Logger | None = None,
 ) -> System:
     """Backmap a System or structure file (.pdb/.cif/.gz) into an all-atom System."""
     if output_path is not None:
         validate_output_path(output_path)
 
-    cfg = config
-    if cfg is None:
-        cfg = BackmapConfig(
-            model=model,
-            num_timesteps=num_timesteps,
-            device=device,
-            batch_size=batch_size,
-            max_edges=max_edges,
-            precision=precision,
-            compile_model=compile_model,
-            seed=seed,
-            ignore_existing=ignore_existing,
-            skip_sampling=skip_sampling,
-            skip_add_hydrogen=skip_add_hydrogen,
-            keep_intermediate_files=keep_intermediate_files,
-            chain_break_cutoff=chain_break_cutoff,
-            refinement=refinement if refinement is not None else RefinementConfig(),
-            minimization=minimization if minimization is not None else MinimizationConfig(),
-            custom_model=custom_model,
-        )
+    cfg = _resolve_backmap_config(
+        config,
+        model=model,
+        num_timesteps=num_timesteps,
+        device=device,
+        batch_size=batch_size,
+        max_edges=max_edges,
+        precision=precision,
+        compile_model=compile_model,
+        seed=seed,
+        ignore_existing=ignore_existing,
+        skip_sampling=skip_sampling,
+        skip_add_hydrogen=skip_add_hydrogen,
+        keep_intermediate_files=keep_intermediate_files,
+        chain_break_cutoff=chain_break_cutoff,
+        refinement=refinement,
+        minimization=minimization,
+        custom_model=custom_model,
+    )
 
     if isinstance(system_or_path, (str, Path)):
         system = load(system_or_path, chain_break_cutoff=cfg.chain_break_cutoff, logger=logger)
@@ -235,48 +243,52 @@ def backmap_trajectory(
     *,
     trajectory_path: str | Path | None = None,
     config: BackmapConfig | None = None,
-    model: str = "M",
-    num_timesteps: int | None = None,
-    device: str | torch.device = "cpu",
-    batch_size: int = 1024,
-    max_edges: int | None = None,
-    precision: str = "fp32",
-    compile_model: bool = False,
-    seed: int | None = 42,
-    ignore_existing: bool = False,
-    skip_sampling: bool = False,
-    skip_add_hydrogen: bool = False,
-    chain_break_cutoff: float = 4.5,
+    model: str = _UNSET,
+    num_timesteps: int | None = _UNSET,
+    device: str | torch.device = _UNSET,
+    batch_size: int = _UNSET,
+    max_edges: int | None = _UNSET,
+    precision: str = _UNSET,
+    compile_model: bool = _UNSET,
+    seed: int | None = _UNSET,
+    ignore_existing: bool = _UNSET,
+    skip_sampling: bool = _UNSET,
+    skip_add_hydrogen: bool = _UNSET,
+    chain_break_cutoff: float = _UNSET,
     start: int = 0,
     stop: int | None = None,
     stride: int = 1,
     temporal_coherence: bool = False,
-    warm_start_step: int = 8,
-    refinement: RefinementConfig | None = None,
-    minimization: MinimizationConfig | None = None,
-    custom_model: CustomModelConfig | None = None,
+    warm_start_step: int | None = 8,
+    refinement: RefinementConfig | None = _UNSET,
+    minimization: MinimizationConfig | None = _UNSET,
+    custom_model: CustomModelConfig | None = _UNSET,
     logger: logging.Logger | None = None,
 ) -> tuple[list[System], BackmapReport]:
     """Backmap a multi-MODEL PDB/mmCIF or MD trajectory (.xtc/.dcd/.trr/.nc)."""
-    cfg = config
-    if cfg is None:
-        cfg = BackmapConfig(
-            model=model,
-            num_timesteps=num_timesteps,
-            device=device,
-            batch_size=batch_size,
-            max_edges=max_edges,
-            precision=precision,
-            compile_model=compile_model,
-            seed=seed,
-            ignore_existing=ignore_existing,
-            skip_sampling=skip_sampling,
-            skip_add_hydrogen=skip_add_hydrogen,
-            chain_break_cutoff=chain_break_cutoff,
-            refinement=refinement if refinement is not None else RefinementConfig(),
-            minimization=minimization if minimization is not None else MinimizationConfig(),
-            custom_model=custom_model,
+    validate_output_path(output_path)
+    if warm_start_step is not None and not is_positive_int(warm_start_step):
+        raise ConfigurationError(
+            f"warm_start_step must be a positive integer or None, got {warm_start_step!r}."
         )
+    cfg = _resolve_backmap_config(
+        config,
+        model=model,
+        num_timesteps=num_timesteps,
+        device=device,
+        batch_size=batch_size,
+        max_edges=max_edges,
+        precision=precision,
+        compile_model=compile_model,
+        seed=seed,
+        ignore_existing=ignore_existing,
+        skip_sampling=skip_sampling,
+        skip_add_hydrogen=skip_add_hydrogen,
+        chain_break_cutoff=chain_break_cutoff,
+        refinement=refinement,
+        minimization=minimization,
+        custom_model=custom_model,
+    )
     engine = Backmapper(config=cfg, logger=logger)
     return engine.backmap_trajectory(
         topology_path,

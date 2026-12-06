@@ -64,6 +64,7 @@ _CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
 _NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
 _DENOM_EPS = 1e-12
 _DEFAULT_RING_CUTOFF = 15.0
+_PEPTIDE_BOND_MAX_LENGTH = 1.55
 
 
 @dataclasses.dataclass
@@ -378,7 +379,8 @@ def find_ring_penetrations(
 
     For inter-residue peptide bonds ``C[k]-N[k+1]`` and disulfide ``SG[i]-SG[j]`` bonds,
     both participating residues are reported when ``return_all=True`` (so refinement marks
-    both endpoints), while excluding ``PRO``'s own shared-vertex ``C[r-1]-N[r]`` bond.
+    both endpoints), while excluding ``PRO``'s normal shared-vertex ``C[r-1]-N[r]``
+    peptide bond (length <= 1.55 Å).
     """
     normal_vector = ring_descriptor.normal_vector
     centroid = ring_descriptor.centroid
@@ -396,6 +398,7 @@ def find_ring_penetrations(
         else _ring_radius(projections, centroid)
     )
     ring_res = ring_descriptor.residue_index
+    ring_is_pro = RESIDUE_TYPE_DECODER[int(system.residue_types[ring_res])] == "PRO"
 
     # Quick coarse cull radius around ring centroid (ring radius + max covalent bond ~2.5 A)
     cull_r2 = (radius + 3.0) ** 2
@@ -462,32 +465,48 @@ def find_ring_penetrations(
             checked_peptide_starts.add(idx - 1)
             c_prev = system.heavy_coordinates[idx - 1, _C_SLOT]
             n_curr = heavy_coords[_N_SLOT]
-            d_c = float(np.dot(c_prev - centroid, normal_vector))
-            d_n = float(d_heavy[_N_SLOT])
-            if d_c * d_n < 0.0 and _bond_penetrates_plane(
-                normal_vector, centroid, projections, radius, c_prev, n_curr, d_c, d_n
-            ):
-                _add_hit(idx)
-                if return_all:
-                    _add_hit(idx - 1)
-                else:
-                    return [(ring_descriptor.descriptor_index, idx)]
+            skip_pro_shared = (
+                ring_is_pro
+                and idx == ring_res
+                and np.isfinite(c_prev).all()
+                and np.isfinite(n_curr).all()
+                and float(np.linalg.norm(c_prev - n_curr)) <= _PEPTIDE_BOND_MAX_LENGTH
+            )
+            if not skip_pro_shared:
+                d_c = float(np.dot(c_prev - centroid, normal_vector))
+                d_n = float(d_heavy[_N_SLOT])
+                if d_c * d_n < 0.0 and _bond_penetrates_plane(
+                    normal_vector, centroid, projections, radius, c_prev, n_curr, d_c, d_n
+                ):
+                    _add_hit(idx)
+                    if return_all:
+                        _add_hit(idx - 1)
+                    else:
+                        return [(ring_descriptor.descriptor_index, idx)]
 
         # Forward peptide bond C[idx] - N[idx + 1]
         if idx not in checked_peptide_starts and _has_peptide_bond(system, idx, idx + 1):
             checked_peptide_starts.add(idx)
             c_curr = heavy_coords[_C_SLOT]
             n_next = system.heavy_coordinates[idx + 1, _N_SLOT]
-            d_c = float(d_heavy[_C_SLOT])
-            d_n = float(np.dot(n_next - centroid, normal_vector))
-            if d_c * d_n < 0.0 and _bond_penetrates_plane(
-                normal_vector, centroid, projections, radius, c_curr, n_next, d_c, d_n
-            ):
-                _add_hit(idx)
-                if return_all:
-                    _add_hit(idx + 1)
-                else:
-                    return [(ring_descriptor.descriptor_index, idx)]
+            skip_pro_shared = (
+                ring_is_pro
+                and idx + 1 == ring_res
+                and np.isfinite(c_curr).all()
+                and np.isfinite(n_next).all()
+                and float(np.linalg.norm(c_curr - n_next)) <= _PEPTIDE_BOND_MAX_LENGTH
+            )
+            if not skip_pro_shared:
+                d_c = float(d_heavy[_C_SLOT])
+                d_n = float(np.dot(n_next - centroid, normal_vector))
+                if d_c * d_n < 0.0 and _bond_penetrates_plane(
+                    normal_vector, centroid, projections, radius, c_curr, n_next, d_c, d_n
+                ):
+                    _add_hit(idx)
+                    if return_all:
+                        _add_hit(idx + 1)
+                    else:
+                        return [(ring_descriptor.descriptor_index, idx)]
 
     # Check disulfide SG-SG bonds that might pierce this ring
     if disulfide_bonds:

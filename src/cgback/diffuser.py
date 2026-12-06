@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import os
 from collections.abc import Callable
 
 import torch
@@ -24,8 +25,21 @@ class Scheduler(enum.Enum):
     COSINE = "cosine"
 
 
-def _autocast_context(device: torch.device, precision: str):
+def resolve_effective_precision(device: str | torch.device, precision: str) -> str:
+    """Return the effective precision used on ``device`` (falling back to 'fp32' when unsupported)."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
     prec = precision.lower()
+    if prec == "fp32":
+        return "fp32"
+    if dev.type == "cuda" and prec in ("bf16", "fp16"):
+        return prec
+    if dev.type == "cpu" and prec == "bf16":
+        return "bf16"
+    return "fp32"
+
+
+def _autocast_context(device: torch.device, precision: str):
+    prec = resolve_effective_precision(device, precision)
     if prec == "fp32":
         return contextlib.nullcontext()
     dtype = torch.bfloat16 if prec == "bf16" else torch.float16
@@ -40,7 +54,11 @@ def _randn_like_with_generator(
     tensor: Tensor, generator: torch.Generator | None
 ) -> Tensor:
     if generator is None:
-        return torch.randn_like(tensor)
+        local_gen = torch.Generator(device="cpu")
+        local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+        if tensor.device.type == "cpu":
+            return torch.randn(tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=local_gen)
+        return torch.randn(tensor.shape, dtype=tensor.dtype, generator=local_gen).to(tensor.device)
     if generator.device == tensor.device:
         return torch.randn(tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=generator)
     return torch.randn(tensor.shape, dtype=tensor.dtype, generator=generator).to(tensor.device)

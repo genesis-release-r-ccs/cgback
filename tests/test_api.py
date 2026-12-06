@@ -354,8 +354,9 @@ def test_cli_v13_flags_errors_check_only_report_and_keep_intermediates(tmp_path,
     assert exc_missing.value.code == 1
     assert "no such file" in capsys.readouterr().err.lower()
 
-    # Subprocess CLI run: -k, --report, --ascii, stdout strictly empty
+    # Subprocess CLI run: -k, --report FILE, --ascii, stdout strictly empty
     out_pdb = tmp_path / "kept.pdb"
+    report_json = tmp_path / "kept_report.json"
     proc = subprocess.run(
         [
             sys.executable,
@@ -370,6 +371,7 @@ def test_cli_v13_flags_errors_check_only_report_and_keep_intermediates(tmp_path,
             "cpu",
             "-k",
             "--report",
+            str(report_json),
             "--ascii",
             "--no-color",
         ],
@@ -383,7 +385,6 @@ def test_cli_v13_flags_errors_check_only_report_and_keep_intermediates(tmp_path,
     assert out_pdb.is_file()
     assert (tmp_path / "kept_#1-SAMPLING.pdb").is_file()
     assert (tmp_path / "kept_#2-ADD-HYDROGEN.pdb").is_file()
-    report_json = tmp_path / "kept.json"
     assert report_json.is_file()
     payload = json.loads(report_json.read_text(encoding="utf-8"))
     assert payload["quality"]["total_artifacts"] == 0
@@ -553,3 +554,132 @@ def test_b9_backmap_trajectory_streams_without_list_and_tot_f_zero(monkeypatch, 
     )
     assert proc.returncode == 0, proc.stderr
     assert "frame 1/0" not in proc.stderr
+
+
+def test_bug02_bug32_bug38_bug47_re03_re08_re11_api_validation(tmp_path):
+    from cgback.config import resolve_torch_device, validate_output_path
+
+    # BUG-02: InputFileError does NOT subclass FileNotFoundError; parse/dir errors preserve real cause
+    assert not issubclass(InputFileError, FileNotFoundError)
+    bad_pdb = tmp_path / "bad_coords.pdb"
+    bad_pdb.write_text("ATOM      1  CA  ALA A   1     notanumb  0.000   0.000  1.00  0.00           C  \n")
+    with pytest.raises(InputFileError, match="Malformed coordinates"):
+        load(bad_pdb)
+    with pytest.raises(InputFileError, match="Malformed coordinates"):
+        load_models(bad_pdb)
+    dir_pdb = tmp_path / "dir_as_input.pdb"
+    dir_pdb.mkdir()
+    with pytest.raises(InputFileError, match="directory"):
+        load(dir_pdb)
+    with pytest.raises(InputFileError, match="directory"):
+        Backmapper(model="S", device="cpu").load_system(dir_pdb)
+
+    # BUG-38: load_models rejects HETATM-only MODEL 2
+    het_m2 = tmp_path / "het_m2.pdb"
+    het_m2.write_text(
+        "MODEL        1\nATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \nENDMDL\n"
+        "MODEL        2\nHETATM    2  ZN  ZN  Z 501      10.000   0.000   0.000  1.00  0.00          ZN  \nENDMDL\n"
+    )
+    with pytest.raises(InputFileError, match="no valid residues"):
+        load_models(het_m2)
+
+    # BUG-32 & RE-11: seed / int validation rejects out-of-range, bool, float
+    for bad_seed in (2**64, -(2**63) - 1, True):
+        with pytest.raises(ConfigurationError):
+            BackmapConfig(seed=bad_seed)  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError):
+        Backmapper(model="S", device="cpu").backmap_file(DATA_DIR / "cg_partial.pdb", tmp_path / "o.pdb", num_samples=True)  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError):
+        Backmapper(model="S", device="cpu").backmap_file(DATA_DIR / "cg_partial.pdb", tmp_path / "o.pdb", num_samples=1.5)  # type: ignore[arg-type]
+
+    # BUG-47: CustomModelConfig(Path("")) / Path(".") rejected
+    for empty_p in (Path(""), Path("."), ""):
+        with pytest.raises(ConfigurationError):
+            CustomModelConfig(checkpoint_path=empty_p, num_timesteps=10, num_layers=2, dim_hidden=64, cutoff=8.0)
+
+    # RE-03: Upfront output path validation (directory / missing parent)
+    with pytest.raises(ConfigurationError):
+        validate_output_path(tmp_path / "missing_dir" / "out.pdb")
+    dir_pdb = tmp_path / "dir.pdb"
+    dir_pdb.mkdir()
+    with pytest.raises(ConfigurationError):
+        validate_output_path(dir_pdb)
+    with pytest.raises(ConfigurationError):
+        backmap(load(DATA_DIR / "cg_partial.pdb"), tmp_path / "missing_dir" / "out.pdb", model="S")
+
+    # RE-08: config=cfg honors explicit kwargs in backmap() & backmap_trajectory()
+    cfg_m = BackmapConfig(model="M", device="cpu", seed=11)
+    out_over = backmap(load(DATA_DIR / "cg_partial.pdb"), config=cfg_m, model="S", seed=42)
+    assert out_over.check_quality().is_clean
+    out_traj, rep_traj = backmap_trajectory(
+        DATA_DIR / "cg_partial.pdb", tmp_path / "re08_traj.pdb", config=cfg_m, model="S", seed=42
+    )
+    assert len(out_traj) == 1 and rep_traj.model == "S" and rep_traj.seed == 42
+
+    # RE-11: resolve_torch_device("meta") -> ConfigurationError; 0-byte .pt -> clean CheckpointLoadError
+    with pytest.raises(ConfigurationError):
+        resolve_torch_device("meta")
+    empty_pt = tmp_path / "zero.pt"
+    empty_pt.write_bytes(b"")
+    bm_zero = Backmapper(
+        model="C",
+        device="cpu",
+        custom_model=CustomModelConfig(
+            checkpoint_path=empty_pt, num_timesteps=10, num_layers=2, dim_hidden=64, cutoff=8.0
+        ),
+    )
+    with pytest.raises(CheckpointLoadError) as exc_zero:
+        bm_zero._ensure_primary_model()
+    assert not str(exc_zero.value).rstrip().endswith(":")
+
+
+def test_gate2_cli_report_rejects_input_or_output_path_collision(tmp_path):
+    in_pdb = tmp_path / "input.pdb"
+    in_text = (DATA_DIR / "cg_partial.pdb").read_text(encoding="utf-8")
+    in_pdb.write_text(in_text, encoding="utf-8")
+
+    # --report == INPUT fails upfront (rc=1) without modifying INPUT
+    p_in = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cgback.backmapper_app",
+            str(in_pdb),
+            "-o",
+            str(tmp_path / "out.pdb"),
+            "--report",
+            str(in_pdb),
+            "--no-color",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_in.returncode == 1
+    assert "input path" in p_in.stderr.lower()
+    assert "═══" not in p_in.stderr
+    assert in_pdb.read_text(encoding="utf-8") == in_text
+
+    # --report == -o fails upfront (rc=1) without modifying INPUT or writing output
+    out_pdb = tmp_path / "same_out.pdb"
+    p_out = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cgback.backmapper_app",
+            str(in_pdb),
+            "-o",
+            str(out_pdb),
+            "--report",
+            str(out_pdb),
+            "--no-color",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_out.returncode == 1
+    assert "output path" in p_out.stderr.lower()
+    assert "═══" not in p_out.stderr
+    assert not out_pdb.exists()
+    assert in_pdb.read_text(encoding="utf-8") == in_text

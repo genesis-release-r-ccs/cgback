@@ -10,6 +10,7 @@ and narrow terminals.
 from __future__ import annotations
 
 import enum
+import math
 import os
 import shutil
 import sys
@@ -251,14 +252,20 @@ def plural(n: int, singular: str, plural_form: str | None = None) -> str:
 
 def hamilton_percentages(values: list[float]) -> list[int]:
     """Apportion non-negative stage durations into integer percentages summing to 100%."""
-    total = sum(values)
-    if total <= 0.0 or not values:
+    if not values:
+        return []
+    clean = [
+        float(v) if (math.isfinite(float(v)) and float(v) > 0.0) else 0.0
+        for v in values
+    ]
+    total = sum(clean)
+    if total <= 0.0:
         return [0] * len(values)
-    raw = [(v / total) * 100.0 for v in values]
+    raw = [(v / total) * 100.0 for v in clean]
     floors = [int(x) for x in raw]
     remainder = 100 - sum(floors)
     if remainder > 0:
-        order = sorted(range(len(values)), key=lambda i: (raw[i] - floors[i], values[i]), reverse=True)
+        order = sorted(range(len(clean)), key=lambda i: (raw[i] - floors[i], clean[i]), reverse=True)
         for idx in order[:remainder]:
             floors[idx] += 1
     return floors
@@ -377,10 +384,13 @@ def render_panel(
     depth: ColorDepth,
     min_inner_width: int = 0,
 ) -> list[str]:
+    if not unicode_mode:
+        title = sanitize_ascii(title)
+        rows = [r if r == "__DIVIDER__" else sanitize_ascii(r) for r in rows]
     tl, tr, bl, br, h, v = (
         ("╭", "╮", "╰", "╯", "─", "│") if unicode_mode else ("+", "+", "+", "+", "-", "|")
     )
-    row_max = max((display_width(r) for r in rows), default=0)
+    row_max = max((display_width(r) for r in rows if r != "__DIVIDER__"), default=0)
     inner = max(row_max, display_width(title) + 2, min_inner_width)
     span = inner + 2
     trail = max(0, inner - display_width(title) - 1)
@@ -556,6 +566,8 @@ class RunSummaryData:
     initial_energy_kj: float | None = None
     final_energy_kj: float | None = None
     next_hint: str | None = None
+    bond_errors: int = 0
+    unfixable_ca_clashes: int = 0
 
 
 def _stream_supports_unicode(stream: TextIO) -> bool:
@@ -764,11 +776,15 @@ class Reporter:
             total_time = max(0.0, self._clock() - self._start_time)
 
         if self.quiet:
-            art_txt = (
-                "0 artifacts"
-                if data.total_artifacts == 0
-                else plural(data.total_artifacts, "artifact")
-            )
+            is_clean = data.total_artifacts == 0 and data.unfixable_ca_clashes == 0
+            if is_clean:
+                art_txt = "0 artifacts"
+            elif data.total_artifacts == 0:
+                art_txt = plural(
+                    data.unfixable_ca_clashes, "unfixable CA clash", "unfixable CA clashes"
+                )
+            else:
+                art_txt = plural(data.total_artifacts, "artifact")
             parts = [
                 data.output_label,
                 plural(data.residues, "residue"),
@@ -780,7 +796,7 @@ class Reporter:
                 parts.insert(1, plural(data.num_frames, "frame"))
             mark = (
                 paint(g.ok, "32", self.color)
-                if data.total_artifacts == 0
+                if is_clean
                 else paint(g.warn, "33", self.color)
             )
             self._emit(f"  {mark} " + f" {g.dot} ".join(parts))
@@ -829,13 +845,22 @@ class Reporter:
 
         if not data.check_only:
             out_base = os.path.basename(data.output_label) or data.output_label
+            if not self.unicode_mode:
+                out_base = sanitize_ascii(out_base)
             out_disp = _truncate_cells(out_base, 26, self.unicode_mode)
             struct_body.append(f"{key('output')} {out_disp}")
 
         struct_footer: list[str] = ["__DIVIDER__"]
-        if data.total_artifacts == 0:
+        if data.total_artifacts == 0 and data.unfixable_ca_clashes == 0:
             q_val = paint(f"{g.ok} 0 artifacts", "32", self.color)
             struct_footer.append(f"{key('quality')} {q_val}")
+        elif data.total_artifacts == 0 and data.unfixable_ca_clashes > 0:
+            head = paint(
+                f"{g.warn} {plural(data.unfixable_ca_clashes, 'unfixable CA clash', 'unfixable CA clashes')}",
+                "33",
+                self.color,
+            )
+            struct_footer.append(f"{key('quality')} {head}")
         else:
             breakdown = [
                 f"{tag}:{thousands(val)}"
@@ -844,9 +869,12 @@ class Reporter:
                     ("R", data.ring_penetrations),
                     ("X", data.chirality_errors),
                     ("P", data.peptide_errors),
+                    ("B", data.bond_errors),
                 )
                 if val > 0
             ]
+            if data.unfixable_ca_clashes > 0:
+                breakdown.append(f"CA:{thousands(data.unfixable_ca_clashes)}")
             head = paint(f"{g.warn} {thousands(data.total_artifacts)} unresolved", "33", self.color)
             detail_str = f"({' '.join(breakdown)})" if breakdown else ""
             if detail_str and display_width(f"{head} {detail_str}") <= 30:
@@ -898,6 +926,12 @@ class Reporter:
             "__DIVIDER__",
             f"{key('total')} {paint(f'{total_time:>{time_w}.2f}s', '1', self.color)}",
         ]
+        if not self.unicode_mode:
+            struct_body = [sanitize_ascii(r) for r in struct_body]
+            struct_footer = [r if r == "__DIVIDER__" else sanitize_ascii(r) for r in struct_footer]
+            stage_rows = [sanitize_ascii(r) for r in stage_rows]
+            footer_rows = [r if r == "__DIVIDER__" else sanitize_ascii(r) for r in footer_rows]
+        struct_rows = [*struct_body, *struct_footer]
         timing_rows = [*stage_rows, *footer_rows]
 
         # Decide side-by-side vs stacked BEFORE balancing heights/widths
@@ -909,8 +943,10 @@ class Reporter:
             (display_width(r) for r in timing_rows if r != "__DIVIDER__"), default=0
         )
         right_inner = max(right_inner, display_width("timing") + 2)
+        common_inner = max(left_inner, right_inner)
         combined_w = 2 + (left_inner + 4) + 2 + (right_inner + 4)
-        side_by_side = self._term_width() >= combined_w
+        term_w = self._term_width()
+        side_by_side = term_w >= combined_w
 
         if side_by_side:
             # Align horizontal dividers and bottom borders cleanly across both panels
@@ -935,9 +971,20 @@ class Reporter:
             self._emit()
             for line in hjoin_panels(left_panel, right_panel, gap=2):
                 self._emit(f"  {line}")
+        elif term_w < common_inner + 6:
+            # Compact borderless key-value summary for narrow terminals
+            self._emit()
+            self._emit(f"  {rgb('structure', TITLE_ACCENT, self.depth, bold=True)}")
+            for row in struct_rows:
+                if row and row != "__DIVIDER__":
+                    self._emit(f"  {row}")
+            self._emit()
+            self._emit(f"  {rgb('timing', TITLE_ACCENT, self.depth, bold=True)}")
+            for row in timing_rows:
+                if row and row != "__DIVIDER__":
+                    self._emit(f"  {row}")
         else:
             # Stacked vertically: match inner widths and add a clean blank line between boxes
-            common_inner = max(left_inner, right_inner)
             left_panel = render_panel(
                 "structure",
                 struct_rows,

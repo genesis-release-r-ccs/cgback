@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata as metadata
+import itertools
 import logging
+import shutil
 import sys
 import time
 import traceback
@@ -17,12 +19,17 @@ from cgback.config import (
     CustomModelConfig,
     MinimizationConfig,
     RefinementConfig,
+    is_non_negative_number,
     parse_ca_restraint,
+    structure_format_from_path,
     validate_input_path,
     validate_output_path,
+    validate_report_path,
 )
 from cgback.exceptions import CGBackError, ConfigurationError, InputFileError
-from cgback.refinement import check_quality
+from cgback.parser import system_from_cif_path, system_from_pdb_path
+from cgback.refinement import QualityReport, check_quality
+from cgback.trajectory import iter_trajectory_frames
 from cgback.ui import Reporter, RunSummaryData, paint, plural, thousands
 
 
@@ -47,7 +54,8 @@ def _parse_seed(raw: str) -> int | None:
 def _build_parser() -> argparse.ArgumentParser:
     class CustomHelpFormatter(argparse.HelpFormatter):
         def __init__(self, prog: str) -> None:
-            super().__init__(prog, max_help_position=44, width=110)
+            cols = shutil.get_terminal_size((100, 24)).columns
+            super().__init__(prog, max_help_position=44, width=min(110, max(60, cols)))
 
     parser = argparse.ArgumentParser(
         prog="cgback",
@@ -99,7 +107,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=["fp32", "bf16", "fp16"],
         default="fp32",
-        help="Inference precision (default: fp32)",
+        help="Inference precision: fp32, bf16, fp16 (default: fp32)",
     )
     parser.add_argument(
         "--compile",
@@ -112,7 +120,7 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="SEED",
         type=_parse_seed,
         default=42,
-        help="RNG seed integer or 'none' for random runs (default: 42)",
+        help="RNG seed integer or 'none' for random runs; seeded reproducibility holds for a fixed --batch/--max-edges schedule (default: 42)",
     )
     parser.add_argument("-k", "--keep", action="store_true", help="Keep intermediate stage files")
     parser.add_argument(
@@ -227,10 +235,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ref_group.add_argument(
         "--report",
         metavar="FILE",
-        nargs="?",
-        const="AUTO",
+        type=str,
         default=None,
-        help="Write JSON quality & timing report (defaults to <output_stem>.json)",
+        help="Write JSON quality & timing report to FILE",
     )
     ref_group.add_argument(
         "--strict",
@@ -252,7 +259,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=["auto", "cpu", "cuda", "opencl"],
         default="auto",
-        help="OpenMM platform (default: auto)",
+        help="OpenMM platform: auto, cpu, cuda, opencl (default: auto)",
     )
     min_group.add_argument(
         "--energy-minimization-force-field",
@@ -260,7 +267,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=["amber14", "amber99sbildn"],
         default="amber14",
-        help="Protein force field (default: amber14)",
+        help="Protein force field: amber14, amber99sbildn (default: amber14)",
     )
     min_group.add_argument(
         "--energy-minimization-solvent",
@@ -268,7 +275,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=["gbn2", "obc", "vacuum"],
         default="gbn2",
-        help="Implicit solvent model (default: gbn2)",
+        help="Implicit solvent model: gbn2, obc, vacuum (default: gbn2)",
     )
     min_group.add_argument(
         "--energy-minimization-cutoff",
@@ -380,7 +387,7 @@ class _ReporterLogHandler(logging.Handler):
             self._reporter.info_row("debug", msg, force=True)
         elif self._verbose and record.levelno == logging.INFO:
             # Skip duplicate refinement iteration lines (already rendered via _on_refine_iter)
-            if msg.startswith("Iteration:") or msg.startswith("Regenerating "):
+            if (msg.startswith("Iteration:") and " | Ring:" in msg) or msg.startswith("Regenerating "):
                 return
             if msg.startswith("Number of residues with rings") or msg.startswith("Number of chiral centers"):
                 return
@@ -389,23 +396,40 @@ class _ReporterLogHandler(logging.Handler):
             self._reporter.info_row("info", msg)
 
 
-def _resolve_report_path(report_arg: str | None, output_path: Path, check_only: bool) -> Path | None:
-    if report_arg is None:
+def _is_worse_quality(candidate: QualityReport, current: QualityReport) -> bool:
+    cand_key = (
+        candidate.total_artifacts + candidate.num_unfixable_ca_clashes,
+        candidate.num_unfixable_ca_clashes,
+    )
+    curr_key = (
+        current.total_artifacts + current.num_unfixable_ca_clashes,
+        current.num_unfixable_ca_clashes,
+    )
+    return cand_key >= curr_key
+
+
+def _build_next_hint(
+    q: QualityReport,
+    *,
+    model: str,
+    refinement_enabled: bool,
+) -> str | None:
+    if q.is_clean:
         return None
-    if report_arg == "AUTO":
-        if check_only:
-            return Path("check_report.json")
-        stem = output_path.stem
-        if output_path.suffix.lower() == ".gz" and len(output_path.suffixes) >= 2:
-            stem = Path(stem).stem
-        return output_path.with_name(f"{stem}.json")
-    return Path(report_arg)
-
-
-def _validate_output_parent(output_path: Path) -> None:
-    parent = output_path.parent
-    if str(parent) and not parent.exists():
-        raise ConfigurationError(f"Output directory does not exist: '{parent}'")
+    suggestions: list[str] = []
+    if q.total_artifacts > 0:
+        if refinement_enabled:
+            if model != "L":
+                suggestions.append("try --model L or higher --fix-structure-max-iterations")
+            else:
+                suggestions.append("try higher --fix-structure-max-iterations")
+        else:
+            suggestions.append("enable structure refinement (omit --skip-fix-structure)")
+        if q.num_bond_errors > 0:
+            suggestions.append("check input backbone geometry for bond-length errors")
+    if q.num_unfixable_ca_clashes > 0:
+        suggestions.append("inspect input CA/HETATM coordinates for unfixable CA clashes")
+    return "; ".join(suggestions) if suggestions else None
 
 
 def _format_write_section(
@@ -447,7 +471,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         logging.DEBUG if args.debug else (logging.INFO if args.verbose else logging.WARNING)
     )
     cli_logger.addHandler(
-        _ReporterLogHandler(reporter, verbose=args.verbose, debug=args.debug)
+        _ReporterLogHandler(reporter, verbose=args.verbose or args.debug, debug=args.debug)
     )
 
     dot = reporter.glyphs.dot
@@ -458,10 +482,231 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     try:
         in_path = validate_input_path(args.INPUT)
+        if not in_path.exists():
+            raise InputFileError(f"No such file or directory: '{in_path}'")
+        if in_path.is_dir():
+            raise InputFileError(f"Input path is a directory: '{in_path}'")
+
+        report_path = validate_report_path(args.report) if args.report is not None else None
+        if report_path is not None and report_path.resolve() == in_path.resolve():
+            raise ConfigurationError(
+                f"Report path cannot be the same as input path: '{report_path}'."
+            )
+
+        is_trajectory = bool(args.all_models or args.trajectory is not None)
+        if args.num_samples < 1:
+            raise ConfigurationError(f"--num-samples must be >= 1, got {args.num_samples}")
+        if args.num_samples > 1 and is_trajectory:
+            raise ConfigurationError(
+                "--num-samples > 1 cannot be combined with --all-models or -t/--trajectory."
+            )
+        if args.temporal_coherence and not is_trajectory:
+            raise ConfigurationError(
+                "--temporal-coherence requires --all-models or -t/--trajectory."
+            )
+        if args.check_only:
+            if args.num_samples != 1:
+                raise ConfigurationError("--check-only cannot be combined with --num-samples > 1.")
+            if args.temporal_coherence:
+                raise ConfigurationError("--check-only cannot be combined with --temporal-coherence.")
+        if args.warm_start_step <= 0:
+            raise ConfigurationError(f"--warm-start-step must be > 0, got {args.warm_start_step}")
+        if not is_non_negative_number(args.chain_break_cutoff):
+            raise ConfigurationError(
+                f"chain_break_cutoff must be >= 0, got {args.chain_break_cutoff!r}."
+            )
+        if args.start < 0:
+            raise ConfigurationError(f"--start must be >= 0, got {args.start}")
+        if args.stride < 1:
+            raise ConfigurationError(f"--stride must be >= 1, got {args.stride}")
+        if args.stop is not None and args.stop < 0:
+            raise ConfigurationError(f"--stop must be >= 0 or None, got {args.stop}")
+        if args.trajectory is not None:
+            traj_p = Path(args.trajectory)
+            if not traj_p.exists():
+                raise InputFileError(f"Trajectory file not found: '{traj_p}'")
+            if traj_p.is_dir():
+                raise InputFileError(f"Trajectory path is a directory: '{traj_p}'")
+
+        # Check-only fast path (skip -o, -m, -d, --precision, -e, --custom-model-* validation)
+        if args.check_only:
+            check_clashes = not args.skip_fix_structure_clashes
+            check_hetatm = not args.skip_fix_structure_hetatm
+
+            buffered_records: list[logging.LogRecord] = []
+
+            class _BufHandler(logging.Handler):
+                def emit(self, record: logging.LogRecord) -> None:
+                    buffered_records.append(record)
+
+            buf_logger = logging.getLogger("cgback.cli.check_load")
+            buf_logger.handlers.clear()
+            buf_logger.propagate = False
+            buf_logger.setLevel(cli_logger.level)
+            buf_logger.addHandler(_BufHandler())
+
+            if is_trajectory:
+                traj_label = Path(args.trajectory).name if args.trajectory else in_path.name
+                t0 = time.perf_counter()
+                frame_iter = iter(
+                    iter_trajectory_frames(
+                        in_path,
+                        trajectory_path=args.trajectory,
+                        start=args.start,
+                        stop=args.stop,
+                        stride=args.stride,
+                        chain_break_cutoff=args.chain_break_cutoff,
+                        logger=buf_logger,
+                    )
+                )
+                first_item = next(frame_iter, None)
+                if first_item is None:
+                    raise InputFileError("Selected trajectory slice contains zero frames.")
+
+                reporter.header()
+                reporter.section("Check")
+                for rec in buffered_records:
+                    cli_logger.handle(rec)
+
+                num_frames = 0
+                worst_q: QualityReport | None = None
+                with reporter.spin(f"checking frames from {traj_label}") as sp:
+                    for _frame_idx, frame_sys in itertools.chain([first_item], frame_iter):
+                        if args.ignore_existing:
+                            Backmapper._apply_ignore_existing(frame_sys)
+                        fq = check_quality(
+                            frame_sys,
+                            check_clashes=check_clashes,
+                            check_hetatm=check_hetatm,
+                        )
+                        num_frames += 1
+                        worst_q = fq if worst_q is None or _is_worse_quality(fq, worst_q) else worst_q
+                        sp.update(f"frame {num_frames} {dot} artifacts {fq.total_artifacts}")
+                assert worst_q is not None
+                q = worst_q
+                t_check = time.perf_counter() - t0
+                timings_check = {"check": round(t_check, 4)}
+
+                reporter.ok(
+                    "input",
+                    f"{traj_label}{sep}{plural(num_frames, 'frame')}{sep}"
+                    f"{plural(q.num_chains, 'chain')}{sep}"
+                    f"{plural(q.num_residues, 'residue')}{sep}"
+                    f"{plural(q.num_heavy_atoms + q.num_hydrogen_atoms, 'atom')} {_dim_time(t_check)}",
+                )
+            else:
+                t0 = time.perf_counter()
+                fmt = structure_format_from_path(in_path)
+                try:
+                    if fmt == "pdb":
+                        sys_in = system_from_pdb_path(
+                            in_path,
+                            logger=buf_logger,
+                            chain_break_cutoff=args.chain_break_cutoff,
+                        )
+                    else:
+                        sys_in = system_from_cif_path(
+                            in_path,
+                            logger=buf_logger,
+                            chain_break_cutoff=args.chain_break_cutoff,
+                        )
+                except FileNotFoundError as exc:
+                    raise InputFileError(f"No such file or directory: '{in_path}'") from exc
+                if len(sys_in) == 0:
+                    raise InputFileError(f"Input file contains no valid residues: '{in_path}'")
+                t_load = time.perf_counter() - t0
+
+                reporter.header()
+                reporter.section("Check")
+                for rec in buffered_records:
+                    cli_logger.handle(rec)
+
+                with reporter.spin(f"checking {in_path.name}"):
+                    if args.ignore_existing:
+                        Backmapper._apply_ignore_existing(sys_in)
+                    t1 = time.perf_counter()
+                    q = check_quality(
+                        sys_in,
+                        check_clashes=check_clashes,
+                        check_hetatm=check_hetatm,
+                    )
+                    t_check = time.perf_counter() - t1
+
+                num_frames = 1
+                timings_check = {"load": round(t_load, 4), "check": round(t_check, 4)}
+                reporter.ok(
+                    "input",
+                    f"{in_path.name}{sep}{plural(q.num_chains, 'chain')}{sep}"
+                    f"{plural(q.num_residues, 'residue')}{sep}"
+                    f"{plural(q.num_heavy_atoms + q.num_hydrogen_atoms, 'atom')} {_dim_time(t_load)}",
+                )
+
+            bond_part = f"{sep}{q.num_bond_errors} bond" if q.num_bond_errors > 0 else ""
+            ca_part = (
+                f"{sep}{q.num_unfixable_ca_clashes} unfixable CA"
+                if q.num_unfixable_ca_clashes > 0
+                else ""
+            )
+            reporter.status(
+                "quality",
+                f"{plural(q.num_clashes, 'clash', 'clashes')}{sep}"
+                f"{plural(q.num_ring_penetrations, 'ring')}{sep}"
+                f"{q.num_chirality_errors} chiral{sep}{q.num_peptide_errors} peptide"
+                f"{bond_part}{ca_part} "
+                f"{_dim_time(t_check)}",
+                ok=q.is_clean,
+            )
+            if report_path is not None:
+                q.write_json(report_path)
+                tdir, rows = _format_write_section(
+                    [("report", report_path)], verbose=args.verbose, dot=dot
+                )
+                reporter.write_section(rows, target_dir=tdir)
+            reporter.summary(
+                RunSummaryData(
+                    output_label=in_path.name,
+                    chains=q.num_chains,
+                    residues=q.num_residues,
+                    heavy_atoms=q.num_heavy_atoms,
+                    hydrogen_atoms=q.num_hydrogen_atoms,
+                    hetatms=q.num_hetatm_records,
+                    disulfides=q.num_disulfide_bonds,
+                    total_artifacts=q.total_artifacts,
+                    clashes=q.num_clashes,
+                    ring_penetrations=q.num_ring_penetrations,
+                    chirality_errors=q.num_chirality_errors,
+                    peptide_errors=q.num_peptide_errors,
+                    model=None,
+                    device="cpu",
+                    precision="fp32",
+                    seed=None,
+                    num_frames=num_frames,
+                    timings_s=timings_check,
+                    check_only=True,
+                    bond_errors=q.num_bond_errors,
+                    unfixable_ca_clashes=q.num_unfixable_ca_clashes,
+                )
+            )
+            if args.strict and not q.is_clean:
+                if q.total_artifacts > 0:
+                    msg = f"Structure check found {plural(q.total_artifacts, 'artifact')}."
+                    if q.num_unfixable_ca_clashes > 0:
+                        msg += (
+                            f" ({plural(q.num_unfixable_ca_clashes, 'unfixable CA clash', 'unfixable CA clashes')})"
+                        )
+                else:
+                    msg = (
+                        f"Structure check found "
+                        f"{plural(q.num_unfixable_ca_clashes, 'unfixable CA clash', 'unfixable CA clashes')}."
+                    )
+                raise CGBackError(msg)
+            return
+
         out_path = validate_output_path(args.output)
-        if not args.check_only:
-            _validate_output_parent(out_path)
-        report_path = _resolve_report_path(args.report, out_path, args.check_only)
+        if report_path is not None and report_path.resolve() == out_path.resolve():
+            raise ConfigurationError(
+                f"Report path cannot be the same as output path: '{report_path}'."
+            )
 
         custom_cfg: CustomModelConfig | None = None
         if args.model == "C" or args.fix_structure_model == "C":
@@ -531,73 +776,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         reporter.header()
 
-        # Check-only fast path
-        if args.check_only:
-            reporter.section("Check")
-            with reporter.spin(f"checking {in_path.name}"):
-                engine = Backmapper(config=cfg, logger=cli_logger)
-                t0 = time.perf_counter()
-                sys_in = engine.load_system(in_path)
-                t_load = time.perf_counter() - t0
-                t1 = time.perf_counter()
-                q = check_quality(
-                    sys_in,
-                    check_clashes=ref_cfg.check_clashes,
-                    check_hetatm=ref_cfg.check_hetatm,
-                )
-                t_check = time.perf_counter() - t1
-
-            reporter.ok(
-                "input",
-                f"{in_path.name}{sep}{plural(q.num_chains, 'chain')}{sep}"
-                f"{plural(q.num_residues, 'residue')}{sep}"
-                f"{plural(q.num_heavy_atoms + q.num_hydrogen_atoms, 'atom')} {_dim_time(t_load)}",
-            )
-            reporter.status(
-                "quality",
-                f"{plural(q.num_clashes, 'clash', 'clashes')}{sep}"
-                f"{plural(q.num_ring_penetrations, 'ring')}{sep}"
-                f"{q.num_chirality_errors} chiral{sep}{q.num_peptide_errors} peptide "
-                f"{_dim_time(t_check)}",
-                ok=q.is_clean,
-            )
-            if report_path is not None:
-                q.write_json(report_path)
-                tdir, rows = _format_write_section(
-                    [("report", report_path)], verbose=args.verbose, dot=dot
-                )
-                reporter.write_section(rows, target_dir=tdir)
-            reporter.summary(
-                RunSummaryData(
-                    output_label=in_path.name,
-                    chains=q.num_chains,
-                    residues=q.num_residues,
-                    heavy_atoms=q.num_heavy_atoms,
-                    hydrogen_atoms=q.num_hydrogen_atoms,
-                    hetatms=q.num_hetatm_records,
-                    disulfides=q.num_disulfide_bonds,
-                    total_artifacts=q.total_artifacts,
-                    clashes=q.num_clashes,
-                    ring_penetrations=q.num_ring_penetrations,
-                    chirality_errors=q.num_chirality_errors,
-                    peptide_errors=q.num_peptide_errors,
-                    model=None,
-                    device=str(engine.device),
-                    precision=cfg.precision,
-                    seed=cfg.seed,
-                    num_frames=1,
-                    timings_s={"load": round(t_load, 4), "check": round(t_check, 4)},
-                    check_only=True,
-                )
-            )
-            if args.strict and not q.is_clean:
-                raise CGBackError(f"Structure check found {plural(q.total_artifacts, 'artifact')}.")
-            return
-
         engine = Backmapper(config=cfg, logger=cli_logger)
 
         # Trajectory / multi-MODEL mode
-        is_trajectory = bool(args.all_models or args.trajectory is not None)
         if is_trajectory:
             traj_label = Path(args.trajectory).name if args.trajectory else in_path.name
             reporter.section("Trajectory")
@@ -632,7 +813,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 spinner.finish()
 
             q = report.quality
-            coh_txt = f"{sep}SDEdit t={args.warm_start_step}" if args.temporal_coherence else ""
+            used_warm_step = (
+                report.warm_start_step_used
+                if report.warm_start_step_used is not None
+                else args.warm_start_step
+            )
+            coh_txt = f"{sep}SDEdit t={used_warm_step}" if args.temporal_coherence else ""
             reporter.status(
                 "frames",
                 f"{traj_label}{sep}{plural(len(frames), 'frame')}{sep}"
@@ -647,11 +833,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 written_paths.append(("report", report_path))
             tdir, wrows = _format_write_section(written_paths, verbose=args.verbose, dot=dot)
             reporter.write_section(wrows, target_dir=tdir)
-            hint = (
-                "try --model L or higher --fix-structure-max-iterations"
-                if q.total_artifacts > 0
-                else None
-            )
+            hint = _build_next_hint(q, model=cfg.model, refinement_enabled=ref_cfg.enabled)
             reporter.summary(
                 RunSummaryData(
                     output_label=out_path.name,
@@ -676,6 +858,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     initial_energy_kj=report.minimization_initial_energy_kj,
                     final_energy_kj=report.minimization_final_energy_kj,
                     next_hint=hint,
+                    bond_errors=q.num_bond_errors,
+                    unfixable_ca_clashes=q.num_unfixable_ca_clashes,
                 )
             )
             return
@@ -745,13 +929,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                     if info["skipped"]:
                         reporter.ok("refine", f"skipped {_dim_time(info['elapsed'])}")
                     else:
+                        bond_part = f"{sep}{q_s.num_bond_errors} bond" if q_s.num_bond_errors > 0 else ""
                         reporter.status(
                             "refine",
                             f"{info['iterations']} iter{sep}"
                             f"{plural(q_s.num_clashes, 'clash', 'clashes')}{sep}"
                             f"{plural(q_s.num_ring_penetrations, 'ring')}{sep}"
                             f"{q_s.num_chirality_errors} chiral{sep}"
-                            f"{q_s.num_peptide_errors} peptide {_dim_time(info['elapsed'])}",
+                            f"{q_s.num_peptide_errors} peptide{bond_part} {_dim_time(info['elapsed'])}",
                             ok=bool(info["converged"]) and q_s.is_clean,
                         )
                     if min_cfg.enabled:
@@ -784,18 +969,20 @@ def main(argv: Sequence[str] | None = None) -> None:
 
             def _on_refine_iter(it_info: dict) -> None:
                 if active_spinner is not None:
+                    b_str = f" B:{it_info['bad_bonds']}" if "bad_bonds" in it_info else ""
                     active_spinner.update(
                         f"refining iter {it_info['iteration']} {dot} "
                         f"C:{it_info['bad_clashes']} R:{it_info['bad_rings']} "
-                        f"X:{it_info['bad_chiral']} P:{it_info['bad_peptide']}"
+                        f"X:{it_info['bad_chiral']} P:{it_info['bad_peptide']}{b_str}"
                     )
                 if args.verbose:
+                    b_score = f" {dot} bond {it_info['bond_score']:6.2f}%" if "bond_score" in it_info else ""
                     reporter.info_row(
                         f"refine #{it_info['iteration']}",
                         f"ring {it_info['ring_score']:6.2f}% {dot} "
                         f"clash {it_info['clash_score']:6.2f}% {dot} "
                         f"chiral {it_info['chirality_score']:6.2f}% {dot} "
-                        f"pep {it_info['peptide_score']:6.2f}%",
+                        f"pep {it_info['peptide_score']:6.2f}%{b_score}",
                     )
 
             def _on_sample(cur_k: int, tot_k: int, rep_k) -> None:
@@ -856,11 +1043,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
         reporter.write_section(wrows, target_dir=tdir)
 
-        hint = (
-            "try --model L or higher --fix-structure-max-iterations"
-            if q.total_artifacts > 0
-            else None
-        )
+        hint = _build_next_hint(q, model=cfg.model, refinement_enabled=ref_cfg.enabled)
         reporter.summary(
             RunSummaryData(
                 output_label=out_path.name,
@@ -885,6 +1068,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 initial_energy_kj=report.minimization_initial_energy_kj,
                 final_energy_kj=report.minimization_final_energy_kj,
                 next_hint=hint,
+                bond_errors=q.num_bond_errors,
+                unfixable_ca_clashes=q.num_unfixable_ca_clashes,
             )
         )
     except KeyboardInterrupt:

@@ -206,8 +206,8 @@ cgback input.pdb -m L  # Large model
 Compressed formats, JSON quality reports, and check-only auditing:
 
 ```bash
-cgback input.pdb.gz -o out.cif.gz --report            # writes out.json alongside output
-cgback existing_all_atom.pdb --check-only --strict    # audit clashes/rings/chirality/peptide geometry
+cgback input.pdb.gz -o out.cif.gz --report report.json  # writes JSON quality & timing report to report.json
+cgback existing_all_atom.pdb --check-only --strict       # audit clashes/rings/chirality/peptide geometry
 ```
 
 Multi-model trajectories, SDEdit temporal coherence, and multi-conformer ensembles:

@@ -196,6 +196,7 @@ class System:
             ALTERNATIVE_RESIDUE_NAME,
             NUM_HEAVY_SLOTS,
             NUM_HYDROGEN_SLOTS,
+            PROTONATION_ALIAS_MAP,
             RESIDUE_TYPE_123,
             RESIDUE_TYPE_ENCODER,
             parse_cryst1_box,
@@ -204,6 +205,8 @@ class System:
         ca = np.asarray(coords, dtype=np.float32)
         if ca.ndim != 2 or ca.shape[1] != 3:
             raise ValueError(f"coords must have shape (N, 3), got {ca.shape}.")
+        if not np.isfinite(ca).all():
+            raise ValueError("coords must contain only finite values (no NaN or Inf).")
         n = ca.shape[0]
 
         inferred_chains: list[int] | None = None
@@ -213,10 +216,10 @@ class System:
                 res_tokens: list[str] = []
                 inferred_chains = []
                 for c_idx, seg in enumerate(raw.split("/")):
-                    seg_clean = seg.strip()
-                    for ch in seg_clean:
-                        res_tokens.append(ch.upper())
-                        inferred_chains.append(c_idx)
+                    for ch in seg:
+                        if not ch.isspace():
+                            res_tokens.append(ch.upper())
+                            inferred_chains.append(c_idx)
             else:
                 res_tokens = [ch.upper() for ch in raw if not ch.isspace()]
         else:
@@ -228,7 +231,13 @@ class System:
             )
 
         res_types = np.empty(n, dtype=np.uint8)
+        prot_tags: list[str] = []
+        has_prot = False
         for idx, tok in enumerate(res_tokens):
+            prot = PROTONATION_ALIAS_MAP.get(tok, "")
+            if prot:
+                has_prot = True
+            prot_tags.append(prot)
             res3 = RESIDUE_TYPE_123.get(tok, tok)
             res3 = ALTERNATIVE_RESIDUE_NAME.get(res3, res3)
             encoded = RESIDUE_TYPE_ENCODER.get(res3)
@@ -238,9 +247,33 @@ class System:
 
         cids: NDArray[np.uint32]
         if chain_ids is not None:
-            cids = np.asarray(chain_ids, dtype=np.uint32).reshape(-1)
-            if len(cids) != n:
-                raise ValueError(f"chain_ids length {len(cids)} does not match N={n}.")
+            if isinstance(chain_ids, np.ndarray):
+                raw_flat = chain_ids.reshape(-1)
+                if raw_flat.dtype == np.bool_ or not np.issubdtype(raw_flat.dtype, np.integer):
+                    raise ValueError("chain_ids must contain integer values (not bool or float).")
+                if len(raw_flat) != n:
+                    raise ValueError(f"chain_ids length {len(raw_flat)} does not match N={n}.")
+                if len(raw_flat) > 0 and raw_flat.dtype != np.uint32:
+                    min_val = int(raw_flat.min())
+                    max_val = int(raw_flat.max())
+                    if min_val < 0 or max_val > 2**32 - 1:
+                        raise ValueError(
+                            f"chain_ids must be in [0, {2**32 - 1}], got range [{min_val}, {max_val}]."
+                        )
+                cids = raw_flat.astype(np.uint32, copy=False)
+            else:
+                cid_list = list(chain_ids)
+                if len(cid_list) != n:
+                    raise ValueError(f"chain_ids length {len(cid_list)} does not match N={n}.")
+                for cid_val in cid_list:
+                    if isinstance(cid_val, bool) or not isinstance(cid_val, (int, np.integer)):
+                        raise ValueError(
+                            f"chain_ids must contain integer values (not bool or float), got {cid_val!r}."
+                        )
+                    ival = int(cid_val)
+                    if ival < 0 or ival > 2**32 - 1:
+                        raise ValueError(f"chain_ids must be in [0, {2**32 - 1}], got {ival}.")
+                cids = np.asarray(cid_list, dtype=np.uint32)
         elif inferred_chains is not None:
             cids = np.asarray(inferred_chains, dtype=np.uint32)
         else:
@@ -274,11 +307,19 @@ class System:
             heavy_bf = np.full((n, NUM_HEAVY_SLOTS), np.nan, dtype=np.float32)
             heavy_bf[:, 1] = bf
 
-        resolved_box = (
-            np.asarray(box_vectors, dtype=np.float64)
-            if box_vectors is not None
-            else (parse_cryst1_box(cryst1) if cryst1 is not None else None)
-        )
+        if box_vectors is not None:
+            resolved_box: NDArray[np.float64] | None = np.asarray(box_vectors, dtype=np.float64)
+        elif cryst1 is not None:
+            resolved_box = parse_cryst1_box(cryst1)
+            if resolved_box is None:
+                raise ValueError(f"Malformed or degenerate CRYST1 record: {cryst1!r}")
+        else:
+            resolved_box = None
+
+        prot_arr: NDArray[np.object_] | None = None
+        if has_prot:
+            prot_arr = np.empty(n, dtype=object)
+            prot_arr[:] = prot_tags
 
         ter_after = np.zeros(n, dtype=bool)
         if n > 0:
@@ -299,6 +340,7 @@ class System:
             ter_after_residue=ter_after,
             cryst1=cryst1,
             box_vectors=resolved_box,
+            protonation_states=prot_arr,
             heavy_b_factors=heavy_bf,
         )
 

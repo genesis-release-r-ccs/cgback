@@ -260,3 +260,23 @@ def test_graph_dataloader_item_pin_memory(monkeypatch):
     assert torch.equal(pinned.num_h, batch.num_h)
     assert torch.equal(pinned.num_u, batch.num_u)
     assert torch.equal(pinned.mask, batch.mask)
+
+
+def test_re11_protein_dataset_connectivity_respects_loc_types_chain_break():
+    """Same chain_id with CTER/NTER break flags must encode DISCONNECTED, not N/C_TERMINAL."""
+    system = _sample_system()
+    # Put all 4 residues on chain_id=0, but insert a chain break between res 1 (CTER) and res 2 (NTER)
+    system.chain_ids[:] = 0
+    system.loc_types[:] = [0b01, 0b10, 0b01, 0b10]
+    ds = ProteinDataset(system, cutoff=8.0, indexes=[1, 2], noise=False)
+    conn_offset = len(ATOM_ENCODER) + len(RESIDUE_ENCODER)
+
+    item_1 = ds[0]  # center=1 (CTER): neighbor 0 is N_TERMINAL, neighbor 2 is DISCONNECTED
+    other_1 = [j for j in ds.neighbor_lists[0] if j != 1]
+    assert item_1.hu[item_1.num_h + 1 + other_1.index(0), conn_offset + CONNECTIVITY_ENCODER["n_terminal"]] == 1.0
+    assert item_1.hu[item_1.num_h + 1 + other_1.index(2), conn_offset + CONNECTIVITY_ENCODER["disconnected"]] == 1.0
+
+    item_2 = ds[1]  # center=2 (NTER): neighbor 1 is DISCONNECTED, neighbor 3 is C_TERMINAL
+    other_2 = [j for j in ds.neighbor_lists[1] if j != 2]
+    assert item_2.hu[item_2.num_h + 1 + other_2.index(1), conn_offset + CONNECTIVITY_ENCODER["disconnected"]] == 1.0
+    assert item_2.hu[item_2.num_h + 1 + other_2.index(3), conn_offset + CONNECTIVITY_ENCODER["c_terminal"]] == 1.0

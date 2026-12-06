@@ -829,3 +829,301 @@ def test_real_openmm_hetatm_gbn2_and_obc():
         assert np.isfinite(res.final_energy_kj)
         assert res.final_energy_kj <= res.initial_energy_kj
         assert sys_run.check_quality().is_clean
+
+
+def test_real_openmm_triclinic_pbc_amber99sbildn_cym_hetatm_bug11_bug12_bug13_bug14_bug15(caplog):
+    openmm = pytest.importorskip("openmm")
+    from cgback import BackmapConfig, Backmapper, MinimizationConfig, RefinementConfig
+    from cgback.topology import cell_params_to_box_vectors
+
+    sys_base = cgback.load("tests/data/cg_2lcn.pdb")
+    aa_sys = Backmapper(model="S", device="cpu", seed=42).backmap(sys_base)
+
+    # 1. BUG-12: Live OpenMM triclinic PBC (gamma=120, gamma=60, and rotated non-lower-triangular box)
+    for box_tag, box in (
+        ("gamma120", cell_params_to_box_vectors(35.0, 35.0, 35.0, 90.0, 90.0, 120.0)),
+        ("gamma60", cell_params_to_box_vectors(35.0, 35.0, 35.0, 60.0, 60.0, 60.0)),
+    ):
+        assert box is not None
+        sys_tric = aa_sys.clone()
+        sys_tric.box_vectors = box
+        res_t = minimize_energy(
+            sys_tric,
+            iterations=10,
+            cutoff=14.0,  # clamped via perpendicular height
+            pbc=True,
+            device="cpu",
+            logger=logging.getLogger(f"cgback.test.live.{box_tag}"),
+        )
+        assert res_t.final_energy_kj is not None and np.isfinite(res_t.final_energy_kj)
+
+    # Rotated box vectors (must rotate into canonical frame and back without distorting coordinates!)
+    theta = np.deg2rad(35.0)
+    axis = np.array([1.0, 1.0, 1.0]) / np.sqrt(3.0)
+    k = np.array(
+        [[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]],
+        dtype=np.float64,
+    )
+    rot = np.eye(3) + np.sin(theta) * k + (1.0 - np.cos(theta)) * (k @ k)
+    base_hex = cell_params_to_box_vectors(40.0, 40.0, 40.0, 90.0, 90.0, 120.0)
+    assert base_hex is not None
+    sys_rot = aa_sys.clone()
+    sys_rot.box_vectors = base_hex @ rot.T
+    ca_before = sys_rot.heavy_coordinates[:, 1].copy()
+    res_rot = minimize_energy(sys_rot, iterations=10, cutoff=12.0, pbc=True, ca_restraint="frozen", device="cpu")
+    assert res_rot.final_energy_kj is not None and np.isfinite(res_rot.final_energy_kj)
+    # Frozen CAs must remain in original rotated frame (atol=1e-4)
+    assert np.allclose(sys_rot.heavy_coordinates[:, 1], ca_before, atol=1e-4)
+
+    # 2. Live OpenMM amber99sbildn + gbn2 / obc
+    for solv in ("gbn2", "obc"):
+        sys_ff = aa_sys.clone()
+        res_ff = minimize_energy(sys_ff, iterations=10, force_field="amber99sbildn", solvent=solv, device="cpu")
+        assert res_ff.final_energy_kj is not None and np.isfinite(res_ff.final_energy_kj)
+
+    # 3. BUG-15: Live OpenMM HETATM mercury HG (blank element), 2HW water H, FE iron
+    sys_het = aa_sys.clone()
+    sys_het.hetatm_records = [
+        HetatmRecord("HG", " ", "HG", "Z", 501, " ", 15.0, 0.0, 0.0, element=""),
+        HetatmRecord("2HW", " ", "HOH", "Z", 502, " ", 16.0, 0.0, 0.0, element=""),
+        HetatmRecord("FE", " ", "HEM", "Z", 503, " ", 18.0, 0.0, 0.0, element=""),
+    ]
+    sys_het.hetatm_coordinates = np.array([[15.0, 0.0, 0.0], [16.0, 0.0, 0.0], [18.0, 0.0, 0.0]], dtype=np.float32)
+    res_het = minimize_energy(sys_het, iterations=10, hetatm_obstacles=True, device="cpu")
+    assert res_het.final_energy_kj is not None and np.isfinite(res_het.final_energy_kj)
+
+    # 4. BUG-11: Live OpenMM CYM disulfide skip, CYS+single-res HG restoration, and unpaired CYX warning
+    cys = HEAVY_ATOM_TYPE_ENCODER["CYS"]
+    # Build 2-residue CYS-ALA chain + 1 isolated single-res CYS whose SG is 2.03 A from res 0's SG
+    sys_ca3 = System.from_ca_coords(
+        np.array([[0.0, 0.0, 0.0], [3.8, 0.0, 0.0], [20.0, 0.0, 0.0]], dtype=np.float32),
+        "CA/C",
+    )
+    aa_cys3 = Backmapper(model="S", device="cpu", seed=42).backmap(sys_ca3)
+    # Move single-res CYS[2] SG within 2.03 A of multi-res CYS[0] SG and clear CYS[0] HG
+    aa_cys3.heavy_coordinates[2, cys["SG"]] = aa_cys3.heavy_coordinates[0, cys["SG"]] + np.array([2.03, 0.0, 0.0], dtype=np.float32)
+    aa_cys3.hydrogen_coordinates[0, HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]] = np.nan
+    logger_b11 = logging.getLogger("cgback.test.live.bug11")
+    with caplog.at_level(logging.WARNING, logger="cgback.test.live.bug11"):
+        res_b11 = minimize_energy(aa_cys3, iterations=5, device="cpu", logger=logger_b11)
+    assert res_b11.skipped_single_residues == 1
+    assert "Restored thiol HG" in caplog.text
+
+    # CYM paired with CYS as internal (MIDDLE) residue (AMBER XMLs lack NCYM/CCYM terminal templates)
+    sys_ca4 = System.from_ca_coords(
+        np.array([[0.0, 0.0, 0.0], [3.8, 0.0, 0.0], [7.6, 0.0, 0.0], [11.4, 0.0, 0.0]], dtype=np.float32),
+        ["ALA", "CYM", "CYS", "ALA"],
+    )
+    aa_cym = Backmapper(model="S", device="cpu", seed=42).backmap(sys_ca4)
+    # Place CYM[1] and CYS[2] SG within 2.03 A to verify CYM is NOT disulfide-bonded even at 2.03 A
+    aa_cym.heavy_coordinates[2, cys["SG"]] = aa_cym.heavy_coordinates[1, cys["SG"]] + np.array([2.03, 0.0, 0.0], dtype=np.float32)
+    res_cym = minimize_energy(aa_cym, iterations=5, device="cpu")
+    assert res_cym.final_energy_kj is not None and np.isfinite(res_cym.final_energy_kj)
+
+    caplog.clear()
+    aa_cyx = aa_cym.clone()
+    aa_cyx.protonation_states = np.array(["", "CYX", "", ""], dtype=object)
+    aa_cyx.hydrogen_coordinates[1, HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]] = np.nan
+    with caplog.at_level(logging.WARNING, logger="cgback.test.live.bug11"):
+        minimize_energy(aa_cyx, iterations=5, device="cpu", logger=logger_b11)
+    assert "CYX" in caplog.text and "disulfide" in caplog.text.lower()
+
+    # 5. BUG-13: Partial AA + skip_add_hydrogen=True + minimization skips cleanly instead of crashing
+    sys_partial = aa_sys.clone()
+    sys_partial.heavy_mask[:] = False
+    sys_partial.hydrogen_mask[:] = False
+    sys_partial.heavy_mask[1] = True
+    sys_partial.hydrogen_mask[1] = True
+    sys_partial.heavy_coordinates[1, 5:] = np.nan
+    sys_partial.hydrogen_coordinates[1, :] = np.nan
+    bm_b13 = Backmapper(
+        BackmapConfig(
+            model="S",
+            device="cpu",
+            seed=42,
+            skip_add_hydrogen=True,
+            refinement=RefinementConfig(enabled=False),
+            minimization=MinimizationConfig(enabled=True, device="cpu"),
+        )
+    )
+    _, rep_b13 = bm_b13.backmap_with_report(sys_partial)
+    assert rep_b13.minimization_ran is False
+    assert any("missing" in w.lower() and "hydrogen" in w.lower() for w in rep_b13.warnings)
+
+    # 6. BUG-14: Live OpenMM ValueError (missing required atom in ForceField) -> MinimizationError
+    sys_missing_h = aa_sys.clone()
+    sys_missing_h.hydrogen_coordinates.fill(np.nan)
+    with pytest.raises(MinimizationError, match="Failed to create OpenMM system"):
+        minimize_energy(sys_missing_h, device="cpu")
+    assert openmm is not None
+
+
+def test_bug12_bug14_bug18_bug34_bug35_bug36_re09_minimization_guards(monkeypatch, caplog):
+    from cgback.config import parse_ca_restraint
+    from cgback.exceptions import ConfigurationError
+    from cgback.minimization import _create_reporter, _extract_obstacle_atoms_with_map
+
+    # RE-09: parse_ca_restraint accepts +inf / float("inf"), rejects -inf / nan / bool
+    assert parse_ca_restraint("+inf") == "frozen"
+    assert parse_ca_restraint(float("inf")) == "frozen"
+    for bad_ca in ("-inf", float("-inf"), "nan", float("nan"), True, -1.0):
+        with pytest.raises(ConfigurationError):
+            parse_ca_restraint(bad_ca)
+
+    # BUG-36: Direct minimize_energy() validates all parameters
+    for bad_kwargs in (
+        {"force_field": "bad_ff"},
+        {"force_field": None},
+        {"solvent": "bad_solv"},
+        {"device": "tpu"},
+        {"cutoff": -1.0},
+        {"cutoff": float("nan")},
+        {"tolerance": 0.0},
+        {"iterations": -1},
+        {"iterations": True},
+        {"log_interval": -5},
+        {"ca_restraint": -1.0},
+    ):
+        with pytest.raises(MinimizationError):
+            minimize_energy(_two_cys_system(), **bad_kwargs)  # type: ignore[arg-type]
+
+    # BUG-12: NaN / degenerate / collinear box vectors rejected with MinimizationError
+    _install_fake_openmm(monkeypatch)
+    for bad_box in (
+        np.full((3, 3), np.nan),
+        np.zeros((3, 3)),
+        np.array([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [1.0, 1.0, 0.0]]),
+    ):
+        s_box = _two_cys_system()
+        s_box.box_vectors = bad_box
+        with pytest.raises(MinimizationError):
+            minimize_energy(s_box, pbc=True, device="cpu")
+
+    # BUG-15: _extract_obstacle_atoms_with_map classifies 2HW/1HB/HG/FE accurately
+    s_obs = _two_cys_system()
+    s_obs.hetatm_records = [
+        HetatmRecord("2HW", " ", "HOH", "Z", 1, " ", 1.0, 0.0, 0.0, element=""),
+        HetatmRecord("HG", " ", "HG", "Z", 2, " ", 2.0, 0.0, 0.0, element=""),
+        HetatmRecord("FE", " ", "HEM", "Z", 3, " ", 3.0, 0.0, 0.0, element=""),
+    ]
+    s_obs.hetatm_coordinates = np.array([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=np.float32)
+    coords_o, rads_o, map_o = _extract_obstacle_atoms_with_map(s_obs)
+    from cgback.topology import ELEMENT_VDW_RADII
+
+    assert len(coords_o) == 2 and set(map_o.keys()) == {1, 2}
+    assert rads_o[1] == pytest.approx(ELEMENT_VDW_RADII["FE"] * 0.85 * 0.1, abs=1e-4)  # not F=1.47
+
+    # BUG-14: ValueError from ForceField() / setPeriodicBoxVectors() -> MinimizationError
+    recorded = _install_fake_openmm(monkeypatch)
+    import openmm.app as fake_app
+
+    orig_ff = fake_app.ForceField
+
+    def _bad_ff(*_a):
+        raise ValueError("bad xml")
+
+    monkeypatch.setattr(fake_app, "ForceField", _bad_ff)
+    with pytest.raises(MinimizationError, match="Failed to load OpenMM force field"):
+        minimize_energy(_two_cys_system(), device="cpu")
+    monkeypatch.setattr(fake_app, "ForceField", orig_ff)
+
+    # BUG-18: Cap exclusions added to obstacle CustomNonbondedForce
+    recorded = _install_fake_openmm(monkeypatch)
+    s_cap = _two_cys_system()
+    s_cap.chain_names = np.array(["A", "A"], dtype=object)
+    s_cap.hetatm_records = [
+        HetatmRecord("C", " ", "ACE", "A", 9, " ", -2.5, 0.0, 0.0, record_type="ATOM", before_residue_idx=0),
+    ]
+    s_cap.hetatm_coordinates = np.array([[-2.5, 0.0, 0.0]], dtype=np.float32)
+    minimize_energy(s_cap, hetatm_obstacles=True, device="cpu")
+    obs_forces = [f for f in recorded["added_forces"] if hasattr(f, "exclusions")]
+    assert len(obs_forces) == 1 and len(obs_forces[0].exclusions) > 0
+
+    # BUG-34: Non-finite initial energy coerced to None; non-finite minimized coords raise MinimizationError without mutating system
+    import openmm.openmm as fake_omm
+
+    orig_ctx = fake_omm.Context
+
+    class _NanInitEnergyState:
+        def __init__(self, pos_nm, e_kj):
+            self._pos_nm = pos_nm
+            self._e_kj = e_kj
+
+        def getPositions(self, asNumpy=False):
+            return self._pos_nm * sys.modules["openmm.unit"].nanometers
+
+        def getPotentialEnergy(self):
+            return self._e_kj * sys.modules["openmm.unit"].kilojoules_per_mole
+
+    class _NanInitCtx(orig_ctx):  # type: ignore[misc,valid-type]
+        def __init__(self, omm_sys, integrator, platform):
+            super().__init__(omm_sys, integrator, platform)
+            self._energy_kj = float("inf")
+
+        def getState(self, getPositions=False, getEnergy=False):
+            return _NanInitEnergyState(self._positions_nm, self._energy_kj)
+
+    monkeypatch.setattr(fake_omm, "Context", _NanInitCtx)
+    s_e0 = _two_cys_system()
+    res_e0 = minimize_energy(s_e0, device="cpu")
+    assert res_e0.initial_energy_kj is None and res_e0.final_energy_kj == pytest.approx(-42.5)
+
+    # Non-finite minimized positions -> MinimizationError and system untouched
+    orig_lem = fake_omm.LocalEnergyMinimizer
+
+    class _NanMinimizer:
+        @staticmethod
+        def minimize(context, tol, iterations, reporter=None):
+            context._positions_nm[0, 0] = np.nan
+            context._energy_kj = -10.0
+
+    monkeypatch.setattr(fake_omm, "LocalEnergyMinimizer", _NanMinimizer)
+    s_mut = _two_cys_system()
+    orig_coords = s_mut.heavy_coordinates.copy()
+    with pytest.raises(MinimizationError, match="non-finite coordinates"):
+        minimize_energy(s_mut, device="cpu")
+    assert np.array_equal(s_mut.heavy_coordinates, orig_coords, equal_nan=True)
+    monkeypatch.setattr(fake_omm, "LocalEnergyMinimizer", orig_lem)
+    monkeypatch.setattr(fake_omm, "Context", orig_ctx)
+
+    # BUG-35: Platform fallback reaches Reference when CUDA & CPU fail or Reference-only build
+    recorded = _install_fake_openmm(
+        monkeypatch, platforms=("CUDA", "CPU", "Reference"), fail_platforms=("CUDA", "CPU")
+    )
+    res_ref = minimize_energy(_two_cys_system(), device="cuda")
+    assert res_ref.platform == "Reference"
+    assert recorded["platforms_tried"] == ["CUDA", "CPU", "Reference"]
+
+    recorded_ref_only = _install_fake_openmm(monkeypatch, platforms=("Reference",))
+    res_ref2 = minimize_energy(_two_cys_system(), device="auto")
+    assert res_ref2.platform == "Reference"
+    assert recorded_ref_only["platforms_tried"] == ["Reference"]
+
+    # RE-09: All-single-res raises single MinimizationError without "remain fixed" warning;
+    # all-pinned protein logs warning; Mapping args works in _create_reporter
+    _install_fake_openmm(monkeypatch)
+    s_only1 = System.from_ca_coords(np.array([[0.0, 0.0, 0.0]], dtype=np.float32), "A")
+    s_only1.heavy_coordinates[0, :4] = [[-1.4, 0.0, 0.0], [0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [1.4, 1.2, 0.0]]
+    logger_re09 = logging.getLogger("cgback.test.re09")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="cgback.test.re09"), pytest.raises(
+        MinimizationError, match="single-residue"
+    ):
+        minimize_energy(s_only1, device="cpu", logger=logger_re09)
+    assert "remain fixed" not in caplog.text
+
+    s_all_pinned = _two_cys_system()
+    s_all_pinned.heavy_mask[:] = False
+    s_all_pinned.hydrogen_mask[:] = False
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="cgback.test.re09"):
+        minimize_energy(s_all_pinned, ignore_existing=False, ca_restraint="frozen", device="cpu", logger=logger_re09)
+    assert "All" in caplog.text and "pinned" in caplog.text
+
+    from collections import UserDict
+
+    logger_rep = logging.getLogger("cgback.test.rep_map")
+    rep_obj = _create_reporter(object, 10, logger_rep)
+    with caplog.at_level(logging.INFO, logger="cgback.test.rep_map"):
+        rep_obj.report(10, np.zeros((2, 3)), np.ones((2, 3)), UserDict({"system energy": -12.5}))
+    assert "-12.500 kJ/mol" in caplog.text

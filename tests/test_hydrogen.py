@@ -446,3 +446,112 @@ def test_full_update_hydrogen_coordinates_syncs_follower_and_disulfide_partner()
     ala_h_slot = HYDROGEN_ATOM_TYPE_ENCODER["ALA"]["H"]
     assert not np.allclose(system.hydrogen_coordinates[1, ala_h_slot], orig_h1[ala_h_slot])
     assert np.isnan(system.hydrogen_coordinates[2, hg_slot]).all()
+
+
+def test_bug04_find_bond_length_errors_and_re06_unfixable_peptide_bonds():
+    from cgback.hydrogen import find_bond_length_errors, find_unfixable_peptide_bonds
+
+    sys_ok = _make_residue_system(
+        ["ALA", "CYS", "GLY"],
+        [LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["MIDDLE"], LOC_TYPE_ENCODER["CTER"]],
+    )
+    # _make_residue_system sets generic offsets; set exact valid core heavy-heavy distances
+    for r_idx, rname in enumerate(["ALA", "CYS", "GLY"]):
+        enc = HEAVY_ATOM_TYPE_ENCODER[rname]
+        x0 = r_idx * 10.0
+        sys_ok.heavy_coordinates[r_idx, enc["N"]] = [x0 - 1.45, 0.0, 0.0]
+        sys_ok.heavy_coordinates[r_idx, enc["CA"]] = [x0, 0.0, 0.0]
+        sys_ok.heavy_coordinates[r_idx, enc["C"]] = [x0 + 0.5, 1.42, 0.0]
+        sys_ok.heavy_coordinates[r_idx, enc["O"]] = [x0 + 1.6, 1.9, 0.0]
+        if "CB" in enc:
+            sys_ok.heavy_coordinates[r_idx, enc["CB"]] = [x0, -1.52, 0.0]
+        if rname == "CYS":
+            # S-bond CB-SG = 1.82 A <= BOND_LENGTH_SULFUR_MAX (2.15), > BOND_LENGTH_MAX? (1.82 < 1.90, test 1.95!)
+            sys_ok.heavy_coordinates[r_idx, enc["SG"]] = [x0, -3.47, 0.0]
+        if rname == "GLY":
+            sys_ok.heavy_coordinates[r_idx, enc["OXT"]] = [x0 + 0.0, 2.55, 0.0]
+
+    assert find_bond_length_errors(sys_ok) == []
+
+    # Distort ALA CB (20 A explosion) and CYS SG (2.5 A > 2.15) -> both caught
+    sys_bad = sys_ok.clone()
+    sys_bad.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["ALA"]["CB"]] = [20.0, 0.0, 0.0]
+    sys_bad.heavy_coordinates[1, HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]] = [10.0, -4.5, 0.0]
+    errs = find_bond_length_errors(sys_bad)
+    assert any(r == 0 and "CA-CB:" in tag for r, tag in errs)
+    assert any(r == 1 and "CB-SG:" in tag for r, tag in errs)
+
+    # RE-06: Linked peptide pair with CA-CA > 5.0 A flagged by find_unfixable_peptide_bonds
+    assert find_unfixable_peptide_bonds(sys_ok, max_ca_ca=5.0) == {(0, 1), (1, 2)}
+    sys_ok.heavy_coordinates[1, BACKBONE_ATOM_TYPE_ENCODER["CA"]] = [3.8, 0.0, 0.0]
+    assert find_unfixable_peptide_bonds(sys_ok, max_ca_ca=5.0) == {(1, 2)}
+
+
+def test_bug18_covalent_caps_hydrogen_and_oxt():
+    from cgback.system import HetatmRecord
+
+    sys_cap = _make_residue_system(
+        ["ALA", "GLY"],
+        [LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["CTER"]],
+    )
+    sys_cap.chain_names = np.array(["A", "A"], dtype=object)
+    n0 = sys_cap.heavy_coordinates[0, BACKBONE_ATOM_TYPE_ENCODER["N"]]
+    c1 = sys_cap.heavy_coordinates[1, BACKBONE_ATOM_TYPE_ENCODER["C"]]
+    ace_c = n0 + np.array([-1.33, 0.0, 0.0], dtype=np.float32)
+    nme_n = c1 + np.array([1.33, 0.0, 0.0], dtype=np.float32)
+    sys_cap.heavy_coordinates[1, BACKBONE_ATOM_TYPE_ENCODER["OXT"]] = np.nan
+    sys_cap.hetatm_records = [
+        HetatmRecord("C", " ", "ACE", "A", 0, " ", float(ace_c[0]), float(ace_c[1]), float(ace_c[2]), record_type="ATOM", before_residue_idx=0),
+        HetatmRecord("N", " ", "NME", "A", 3, " ", float(nme_n[0]), float(nme_n[1]), float(nme_n[2]), record_type="ATOM", before_residue_idx=2),
+    ]
+    sys_cap.hetatm_coordinates = np.asarray([ace_c, nme_n], dtype=np.float32)
+
+    update_hydrogen_coordinates(sys_cap, place_oxt=True)
+    ala_h = HYDROGEN_ATOM_TYPE_ENCODER["ALA"]
+    # N-capped ALA gets single amide H, NOT H1/H2/H3
+    assert np.isfinite(sys_cap.hydrogen_coordinates[0, ala_h["H"]]).all()
+    assert np.isnan(sys_cap.hydrogen_coordinates[0, ala_h["H2"]]).all()
+    assert np.isnan(sys_cap.hydrogen_coordinates[0, ala_h["H3"]]).all()
+    # C-capped GLY omits OXT
+    assert np.isnan(sys_cap.heavy_coordinates[1, BACKBONE_ATOM_TYPE_ENCODER["OXT"]]).all()
+
+    # N-capped PRO gets 0 N-terminal hydrogens
+    sys_pro = _make_residue_system(["PRO"], [LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"]])
+    sys_pro.chain_names = np.array(["A"], dtype=object)
+    ace_p = sys_pro.heavy_coordinates[0, BACKBONE_ATOM_TYPE_ENCODER["N"]] + np.array([-1.33, 0.0, 0.0], dtype=np.float32)
+    sys_pro.hetatm_records = [
+        HetatmRecord("C", " ", "ACE", "A", 0, " ", float(ace_p[0]), float(ace_p[1]), float(ace_p[2]), record_type="ATOM", before_residue_idx=0),
+    ]
+    sys_pro.hetatm_coordinates = np.asarray([ace_p], dtype=np.float32)
+    update_hydrogen_coordinates(sys_pro)
+    pro_h = HYDROGEN_ATOM_TYPE_ENCODER["PRO"]
+    assert np.isnan(sys_pro.hydrogen_coordinates[0, pro_h["H1"]]).all()
+    assert np.isnan(sys_pro.hydrogen_coordinates[0, pro_h["H2"]]).all()
+
+
+def test_bug20_follower_h_sync_with_unmasked_follower_in_residue_indexes_and_bug23_oxt():
+    from cgback.hydrogen import place_oxt_atoms
+
+    # BUG-20: residue_indexes=[0, 1] with heavy_mask=[True, False] updates res 1's amide H
+    sys_f = _make_residue_system(
+        ["ALA", "ALA"],
+        [LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["CTER"]],
+    )
+    update_hydrogen_coordinates(sys_f)
+    h_slot = HYDROGEN_ATOM_TYPE_ENCODER["ALA"]["H"]
+    old_h1 = sys_f.hydrogen_coordinates[1, h_slot].copy()
+    sys_f.heavy_mask[:] = [True, False]
+    sys_f.hydrogen_mask[:] = [True, False]
+    sys_f.heavy_coordinates[0, BACKBONE_ATOM_TYPE_ENCODER["C"]] += np.array([0.0, 0.5, 0.5], dtype=np.float32)
+    update_hydrogen_coordinates(sys_f, residue_indexes=[0, 1])
+    assert not np.allclose(sys_f.hydrogen_coordinates[1, h_slot], old_h1)
+
+    # BUG-23: overwrite_masked=False / overwrite_masked_oxt=False preserves pre-existing OXT on masked CTER
+    sys_oxt = _make_residue_system(["GLY"], [LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"]])
+    custom_oxt = np.array([0.0, 3.0, 0.0], dtype=np.float32)
+    sys_oxt.heavy_coordinates[0, BACKBONE_ATOM_TYPE_ENCODER["OXT"]] = custom_oxt
+    sys_oxt.heavy_mask[0] = True
+    place_oxt_atoms(sys_oxt, overwrite_masked=False)
+    assert np.allclose(sys_oxt.heavy_coordinates[0, BACKBONE_ATOM_TYPE_ENCODER["OXT"]], custom_oxt)
+    update_hydrogen_coordinates(sys_oxt, place_oxt=True, overwrite_masked_oxt=False)
+    assert np.allclose(sys_oxt.heavy_coordinates[0, BACKBONE_ATOM_TYPE_ENCODER["OXT"]], custom_oxt)

@@ -87,7 +87,8 @@ def _load_checkpoint_file(
         raise CheckpointNotFoundError(f"Checkpoint file not found: '{checkpoint_path}'") from exc
     except (pickle.UnpicklingError, RuntimeError) as exc:
         if not allow_legacy_fallback:
-            raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {exc}") from exc
+            detail = str(exc) or type(exc).__name__
+            raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {detail}") from exc
         logger.warning(
             "Loading custom checkpoint with weights_only=False (legacy format fallback); "
             "only load checkpoints from trusted sources."
@@ -99,11 +100,13 @@ def _load_checkpoint_file(
                 f"Checkpoint file not found: '{checkpoint_path}'"
             ) from fb_exc
         except Exception as fb_exc:
+            detail = str(fb_exc) or type(fb_exc).__name__
             raise ModelLoadError(
-                f"Failed to load custom checkpoint '{checkpoint_path}': {fb_exc}"
+                f"Failed to load custom checkpoint '{checkpoint_path}': {detail}"
             ) from fb_exc
     except (EOFError, ValueError, OSError) as exc:
-        raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {exc}") from exc
+        detail = str(exc) or type(exc).__name__
+        raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {detail}") from exc
 
 
 def _is_compile_backend_error(exc: BaseException) -> bool:
@@ -192,7 +195,8 @@ def load_diffuser_model(
     try:
         model = model.to(device)
     except (RuntimeError, AssertionError, ValueError) as exc:
-        raise DeviceError(f"Device '{device}' is not available: {exc}") from exc
+        detail = str(exc) or type(exc).__name__
+        raise DeviceError(f"Device '{device}' is not available: {detail}") from exc
 
     if ckpt_path is not None:
         checkpoint = _load_checkpoint_file(
@@ -210,8 +214,9 @@ def load_diffuser_model(
     try:
         model.load_state_dict(state_dict)
     except RuntimeError as exc:
+        detail = str(exc) or type(exc).__name__
         raise ModelLoadError(
-            f"Model checkpoint is incompatible with the current version of CGBack: {exc}"
+            f"Model checkpoint is incompatible with the current version of CGBack: {detail}"
         ) from exc
 
     if requested_timesteps is not None and requested_timesteps != default_steps:
@@ -219,7 +224,8 @@ def load_diffuser_model(
         try:
             model = model.to(device)
         except (RuntimeError, AssertionError, ValueError) as exc:
-            raise DeviceError(f"Device '{device}' is not available: {exc}") from exc
+            detail = str(exc) or type(exc).__name__
+            raise DeviceError(f"Device '{device}' is not available: {detail}") from exc
 
     model.eval()
 

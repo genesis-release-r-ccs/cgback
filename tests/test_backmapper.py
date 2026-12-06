@@ -560,3 +560,179 @@ def test_c01_concurrent_warm_start_and_refinement_timesteps_race():
     assert len(observed_start_steps) == 4
     assert all(1 <= s <= 5 for s in observed_start_steps)
     assert bm.model.num_timesteps == 5
+
+
+def test_bug04_bug05_bug07_bug23_bug33_bug46_re01_re05_re07_re08_re09(monkeypatch, tmp_path, caplog):
+    from cgback.exceptions import ConfigurationError, RefinementError
+    from cgback.refinement import QualityReport
+    from cgback.topology import BACKBONE_ATOM_TYPE_ENCODER
+
+    # RE-08: Backmapper(config=cfg, model="S") honors explicit kwargs over cfg
+    cfg_m = BackmapConfig(model="M", device="cpu", seed=11)
+    bm_override = Backmapper(config=cfg_m, model="S", seed=42)
+    assert bm_override.config.model == "S"
+    assert bm_override.config.seed == 42
+
+    # RE-05: seed=None does NOT mutate global PyTorch RNG
+    torch.manual_seed(98765)
+    state_before = torch.get_rng_state()
+    bm_rand = Backmapper(model="S", device="cpu", seed=None)
+    out_r1 = bm_rand.backmap(cgback.load(DATA_DIR / "cg_partial.pdb"))
+    assert torch.equal(torch.get_rng_state(), state_before)
+    assert np.isfinite(out_r1.heavy_coordinates[:, :4]).all()
+
+    # BUG-33: fp16 on CPU warns and falls back to fp32 in BackmapReport
+    bm_fp16 = Backmapper(model="S", device="cpu", precision="fp16", seed=42)
+    _, rep_fp16 = bm_fp16.backmap_with_report(cgback.load(DATA_DIR / "cg_partial.pdb"))
+    assert rep_fp16.precision == "fp32"
+    assert any("fp16" in w and "fp32" in w for w in rep_fp16.warnings)
+
+    # BUG-04: Isolated 1-residue (NTER|CTER) warns and terminates cleanly within stagnation guard
+    sys_1res = System.from_ca_coords(np.array([[0.0, 0.0, 0.0]], dtype=np.float32), "A")
+    _, rep_1res = Backmapper(model="S", device="cpu", seed=42, refinement=RefinementConfig(max_iterations=30)).backmap_with_report(sys_1res)
+    assert any("isolated" in w.lower() for w in rep_1res.warnings)
+    assert rep_1res.refinement_iterations <= 21
+
+    # BUG-05: skip_sampling=True on CG input warns and still populates hydrogens during refinement
+    sys_cg = cgback.load(DATA_DIR / "cg_partial.pdb")
+    out_b05, rep_b05 = Backmapper(model="S", device="cpu", seed=42, skip_sampling=True).backmap_with_report(sys_cg)
+    assert any("skip_sampling" in w for w in rep_b05.warnings)
+    assert out_b05.num_hydrogen_atoms > 0
+
+    # BUG-07: strict=True raises RefinementError even when refinement.enabled=False
+    sys_pen = cgback.load(DATA_DIR / "aa_1a0s_with_penetration.pdb")
+    bm_strict_off = Backmapper(
+        model="S",
+        device="cpu",
+        seed=42,
+        skip_sampling=True,
+        skip_add_hydrogen=True,
+        refinement=RefinementConfig(enabled=False, strict=True),
+    )
+    with pytest.raises(RefinementError):
+        bm_strict_off.backmap(sys_pen)
+
+    # BUG-23: skip_sampling + skip_add_hydrogen + refinement=False preserves pre-existing OXT on masked CTER
+    sys_oxt = cgback.load(DATA_DIR / "aa_partial.pdb")
+    oxt_slot = BACKBONE_ATOM_TYPE_ENCODER["OXT"]
+    custom_oxt = np.array([99.0, 99.0, 99.0], dtype=np.float32)
+    sys_oxt.heavy_coordinates[-1, oxt_slot] = custom_oxt
+    sys_oxt.heavy_mask[-1] = True
+    out_oxt = Backmapper(
+        model="S",
+        device="cpu",
+        seed=42,
+        skip_sampling=True,
+        skip_add_hydrogen=True,
+        refinement=RefinementConfig(enabled=False),
+    ).backmap(sys_oxt)
+    assert np.allclose(out_oxt.heavy_coordinates[-1, oxt_slot], custom_oxt)
+
+    # BUG-46 & RE-01: warm_start_step clamping, validation, and warm_started=False on mismatch
+    stage_events: list[tuple[str, dict]] = []
+    bm_ws = Backmapper(model="S", num_timesteps=5, device="cpu", seed=42)
+    sys_aa_2lcn = cgback.load(DATA_DIR / "aa_2lcn.pdb")
+    sys_cg_2lcn = cgback.load(DATA_DIR / "cg_2lcn.pdb")
+    _, rep_clamp = bm_ws.backmap_with_report(
+        sys_cg_2lcn,
+        warm_start_from=sys_aa_2lcn,
+        warm_start_step=99,
+        refinement=RefinementConfig(enabled=False),
+        on_stage=lambda name, info: stage_events.append((name, info)),
+    )
+    assert rep_clamp.warm_start_step_used == 5
+    assert any("clamping to 5" in w for w in rep_clamp.warnings)
+    sample_ev = [info for name, info in stage_events if name == "sample"][0]
+    assert sample_ev["warm_started"] is True and sample_ev["warm_start_step"] == 5
+
+    # Mismatched warm_start_from (wrong residue count) -> warm_started=False
+    stage_events.clear()
+    _, rep_no_ws = bm_ws.backmap_with_report(
+        sys_cg_2lcn,
+        warm_start_from=sys_cg,  # 3 residues vs 19 residues -> align returns None
+        warm_start_step=3,
+        refinement=RefinementConfig(enabled=False),
+        on_stage=lambda name, info: stage_events.append((name, info)),
+    )
+    sample_ev2 = [info for name, info in stage_events if name == "sample"][0]
+    assert sample_ev2["warm_started"] is False and sample_ev2["warm_start_step"] is None
+
+    for bad_ws in (0, -2, True, 1.5):
+        with pytest.raises(ConfigurationError):
+            bm_ws.backmap_with_report(sys_cg, warm_start_step=bad_ws)  # type: ignore[arg-type]
+
+    # RE-01: backmap_trajectory with temporal_coherence=True and warm_start_step=None defaults to 8
+    traj_in = tmp_path / "traj2.pdb"
+    cgback.write_models([sys_cg, sys_cg.clone()], traj_in)
+    _, rep_traj_ws = bm_ws.backmap_trajectory(
+        traj_in, tmp_path / "traj2_out.pdb", temporal_coherence=True, warm_start_step=None
+    )
+    assert rep_traj_ws.warm_start_step_used == 5  # clamped from default 8 to num_timesteps=5
+
+    # BUG-32: seed=2**64 - 1 with num_samples=2 wraps cleanly without OverflowError
+    bm_max_seed = Backmapper(model="S", device="cpu", seed=(2**64 - 1))
+    bm_max_seed.backmap_file(DATA_DIR / "cg_partial.pdb", tmp_path / "max_seed_ens.pdb", num_samples=2)
+
+    # RE-07: _is_worse_quality preserves frame with unfixable CA clashes
+    q_clean = QualityReport(num_residues=1, num_chains=1)
+    q_ca = QualityReport(num_residues=1, num_chains=1, num_unfixable_ca_clashes=1)
+    assert backmapper_mod._is_worse_quality(q_ca, q_clean) is True
+    assert backmapper_mod._is_worse_quality(q_clean, q_ca) is False
+
+    # RE-09: Multi-frame minimization_ran & mean energy aggregation
+    monkeypatch.setattr(backmapper_mod, "_resolve_openmm_enabled", lambda: True)
+    energies = iter([(100.0, -20.0), (200.0, -40.0)])
+    monkeypatch.setattr(
+        backmapper_mod,
+        "minimize_energy",
+        lambda *a, **kw: MinimizationResult(*next(energies), platform="CPU"),
+    )
+    bm_min_multi = Backmapper(
+        model="S",
+        device="cpu",
+        seed=42,
+        minimization=MinimizationConfig(enabled=True, device="cpu"),
+    )
+    _, rep_mm = bm_min_multi.backmap_trajectory(traj_in, tmp_path / "traj2_min.pdb")
+    assert rep_mm.minimization_ran is True
+    assert rep_mm.minimization_initial_energy_kj == pytest.approx(150.0)
+    assert rep_mm.minimization_final_energy_kj == pytest.approx(-30.0)
+
+
+def test_gate2_cg_hetatm_ace_nme_caps_without_before_residue_idx():
+    from cgback.topology import (
+        BACKBONE_ATOM_TYPE_ENCODER,
+        HYDROGEN_ATOM_TYPE_ENCODER,
+        RESIDUE_TYPE_DECODER,
+    )
+
+    sys_cg = cgback.load(DATA_DIR / "cg_2lcn.pdb")
+    ca0 = sys_cg.heavy_coordinates[0, 1]
+    ca1 = sys_cg.heavy_coordinates[1, 1]
+    u_start = (ca0 - ca1) / np.linalg.norm(ca0 - ca1)
+    ace_c = ca0 + 2.4 * u_start
+    ace_ch3 = ace_c + 1.5 * u_start
+
+    ca_last = sys_cg.heavy_coordinates[-1, 1]
+    ca_prev = sys_cg.heavy_coordinates[-2, 1]
+    u_end = (ca_last - ca_prev) / np.linalg.norm(ca_last - ca_prev)
+    nme_n = ca_last + 2.4 * u_end
+    nme_ch3 = nme_n + 1.5 * u_end
+
+    sys_cg.chain_names = np.array(["A"] * len(sys_cg), dtype=object)
+    sys_cg.hetatm_records = [
+        HetatmRecord("CH3", " ", "ACE", "A", 0, " ", float(ace_ch3[0]), float(ace_ch3[1]), float(ace_ch3[2]), before_residue_idx=None),
+        HetatmRecord("C", " ", "ACE", "A", 0, " ", float(ace_c[0]), float(ace_c[1]), float(ace_c[2]), before_residue_idx=None),
+        HetatmRecord("N", " ", "NME", "A", 99, " ", float(nme_n[0]), float(nme_n[1]), float(nme_n[2]), before_residue_idx=None),
+        HetatmRecord("CH3", " ", "NME", "A", 99, " ", float(nme_ch3[0]), float(nme_ch3[1]), float(nme_ch3[2]), before_residue_idx=None),
+    ]
+    sys_cg.hetatm_coordinates = np.asarray([ace_ch3, ace_c, nme_n, nme_ch3], dtype=np.float32)
+
+    out, rep = Backmapper(model="S", device="cpu", seed=42).backmap_with_report(sys_cg)
+    assert rep.quality.is_clean is True
+
+    r0_name = RESIDUE_TYPE_DECODER[int(out.residue_types[0])]
+    h_map0 = HYDROGEN_ATOM_TYPE_ENCODER[r0_name]
+    assert np.isfinite(out.hydrogen_coordinates[0, h_map0["H"]]).all()
+    assert np.isnan(out.hydrogen_coordinates[0, h_map0["H1"]]).all()
+    assert np.isnan(out.heavy_coordinates[-1, BACKBONE_ATOM_TYPE_ENCODER["OXT"]]).all()

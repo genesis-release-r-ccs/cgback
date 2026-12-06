@@ -10,10 +10,17 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from cgback.config import structure_format_from_path, validate_input_path
+from cgback.config import (
+    is_non_negative_int,
+    is_non_negative_number,
+    is_positive_int,
+    structure_format_from_path,
+    validate_input_path,
+)
 from cgback.exceptions import ConfigurationError, InputFileError
 from cgback.parser import (
     _is_hydrogen_hetatm,
+    determine_loc_types,
     systems_from_cif_path,
     systems_from_pdb_path,
 )
@@ -21,6 +28,7 @@ from cgback.system import System
 from cgback.topology import (
     ALTERNATIVE_RESIDUE_NAME,
     BACKBONE_ATOM_TYPE_ENCODER,
+    RESIDUE_TYPE_DECODER,
     RESIDUE_TYPE_ENCODER,
     box_vectors_to_cell_params,
     format_cryst1_from_cell,
@@ -225,25 +233,74 @@ def iter_trajectory_frames(
     with zero external dependencies.
     """
     log = logger if logger is not None else logging.getLogger(__name__)
-    if start < 0:
-        raise ConfigurationError(f"start must be >= 0, got {start}")
-    if stride < 1:
-        raise ConfigurationError(f"stride must be >= 1, got {stride}")
-    if stop is not None and stop < 0:
-        raise ConfigurationError(f"stop must be >= 0 or None, got {stop}")
+    if not is_non_negative_int(start):
+        raise ConfigurationError(f"start must be an integer >= 0, got {start!r}")
+    if not is_positive_int(stride):
+        raise ConfigurationError(f"stride must be an integer >= 1, got {stride!r}")
+    if stop is not None and not is_non_negative_int(stop):
+        raise ConfigurationError(f"stop must be an integer >= 0 or None, got {stop!r}")
+    if not is_non_negative_number(chain_break_cutoff):
+        raise ConfigurationError(f"chain_break_cutoff must be >= 0, got {chain_break_cutoff!r}")
+
+    start_i = int(start)
+    stride_i = int(stride)
+    stop_i = int(stop) if stop is not None else None
+    cutoff_f = float(chain_break_cutoff)
 
     top_path = validate_input_path(topology_path)
+    if top_path.exists() and top_path.is_dir():
+        raise InputFileError(f"Input path is a directory: '{top_path}'")
+    if not top_path.is_file():
+        raise InputFileError(f"No such file or directory: '{top_path}'")
     fmt = structure_format_from_path(top_path)
 
-    if trajectory_path is None:
-        if fmt == "pdb":
-            frames = systems_from_pdb_path(
-                top_path, logger=log, all_models=True, chain_break_cutoff=chain_break_cutoff
-            )
-        else:
-            frames = systems_from_cif_path(
-                top_path, logger=log, all_models=True, chain_break_cutoff=chain_break_cutoff
-            )
+    traj_path: Path | None = None
+    if trajectory_path is not None:
+        if str(trajectory_path).strip() == "":
+            raise InputFileError("Trajectory path must be a non-empty file path.")
+        traj_path = Path(trajectory_path)
+        if traj_path.exists() and traj_path.is_dir():
+            raise InputFileError(f"Trajectory path is a directory: '{traj_path}'")
+        if not traj_path.is_file():
+            raise InputFileError(f"Trajectory file not found: '{traj_path}'")
+
+    return _iter_trajectory_frames_gen(
+        top_path,
+        fmt,
+        traj_path,
+        start=start_i,
+        stop=stop_i,
+        stride=stride_i,
+        chain_break_cutoff=cutoff_f,
+        log=log,
+    )
+
+
+def _iter_trajectory_frames_gen(
+    top_path: Path,
+    fmt: str | None,
+    traj_path: Path | None,
+    *,
+    start: int,
+    stop: int | None,
+    stride: int,
+    chain_break_cutoff: float,
+    log: logging.Logger,
+) -> Iterator[tuple[int, System]]:
+    if traj_path is None:
+        try:
+            if fmt == "pdb":
+                frames = systems_from_pdb_path(
+                    top_path, logger=log, all_models=True, chain_break_cutoff=chain_break_cutoff
+                )
+            else:
+                frames = systems_from_cif_path(
+                    top_path, logger=log, all_models=True, chain_break_cutoff=chain_break_cutoff
+                )
+        except InputFileError:
+            raise
+        except FileNotFoundError as exc:
+            raise InputFileError(f"No such file or directory: '{top_path}'") from exc
         sl = slice(start, stop, stride)
         for frame_idx, sys_frame in zip(range(len(frames))[sl], frames[sl], strict=True):
             if len(sys_frame) == 0:
@@ -251,35 +308,45 @@ def iter_trajectory_frames(
             yield frame_idx, sys_frame
         return
 
-    traj_path = Path(trajectory_path)
-    if not traj_path.is_file():
-        raise InputFileError(f"Trajectory file not found: '{traj_path}'")
-
     # If trajectory_path itself is a multi-MODEL PDB/mmCIF, read directly with zero deps
     traj_fmt = structure_format_from_path(traj_path)
     if traj_fmt in ("pdb", "cif"):
-        if traj_fmt == "pdb":
-            frames = systems_from_pdb_path(
-                traj_path, logger=log, all_models=True, chain_break_cutoff=chain_break_cutoff
-            )
-        else:
-            frames = systems_from_cif_path(
-                traj_path, logger=log, all_models=True, chain_break_cutoff=chain_break_cutoff
-            )
+        try:
+            if traj_fmt == "pdb":
+                frames = systems_from_pdb_path(
+                    traj_path, logger=log, all_models=True, chain_break_cutoff=chain_break_cutoff
+                )
+            else:
+                frames = systems_from_cif_path(
+                    traj_path, logger=log, all_models=True, chain_break_cutoff=chain_break_cutoff
+                )
+        except InputFileError:
+            raise
+        except FileNotFoundError as exc:
+            raise InputFileError(f"Trajectory file not found: '{traj_path}'") from exc
         sl = slice(start, stop, stride)
         for frame_idx, sys_frame in zip(range(len(frames))[sl], frames[sl], strict=True):
+            if len(sys_frame) == 0:
+                raise InputFileError(
+                    f"Model {frame_idx + 1} in '{traj_path}' contains no valid residues."
+                )
             yield frame_idx, sys_frame
         return
 
     # Load base topology System once
-    if fmt == "pdb":
-        base_system = systems_from_pdb_path(
-            top_path, logger=log, all_models=False, chain_break_cutoff=chain_break_cutoff
-        )[0]
-    else:
-        base_system = systems_from_cif_path(
-            top_path, logger=log, all_models=False, chain_break_cutoff=chain_break_cutoff
-        )[0]
+    try:
+        if fmt == "pdb":
+            base_system = systems_from_pdb_path(
+                top_path, logger=log, all_models=False, chain_break_cutoff=chain_break_cutoff
+            )[0]
+        else:
+            base_system = systems_from_cif_path(
+                top_path, logger=log, all_models=False, chain_break_cutoff=chain_break_cutoff
+            )[0]
+    except InputFileError:
+        raise
+    except FileNotFoundError as exc:
+        raise InputFileError(f"No such file or directory: '{top_path}'") from exc
     if len(base_system) == 0:
         raise InputFileError(f"Topology file contains no valid residues: '{top_path}'")
 
@@ -293,7 +360,16 @@ def iter_trajectory_frames(
         pass
 
     if mdtraj is not None:
-        yield from _iter_with_mdtraj(mdtraj, top_path, traj_path, base_system, start, stop, stride)
+        yield from _iter_with_mdtraj(
+            mdtraj,
+            top_path,
+            traj_path,
+            base_system,
+            start,
+            stop,
+            stride,
+            chain_break_cutoff=chain_break_cutoff,
+        )
         return
 
     mda = None
@@ -305,7 +381,16 @@ def iter_trajectory_frames(
         pass
 
     if mda is not None:
-        yield from _iter_with_mdanalysis(mda, top_path, traj_path, base_system, start, stop, stride)
+        yield from _iter_with_mdanalysis(
+            mda,
+            top_path,
+            traj_path,
+            base_system,
+            start,
+            stop,
+            stride,
+            chain_break_cutoff=chain_break_cutoff,
+        )
         return
 
     raise ConfigurationError(
@@ -345,7 +430,7 @@ def _safe_chain_id(res: object, atom: object, *, is_mda: bool) -> str:
     return str(getattr(res, "chain_id", "") or "").strip()
 
 
-def _safe_resnum(res: object) -> int:
+def _extract_resnum(res: object) -> int | None:
     for attr in ("resSeq", "resnum", "resid"):
         try:
             val = getattr(res, attr, None)
@@ -353,7 +438,12 @@ def _safe_resnum(res: object) -> int:
             val = None
         if val is not None:
             return int(val)
-    return 0
+    return None
+
+
+def _safe_resnum(res: object) -> int:
+    rn = _extract_resnum(res)
+    return rn if rn is not None else 0
 
 
 def _match_trajectory_atoms(
@@ -365,26 +455,64 @@ def _match_trajectory_atoms(
     """Match protein CA indices and non-protein HETATM/ATOM indices to ``base_system``."""
     ca_indices: list[int] = []
     unmatched_by_key: dict[tuple[str, str, int, str], deque[int]] = {}
+    n_base = len(base_system)
+    p_idx = 0
 
     for res in residues:  # type: ignore[attr-defined]
         resname = str(getattr(res, "resname", getattr(res, "name", ""))).strip().upper()
-        is_protein = resname in RESIDUE_TYPE_ENCODER or resname in ALTERNATIVE_RESIDUE_NAME
-        if is_protein:
-            for atom in res.atoms:
-                if str(getattr(atom, "name", "")).strip() == "CA" and _atom_element_upper(atom) != "CA":
-                    ca_indices.append(int(atom.index))
-                    break
+        if resname in RESIDUE_TYPE_ENCODER:
+            canon_resname: str | None = resname
+        elif resname in ALTERNATIVE_RESIDUE_NAME:
+            canon_resname = ALTERNATIVE_RESIDUE_NAME[resname]
         else:
+            canon_resname = None
+
+        atoms_list = list(res.atoms)
+        ca_atom_idx: int | None = None
+        ca_atom_obj: object | None = None
+        first_atom_obj: object | None = atoms_list[0] if atoms_list else None
+        for atom in atoms_list:
+            if str(getattr(atom, "name", "")).strip() == "CA" and _atom_element_upper(atom) != "CA":
+                ca_atom_idx = int(atom.index)
+                ca_atom_obj = atom
+                break
+
+        matched = False
+        if p_idx < n_base and canon_resname is not None and ca_atom_idx is not None:
+            base_resname = RESIDUE_TYPE_DECODER[int(base_system.residue_types[p_idx])]
+            if canon_resname == base_resname:
+                traj_resnum = _extract_resnum(res)
+                resnum_ok = (
+                    base_system.residue_numbers is None
+                    or traj_resnum is None
+                    or traj_resnum == int(base_system.residue_numbers[p_idx])
+                )
+                base_chain = (
+                    str(base_system.chain_names[p_idx]).strip()
+                    if base_system.chain_names is not None
+                    else ""
+                )
+                ref_atom = ca_atom_obj if ca_atom_obj is not None else first_atom_obj
+                traj_chain = (
+                    _safe_chain_id(res, ref_atom, is_mda=is_mda) if ref_atom is not None else ""
+                )
+                chain_ok = (not base_chain) or (not traj_chain) or (traj_chain == base_chain)
+                if resnum_ok and chain_ok:
+                    ca_indices.append(ca_atom_idx)
+                    p_idx += 1
+                    matched = True
+
+        if not matched:
             resnum = _safe_resnum(res)
-            for atom in res.atoms:
+            for atom in atoms_list:
                 atom_name = str(getattr(atom, "name", "")).strip().upper()
                 chain_id = _safe_chain_id(res, atom, is_mda=is_mda)
                 key = (resname, chain_id, resnum, atom_name)
                 unmatched_by_key.setdefault(key, deque()).append(int(atom.index))
 
-    if len(ca_indices) != len(base_system):
+    if len(ca_indices) != n_base:
         raise InputFileError(
-            f"Trajectory CA atom count ({len(ca_indices)}) does not match topology residue count ({len(base_system)})."
+            f"Trajectory CA atom count ({len(ca_indices)}) does not match topology residue count ({n_base})."
         )
 
     hetatm_map: list[tuple[int, int]] = []
@@ -401,6 +529,53 @@ def _match_trajectory_atoms(
                 hetatm_map.append((k, q.popleft()))
 
     return ca_indices, hetatm_map
+
+
+def _recompute_frame_chain_breaks(
+    frame_sys: System,
+    base_system: System,
+    chain_break_cutoff: float,
+) -> None:
+    n = len(frame_sys)
+    if n == 0:
+        return
+    chain_ids = np.empty(n, dtype=np.uint32)
+    ter_after = np.zeros(n, dtype=bool)
+    is_break_after = np.zeros(n, dtype=bool)
+    chain_ids[0] = base_system.chain_ids[0]
+
+    if n > 1:
+        if base_system.is_chain_break_after is not None:
+            topo_breaks = (base_system.chain_ids[1:] != base_system.chain_ids[:-1]) & (
+                ~base_system.is_chain_break_after[:-1]
+            )
+        else:
+            topo_breaks = base_system.chain_ids[1:] != base_system.chain_ids[:-1]
+
+        check_breaks = chain_break_cutoff > 0.0
+        ca_all = frame_sys.heavy_coordinates[:, _CA_SLOT, :]
+        dists = np.linalg.norm(ca_all[1:] - ca_all[:-1], axis=-1)
+        finite_pair: NDArray[np.bool_] = np.asarray(
+            np.isfinite(ca_all[1:]).all(axis=-1) & np.isfinite(ca_all[:-1]).all(axis=-1),
+            dtype=bool,
+        )
+
+        cur_cid = int(chain_ids[0])
+        for i in range(n - 1):
+            if bool(topo_breaks[i]):
+                cur_cid += 1
+                ter_after[i] = True
+            elif check_breaks and bool(finite_pair[i]) and float(dists[i]) > chain_break_cutoff:
+                cur_cid += 1
+                ter_after[i] = True
+                is_break_after[i] = True
+            chain_ids[i + 1] = cur_cid
+
+    ter_after[-1] = True
+    frame_sys.chain_ids = chain_ids
+    frame_sys.ter_after_residue = ter_after
+    frame_sys.is_chain_break_after = is_break_after
+    frame_sys.loc_types = determine_loc_types(chain_ids)
 
 
 def _update_frame_hetatms(
@@ -437,21 +612,37 @@ def _iter_with_mdtraj(
     start: int,
     stop: int | None,
     stride: int,
+    *,
+    chain_break_cutoff: float = 4.5,
 ) -> Iterator[tuple[int, System]]:
     if stop is not None and stop <= start:
         return
 
-    if hasattr(mdtraj, "iterload"):
-        chunk_iter = mdtraj.iterload(str(traj_path), top=str(top_path), chunk=100)
-    else:
-        chunk_iter = (mdtraj.load(str(traj_path), top=str(top_path)),)  # type: ignore[attr-defined]
+    try:
+        if hasattr(mdtraj, "iterload"):
+            chunk_iter = iter(mdtraj.iterload(str(traj_path), top=str(top_path), chunk=100))
+        else:
+            chunk_iter = iter((mdtraj.load(str(traj_path), top=str(top_path)),))  # type: ignore[attr-defined]
+    except InputFileError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise InputFileError(f"Failed to read trajectory '{traj_path}': {exc}") from exc
 
     global_idx = 0
     ca_atom_indices: list[int] | None = None
     hetatm_map: list[tuple[int, int]] = []
     het_traj_indices: list[int] = []
 
-    for chunk in chunk_iter:
+    while True:
+        try:
+            chunk = next(chunk_iter)
+        except StopIteration:
+            break
+        except InputFileError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InputFileError(f"Failed to read trajectory '{traj_path}': {exc}") from exc
+
         if ca_atom_indices is None:
             ca_atom_indices, hetatm_map = _match_trajectory_atoms(
                 chunk.topology.residues, base_system, is_mda=False
@@ -473,6 +664,7 @@ def _iter_with_mdtraj(
                 )
                 frame_sys.heavy_mask.fill(True)
                 frame_sys.hydrogen_mask.fill(True)
+                _recompute_frame_chain_breaks(frame_sys, base_system, chain_break_cutoff)
                 if het_traj_indices:
                     _update_frame_hetatms(frame_sys, hetatm_map, frame_xyz_ang)
                 if uc_vecs is not None:
@@ -495,14 +687,31 @@ def _iter_with_mdanalysis(
     start: int,
     stop: int | None,
     stride: int,
+    *,
+    chain_break_cutoff: float = 4.5,
 ) -> Iterator[tuple[int, System]]:
-    u = mda.Universe(str(top_path), str(traj_path))  # type: ignore[attr-defined]
-    ca_indices, hetatm_map = _match_trajectory_atoms(u.residues, base_system, is_mda=True)
-    ca_atoms = u.atoms[ca_indices]
-    het_local_map = [(rec_idx, pos) for pos, (rec_idx, _) in enumerate(hetatm_map)]
-    het_atoms = u.atoms[[atom_idx for _, atom_idx in hetatm_map]] if hetatm_map else None
+    try:
+        u = mda.Universe(str(top_path), str(traj_path))  # type: ignore[attr-defined]
+        ca_indices, hetatm_map = _match_trajectory_atoms(u.residues, base_system, is_mda=True)
+        ca_atoms = u.atoms[ca_indices]
+        het_local_map = [(rec_idx, pos) for pos, (rec_idx, _) in enumerate(hetatm_map)]
+        het_atoms = u.atoms[[atom_idx for _, atom_idx in hetatm_map]] if hetatm_map else None
+        traj_iter = iter(u.trajectory[start:stop:stride])
+    except InputFileError:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise InputFileError(f"Failed to read trajectory '{traj_path}': {exc}") from exc
 
-    for ts in u.trajectory[start:stop:stride]:
+    while True:
+        try:
+            ts = next(traj_iter)
+        except StopIteration:
+            break
+        except InputFileError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InputFileError(f"Failed to read trajectory '{traj_path}': {exc}") from exc
+
         frame_sys = base_system.clone()
         frame_sys.heavy_coordinates.fill(np.nan)
         frame_sys.hydrogen_coordinates.fill(np.nan)
@@ -511,6 +720,7 @@ def _iter_with_mdanalysis(
         )
         frame_sys.heavy_mask.fill(True)
         frame_sys.hydrogen_mask.fill(True)
+        _recompute_frame_chain_breaks(frame_sys, base_system, chain_break_cutoff)
         if het_atoms is not None:
             _update_frame_hetatms(
                 frame_sys, het_local_map, np.asarray(het_atoms.positions, dtype=np.float64)

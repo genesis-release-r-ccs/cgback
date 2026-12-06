@@ -9,7 +9,15 @@ from pathlib import Path
 
 import numpy as np
 
-from cgback import BackmapConfig, Backmapper, CustomModelConfig, load, load_models, write
+from cgback import (
+    BackmapConfig,
+    Backmapper,
+    CustomModelConfig,
+    load,
+    load_models,
+    write,
+    write_models,
+)
 from cgback.topology import RESIDUE_TYPE_ENCODER
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -27,6 +35,7 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
 def test_e2e_cli_models_determinism_keep_report_and_check_only(tmp_path: Path) -> None:
     out_a = tmp_path / "run_a.pdb"
     out_b = tmp_path / "run_b.pdb"
+    report_a = tmp_path / "report_a.json"
     res_a = _run_cli(
         str(DATA_DIR / "cg_2lcn.pdb"),
         "-o",
@@ -39,6 +48,7 @@ def test_e2e_cli_models_determinism_keep_report_and_check_only(tmp_path: Path) -
         "123",
         "-k",
         "--report",
+        str(report_a),
         "--max-edges",
         "2000",
     )
@@ -62,7 +72,8 @@ def test_e2e_cli_models_determinism_keep_report_and_check_only(tmp_path: Path) -
     assert (tmp_path / "run_a_#1-SAMPLING.pdb").is_file()
     assert (tmp_path / "run_a_#2-ADD-HYDROGEN.pdb").is_file()
 
-    rep = json.loads((tmp_path / "run_a.json").read_text(encoding="utf-8"))
+    assert report_a.is_file()
+    rep = json.loads(report_a.read_text(encoding="utf-8"))
     assert rep["model"] == "S"
     assert rep["quality"]["total_artifacts"] == 0
     assert rep["refinement_converged"] is True
@@ -210,3 +221,163 @@ def test_e2e_cli_custom_model_inherits_for_refinement(tmp_path: Path) -> None:
     assert sys_out.check_quality().is_clean
     assert bm._fix_model is None  # reused primary custom model directly!
     assert len(load_models(out_pdb)) == 1
+
+
+def test_bug01_r2_report_flag_and_re01_re02_re03_re04_re11_cli_validation(tmp_path: Path) -> None:
+    # BUG-01 / R2: `--report` requires explicit FILE (`--report a.pdb` or `a.pdb --report` fails rc=2 without touching a.pdb)
+    a_pdb = tmp_path / "a.pdb"
+    a_text = (DATA_DIR / "cg_partial.pdb").read_text(encoding="utf-8")
+    a_pdb.write_text(a_text, encoding="utf-8")
+
+    r_trap1 = _run_cli("--report", str(a_pdb), "-o", str(tmp_path / "out.pdb"), "-m", "S", "-d", "cpu")
+    r_trap2 = _run_cli(str(a_pdb), "--report", "-o", str(tmp_path / "out.pdb"), "-m", "S", "-d", "cpu")
+    assert r_trap1.returncode == 2 and r_trap2.returncode == 2
+    assert a_pdb.read_text(encoding="utf-8") == a_text
+
+    rep_json = tmp_path / "explicit_report.json"
+    r_ok_rep = _run_cli(str(a_pdb), "-o", str(tmp_path / "out_ok.pdb"), "-m", "S", "-d", "cpu", "--report", str(rep_json), "-q")
+    assert r_ok_rep.returncode == 0, r_ok_rep.stderr
+    assert a_pdb.read_text(encoding="utf-8") == a_text
+    assert rep_json.is_file() and json.loads(rep_json.read_text(encoding="utf-8"))["quality"]["is_clean"] is True
+
+    # `--report=""`, directory, missing parent fail upfront before printing wordmark
+    for bad_rep in ("", str(tmp_path), str(tmp_path / "no_such_dir" / "rep.json")):
+        r_bad = _run_cli(str(a_pdb), "-o", str(tmp_path / "out.pdb"), "--report", bad_rep, "--no-color")
+        assert r_bad.returncode == 1
+        assert "Backmapping" not in r_bad.stderr
+
+    # Literal `--report AUTO` writes `./AUTO` (resolved in cwd) without magic sentinel
+    auto_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cgback.backmapper_app",
+            str(a_pdb),
+            "--check-only",
+            "--report",
+            "AUTO",
+            "--no-color",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert auto_proc.returncode == 0, auto_proc.stderr
+    assert (tmp_path / "AUTO").is_file()
+    assert json.loads((tmp_path / "AUTO").read_text(encoding="utf-8"))["num_residues"] == 3
+
+    # RE-02: incompatible flag combinations fail cleanly
+    for bad_flags in (
+        ["--all-models", "--num-samples", "2"],
+        ["--temporal-coherence"],
+        ["--check-only", "--num-samples", "2"],
+        ["--check-only", "--temporal-coherence"],
+        ["--num-samples", "0"],
+        ["--warm-start-step", "0"],
+    ):
+        r_inc = _run_cli(str(a_pdb), "-o", str(tmp_path / "out.pdb"), *bad_flags, "--no-color")
+        assert r_inc.returncode == 1
+
+    # RE-03 & RE-11: upfront path & missing input failures do not print wordmark
+    r_miss = _run_cli(str(tmp_path / "missing.pdb"), "-o", str(tmp_path / "out.pdb"), "--no-color")
+    assert r_miss.returncode == 1 and "═══" not in r_miss.stderr
+    r_nodir = _run_cli(str(a_pdb), "-o", str(tmp_path / "no_dir" / "out.pdb"), "--no-color")
+    assert r_nodir.returncode == 1 and "═══" not in r_nodir.stderr
+
+    # RE-04: --check-only ignores irrelevant -e, -o bad.txt, -m C, -d bogus
+    r_chk_ign = _run_cli(
+        str(DATA_DIR / "aa_2lcn.pdb"),
+        "--check-only",
+        "-e",
+        "-o",
+        "bad.txt",
+        "-m",
+        "C",
+        "-d",
+        "bogus",
+        "--no-color",
+    )
+    assert r_chk_ign.returncode == 0, r_chk_ign.stderr
+
+    # RE-01: CLI displays clamped warm_start_step when --warm-start-step > -n
+    multi_pdb = tmp_path / "m2.pdb"
+    sys_cg_p = load(DATA_DIR / "cg_partial.pdb")
+    write_models([sys_cg_p, sys_cg_p.clone()], multi_pdb)
+    r_ws = _run_cli(
+        str(multi_pdb),
+        "-o",
+        str(tmp_path / "m2_out.pdb"),
+        "-m",
+        "S",
+        "-n",
+        "5",
+        "-d",
+        "cpu",
+        "--all-models",
+        "--temporal-coherence",
+        "--warm-start-step",
+        "99",
+        "--no-color",
+    )
+    assert r_ws.returncode == 0, r_ws.stderr
+    assert "SDEdit t=5" in r_ws.stderr and "SDEdit t=99" not in r_ws.stderr
+
+
+def test_bug06_bug07_bug16_re11_cli_check_only_strict_and_live_openmm_progress(tmp_path: Path) -> None:
+    import pytest
+
+    pytest.importorskip("openmm")
+
+    # BUG-06: --check-only --all-models --strict catches artifact in MODEL 2; --ignore-existing masks input
+    sys_clean = load(DATA_DIR / "aa_2lcn.pdb")
+    sys_bad = sys_clean.clone()
+    # Residue 1 is TRP (has CB at slot 5), residue 3 is SER (has CB at slot 5)
+    sys_bad.heavy_coordinates[1, 5] = sys_bad.heavy_coordinates[3, 5]
+    bad_m2 = tmp_path / "bad_m2.pdb"
+    write_models([sys_clean, sys_bad], bad_m2)
+    r_m2 = _run_cli(str(bad_m2), "--check-only", "--all-models", "--strict", "--no-color")
+    assert r_m2.returncode == 1
+
+    r_ign = _run_cli(str(DATA_DIR / "aa_2lcn.pdb"), "--check-only", "--ignore-existing", "--no-color")
+    assert r_ign.returncode == 0
+
+    # BUG-07 & RE-11: --strict with --skip-fix-structure fails; next_hint omits --model L when -m L or --skip-fix-structure
+    r_strict_off = _run_cli(
+        str(DATA_DIR / "aa_1a0s_with_penetration.pdb"),
+        "-o",
+        str(tmp_path / "strict_off.pdb"),
+        "-m",
+        "S",
+        "-d",
+        "cpu",
+        "--skip-sampling",
+        "--skip-add-hydrogen",
+        "--skip-fix-structure",
+        "--strict",
+        "--no-color",
+    )
+    assert r_strict_off.returncode == 1
+    assert "--model L" not in r_strict_off.stderr
+
+    # BUG-16: CLI -e -v passes OpenMM Iteration / RMS force lines to stderr
+    r_min_v = _run_cli(
+        str(DATA_DIR / "cg_partial.pdb"),
+        "-o",
+        str(tmp_path / "min_v.pdb"),
+        "-m",
+        "S",
+        "-d",
+        "cpu",
+        "-e",
+        "--energy-minimization-device",
+        "cpu",
+        "--energy-minimization-max-iterations",
+        "10",
+        "--energy-minimization-log-interval",
+        "5",
+        "-v",
+        "--no-color",
+    )
+    assert r_min_v.returncode == 0, r_min_v.stderr
+    assert "RMS force:" in r_min_v.stderr

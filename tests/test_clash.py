@@ -285,3 +285,118 @@ def test_incremental_find_and_update_clashes_with_nan_ca_residues():
     assert find_clashes(sys2) == [(0, 1)]
     assert find_clashes(sys2, residue_indexes=[1], ca_tree=None) == [(0, 1)]
     assert update_clashes(sys2, None, [], [1], ca_tree=None) == [(0, 1)]
+
+
+def test_bug18_covalent_cap_hetatm_exclusions():
+    """ACE/NME 1-2 & 1-3 pairs are excluded from HETATM clashes while distant overlaps still clash."""
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    o_slot = BACKBONE_ATOM_TYPE_ENCODER["O"]
+    cb = HEAVY_ATOM_TYPE_ENCODER["ALA"]["CB"]
+
+    s = _empty_system(2)
+    s.loc_types[:] = [LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["CTER"]]
+    s.chain_names = np.array(["A", "A"], dtype=object)
+    s.heavy_coordinates[0, n_slot] = [0.0, 0.0, 0.0]
+    s.heavy_coordinates[0, ca] = [1.45, 0.0, 0.0]
+    s.heavy_coordinates[0, c_slot] = [2.0, 1.4, 0.0]
+    s.heavy_coordinates[1, n_slot] = [3.3, 1.4, 0.0]
+    s.heavy_coordinates[1, ca] = [4.0, 2.5, 0.0]
+    s.heavy_coordinates[1, c_slot] = [5.4, 2.5, 0.0]
+    s.heavy_coordinates[1, o_slot] = [6.0, 1.4, 0.0]
+
+    # ACE.C at 1.33 A from N[0] (1-2 bond) and 1.33 A NME.N from C[1] (1-2 bond)
+    ace_c = np.array([-1.33, 0.0, 0.0], dtype=np.float32)
+    nme_n = np.array([6.73, 2.5, 0.0], dtype=np.float32)
+    s.hetatm_records = [
+        HetatmRecord("C", " ", "ACE", "A", 0, " ", float(ace_c[0]), float(ace_c[1]), float(ace_c[2]), record_type="ATOM", before_residue_idx=0),
+        HetatmRecord("N", " ", "NME", "A", 3, " ", float(nme_n[0]), float(nme_n[1]), float(nme_n[2]), record_type="ATOM", before_residue_idx=2),
+    ]
+    s.hetatm_coordinates = np.asarray([ace_c, nme_n], dtype=np.float32)
+
+    assert find_hetatm_clash(s, 0) is None
+    assert find_hetatm_clash(s, 1) is None
+    assert find_hetatm_clashes(s) == []
+    assert find_unfixable_ca_clashes(s, check_hetatm=True) == set()
+
+    # Non-bonded CB[0] overlapping ACE.C (0.5 A) MUST still be detected
+    s.heavy_coordinates[0, cb] = [-1.0, 0.0, 0.0]
+    assert find_hetatm_clash(s, 0) == (0, -1)
+    assert find_hetatm_clashes(s) == [0]
+
+
+def test_bug21_unfixable_ca_hetatm_only_suppresses_that_hetatm_and_bug44_far_sidechain_clash():
+    from cgback.clash import find_unfixable_ca_hetatm_pairs
+
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    cb = HEAVY_ATOM_TYPE_ENCODER["ALA"]["CB"]
+
+    # BUG-21: HETATM[0] overlaps CA[0] (unfixable), HETATM[1] clashes with CB[0] (fixable)
+    s = _empty_system(1)
+    s.heavy_coordinates[0, ca] = [0.0, 0.0, 0.0]
+    s.heavy_coordinates[0, cb] = [5.0, 0.0, 0.0]
+    s.hetatm_records = [
+        HetatmRecord("ZN", " ", "ZN", "Z", 1, " ", 0.2, 0.0, 0.0),
+        HetatmRecord("MG", " ", "MG", "Z", 2, " ", 5.4, 0.0, 0.0),
+    ]
+    s.hetatm_coordinates = np.array([[0.2, 0.0, 0.0], [5.4, 0.0, 0.0]], dtype=np.float32)
+
+    unfix_pairs = find_unfixable_ca_hetatm_pairs(s)
+    assert unfix_pairs == {(0, 0)}
+    # Excluding ONLY (0, 0) still detects the fixable clash with HETATM[1]
+    assert find_hetatm_clash(s, 0, excluded_hetatm_pairs=unfix_pairs) == (0, -1)
+    assert find_hetatm_clashes(s, excluded_hetatm_pairs=unfix_pairs) == [0]
+    assert find_clashes(s, check_hetatm=True, excluded_hetatm_pairs=unfix_pairs) == [(0, -1)]
+
+    # Moving CB[0] away clears the fixable clash while HETATM[0] remains excluded
+    s.heavy_coordinates[0, cb] = [0.0, 1.5, 0.0]
+    assert find_clashes(s, check_hetatm=True, excluded_hetatm_pairs=unfix_pairs) == []
+
+    # BUG-44: Exploded sidechain > 20 A CA-CA distance caught by incremental update_clashes
+    s_far = _empty_system(2)
+    s_far.chain_ids[:] = [0, 1]
+    s_far.heavy_coordinates[:, ca] = [[0.0, 0.0, 0.0], [25.0, 0.0, 0.0]]
+    s_far.heavy_coordinates[0, cb] = [12.5, 0.0, 0.0]
+    s_far.heavy_coordinates[1, cb] = [13.0, 0.0, 0.0]  # 0.5 A apart despite CA-CA = 25 A
+    t_far = cKDTree(s_far.heavy_coordinates[:, ca])
+    assert find_clashes(s_far, ca_tree=t_far) == [(0, 1)]
+    assert find_clashes(s_far, residue_indexes=[1], ca_tree=t_far) == [(0, 1)]
+    assert update_clashes(s_far, None, [], [1], ca_tree=t_far) == [(0, 1)]
+
+
+def test_bug18_cap_exclusions_with_preceding_hydrogen_hetatms():
+    """Cap 1-2/1-3 clash exclusions must still align when hydrogen records precede ACE.C/NME.N."""
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    o_slot = BACKBONE_ATOM_TYPE_ENCODER["O"]
+
+    s = _empty_system(2)
+    s.loc_types[:] = [LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["CTER"]]
+    s.chain_names = np.array(["A", "A"], dtype=object)
+    s.heavy_coordinates[0, n_slot] = [0.0, 0.0, 0.0]
+    s.heavy_coordinates[0, ca] = [1.45, 0.0, 0.0]
+    s.heavy_coordinates[0, c_slot] = [2.0, 1.4, 0.0]
+    s.heavy_coordinates[1, n_slot] = [3.3, 1.4, 0.0]
+    s.heavy_coordinates[1, ca] = [4.0, 2.5, 0.0]
+    s.heavy_coordinates[1, c_slot] = [5.4, 2.5, 0.0]
+    s.heavy_coordinates[1, o_slot] = [6.0, 1.4, 0.0]
+
+    ace_ch3 = np.array([-2.0, 1.2, 0.0], dtype=np.float32)
+    ace_c = np.array([-1.33, 0.0, 0.0], dtype=np.float32)
+    nme_n = np.array([6.73, 2.5, 0.0], dtype=np.float32)
+    # Standard all-atom ACE/NME includes hydrogens in hetatm_records, omitted from hetatm_coordinates
+    s.hetatm_records = [
+        HetatmRecord("HH31", " ", "ACE", "A", 0, " ", -2.5, 2.0, 0.0, element="H", record_type="ATOM", before_residue_idx=0),
+        HetatmRecord("CH3", " ", "ACE", "A", 0, " ", float(ace_ch3[0]), float(ace_ch3[1]), float(ace_ch3[2]), element="C", record_type="ATOM", before_residue_idx=0),
+        HetatmRecord("HH32", " ", "ACE", "A", 0, " ", -2.5, 0.4, 0.0, element="H", record_type="ATOM", before_residue_idx=0),
+        HetatmRecord("C", " ", "ACE", "A", 0, " ", float(ace_c[0]), float(ace_c[1]), float(ace_c[2]), element="C", record_type="ATOM", before_residue_idx=0),
+        HetatmRecord("N", " ", "NME", "A", 3, " ", float(nme_n[0]), float(nme_n[1]), float(nme_n[2]), element="N", record_type="ATOM", before_residue_idx=2),
+    ]
+    s.hetatm_coordinates = np.asarray([ace_ch3, ace_c, nme_n], dtype=np.float32)
+
+    assert find_hetatm_clash(s, 0) is None
+    assert find_hetatm_clash(s, 1) is None
+    assert find_hetatm_clashes(s) == []
+    assert find_unfixable_ca_clashes(s, check_hetatm=True) == set()

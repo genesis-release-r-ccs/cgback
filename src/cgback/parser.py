@@ -8,7 +8,10 @@ import gzip
 import io
 import itertools
 import logging
+import math
+import re
 import string
+import zlib
 from collections.abc import Iterable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from logging import Logger
@@ -18,7 +21,7 @@ from typing import TextIO
 import numpy as np
 from numpy.typing import NDArray
 
-from cgback.exceptions import InputFileError
+from cgback.exceptions import InputFileError, OutputFormatError
 from cgback.system import HetatmRecord, System
 from cgback.topology import (
     ALTERNATIVE_HEAVY_ATOM_NAME,
@@ -42,10 +45,13 @@ from cgback.topology import (
     RESIDUE_TYPE_321,
     RESIDUE_TYPE_DECODER,
     RESIDUE_TYPE_ENCODER,
+    TerminalCaps,
     box_vectors_to_cell_params,
     cell_params_to_box_vectors,
     detect_disulfide_bonds_from_arrays,
+    detect_terminal_caps,
     format_cryst1_from_cell,
+    is_hydrogen_hetatm_name,
     normalize_hydrogen_atom_name,
     parse_cryst1_box,
     parse_cryst1_params,
@@ -94,6 +100,7 @@ _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
 _NON_HYDROGEN_H_ELEMENTS = frozenset({"HG", "HE", "HF", "HO", "HS"})
 _BASE36_UPPER = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _BASE36_LOWER = "0123456789abcdefghijklmnopqrstuvwxyz"
+_CIF_ESD_RE = re.compile(r"\(\d+\)$")
 
 
 @dataclasses.dataclass
@@ -145,7 +152,7 @@ def make_intermediate_path(output_path: str | Path, suffix: str) -> Path:
 
 
 def _parse_pdb_int(raw: str, default: int = 0) -> int:
-    """Parse decimal, hexadecimal, or Hybrid-36 PDB serial / residue number strings."""
+    """Parse decimal or Hybrid-36 PDB serial / residue number strings."""
     s = raw.strip()
     if not s:
         return default
@@ -190,10 +197,7 @@ def _parse_pdb_int(raw: str, default: int = 0) -> int:
                     raise ValueError(f"Invalid atom serial: {raw!r}")
                 val = val * 36 + idx
             return val - 10 * (36**4) + 100000 + 26 * (36**4)
-    try:
-        return int(s, 16)
-    except ValueError as exc:
-        raise ValueError(f"Invalid integer field: {raw!r}") from exc
+    raise ValueError(f"Invalid integer field: {raw!r}")
 
 
 def determine_loc_types(chain_ids: NDArray[np.uint32]) -> NDArray[np.uint8]:
@@ -245,12 +249,14 @@ def determine_hydrogen_mask(
     heavy_coordinates: NDArray[np.float32] | None = None,
     disulfide_residues: AbstractSet[int] | None = None,
     protonation_states: NDArray[np.object_] | None = None,
+    terminal_caps: TerminalCaps | None = None,
 ) -> NDArray[np.bool_]:
     """Determine which residues are missing required hydrogens.
 
-    Accounts for N-terminal hydrogens, proline's missing amide H, histidine
-    ``HID``/``HIE``/``HIP`` protonation states, carboxylic ``ASH``/``GLH``
-    protons, neutral ``LYN``, and ``CYX``/``CYM`` cysteines without ``HG``.
+    Accounts for N-terminal hydrogens, covalent ``ACE`` N-terminal caps,
+    proline's missing amide H, histidine ``HID``/``HIE``/``HIP`` protonation
+    states, carboxylic ``ASH``/``GLH`` protons, neutral ``LYN``, and
+    ``CYX``/``CYM`` cysteines without ``HG``.
     """
     num_residues = len(residue_types)
     if num_residues == 0:
@@ -259,11 +265,17 @@ def determine_hydrogen_mask(
     if disulfide_residues is None and heavy_coordinates is not None:
         disulfide_set: AbstractSet[int] = {
             idx
-            for pair in detect_disulfide_bonds_from_arrays(residue_types, heavy_coordinates)
+            for pair in detect_disulfide_bonds_from_arrays(
+                residue_types,
+                heavy_coordinates,
+                protonation_states=protonation_states,
+            )
             for idx in pair
         }
     else:
         disulfide_set = disulfide_residues if disulfide_residues is not None else frozenset()
+
+    ace_c_idx = terminal_caps.ace_c_idx if terminal_caps is not None else {}
 
     hydrogen_mask = np.zeros(num_residues, dtype=bool)
     nter_flag = LOC_TYPE_ENCODER["NTER"]
@@ -273,6 +285,7 @@ def determine_hydrogen_mask(
         residue_name = RESIDUE_TYPE_DECODER[res_type]
         coords = hydrogen_coordinates[residue]
         is_nter = (int(loc_types[residue]) & nter_flag) == nter_flag
+        is_ace_capped = is_nter and residue in ace_c_idx
         prot = (
             str(protonation_states[residue] or "").strip().upper()
             if protonation_states is not None
@@ -280,7 +293,7 @@ def determine_hydrogen_mask(
         )
 
         if residue_name == "HIS":
-            if is_nter:
+            if is_nter and not is_ace_capped:
                 missing_core = (
                     not np.isfinite(coords[0:3]).all()
                     or not np.isfinite(coords[4:7]).all()
@@ -303,13 +316,23 @@ def determine_hydrogen_mask(
                 )
             hydrogen_mask[residue] = missing_core or missing_ring_nh
         elif residue_name == "PRO":
-            start = 0 if is_nter else 2
+            start = 0 if (is_nter and not is_ace_capped) else 2
             hydrogen_mask[residue] = not np.isfinite(coords[start:num_atoms]).all()
+        elif residue_name == "LYS" and prot == "LYN":
+            if is_nter and not is_ace_capped:
+                missing_base = (
+                    not np.isfinite(coords[0:3]).all()
+                    or not np.isfinite(coords[4:13]).all()
+                )
+            else:
+                missing_base = not np.isfinite(coords[3:13]).all()
+            has_hz = bool(
+                np.isfinite(coords[13:15]).all() or np.isfinite(coords[14:16]).all()
+            )
+            hydrogen_mask[residue] = missing_base or not has_hz
         else:
             if residue_name == "CYS" and (residue in disulfide_set or prot in ("CYX", "CYM")):
                 end = 7
-            elif residue_name == "LYS" and prot == "LYN":
-                end = 15
             elif residue_name == "ASP":
                 end = 8 if (prot == "ASH" or np.isfinite(coords[7]).all()) else 7
             elif residue_name == "GLU":
@@ -317,7 +340,7 @@ def determine_hydrogen_mask(
             else:
                 end = num_atoms
 
-            if is_nter:
+            if is_nter and not is_ace_capped:
                 hydrogen_mask[residue] = (
                     not np.isfinite(coords[0:3]).all() or not np.isfinite(coords[4:end]).all()
                 )
@@ -335,26 +358,24 @@ def _altloc_rank(alt_loc: str) -> tuple[int, str]:
     return (2, alt_loc)
 
 
-def _is_hydrogen_atom(atom_name: str, element: str = "") -> bool:
+def _is_hydrogen_atom(atom_name: str, element: str = "", *, is_polymer: bool = False) -> bool:
     elem = element.strip().upper()
-    if elem:
+    if elem and elem not in (".", "?"):
         return elem in ("H", "D")
     stripped = atom_name.strip().upper()
     if not stripped:
         return False
     if stripped[0].isdigit() and len(stripped) >= 2:
         stripped = stripped[1:]
-    if stripped in _NON_HYDROGEN_H_ELEMENTS:
+    if not is_polymer and stripped in _NON_HYDROGEN_H_ELEMENTS:
         return False
-    return stripped.startswith("H") or (stripped.startswith("D") and len(stripped) <= 4 and stripped not in {"DY", "DB", "DS"})
+    return stripped.startswith("H") or (
+        stripped.startswith("D") and len(stripped) <= 4 and stripped not in {"DY", "DB", "DS"}
+    )
 
 
-def _is_hydrogen_hetatm(atom_name: str, element: str) -> bool:
-    elem = element.strip().upper()
-    if elem:
-        return elem in ("H", "D")
-    stripped = atom_name.strip().lstrip("0123456789").upper()
-    return stripped.startswith("H") and stripped not in _NON_HYDROGEN_H_ELEMENTS
+def _is_hydrogen_hetatm(atom_name: str, element: str = "") -> bool:
+    return is_hydrogen_hetatm_name(atom_name, element)
 
 
 def _insert_atom(
@@ -375,10 +396,10 @@ def _insert_atom(
 
     # Check if this atom is hydrogen (including digit-prefixed PDB v2.3 & deuterium)
     is_h = False
-    if _is_hydrogen_atom(atom_name, element):
+    if _is_hydrogen_atom(atom_name, element, is_polymer=True):
         # Ensure we don't misclassify heavy atoms starting with D (none in standard AA, all C/N/O/S)
         norm_h = normalize_hydrogen_atom_name(res_name, atom_name)
-        if norm_h in HYDROGEN_ATOM_TYPE_ENCODER[res_name] or atom_name.lstrip("0123456789").startswith("H"):
+        if norm_h in HYDROGEN_ATOM_TYPE_ENCODER[res_name] or atom_name.lstrip("0123456789").upper().startswith("H"):
             is_h = True
 
     if is_h:
@@ -418,11 +439,23 @@ def _insert_atom(
 
 def _record_hetatm(
     hetatm_records: list[HetatmRecord],
-    hetatm_by_key: dict[tuple[str, str, str, int, str, str], tuple[tuple[int, str], int]],
+    hetatm_by_key: dict[tuple[int, str, str, str, str, int, str, str], tuple[tuple[int, str], int]],
     rec: HetatmRecord,
+    *,
+    chain_group_id: int = 0,
+    sub_group: str = "",
 ) -> int:
     rank = _altloc_rank(rec.alt_loc)
-    key = (rec.record_type, rec.res_name, rec.chain_name, rec.res_num, rec.ins_code, rec.atom_name)
+    key = (
+        chain_group_id,
+        sub_group,
+        rec.record_type,
+        rec.res_name,
+        rec.chain_name,
+        rec.res_num,
+        rec.ins_code,
+        rec.atom_name,
+    )
     existing = hetatm_by_key.get(key)
     if existing is not None:
         prev_rank, existing_idx = existing
@@ -546,13 +579,7 @@ def _assemble_system(
 
         loc_types = determine_loc_types(chain_ids)
         heavy_mask = determine_heavy_mask(residue_types, loc_types, heavy_coordinates)
-        hydrogen_mask = determine_hydrogen_mask(
-            residue_types,
-            loc_types,
-            hydrogen_coordinates,
-            heavy_coordinates=heavy_coordinates,
-            protonation_states=protonation_states,
-        )
+        hydrogen_mask = np.zeros(num_residues, dtype=bool)
 
     hetatm_coords_list = [
         [rec.x, rec.y, rec.z]
@@ -567,7 +594,20 @@ def _assemble_system(
         np.asarray(hetatm_coords_list, dtype=np.float32) if hetatm_coords_list else None
     )
 
-    return System(
+    max_abs = 0.0
+    if num_residues > 0:
+        for arr in (heavy_coordinates, hydrogen_coordinates):
+            fin = np.isfinite(arr)
+            if np.any(fin):
+                max_abs = max(max_abs, float(np.max(np.abs(arr[fin]))))
+    if hetatm_coords_out is not None and len(hetatm_coords_out) > 0:
+        max_abs = max(max_abs, float(np.max(np.abs(hetatm_coords_out))))
+    if max_abs >= 1e5:
+        log.warning(
+            f"Large coordinate magnitude ({max_abs:.1f} Å >= 1e5 Å) may experience float32 precision loss."
+        )
+
+    system = System(
         chain_ids=chain_ids,
         residue_types=residue_types,
         loc_types=loc_types,
@@ -589,6 +629,17 @@ def _assemble_system(
         heavy_occupancies=heavy_occupancies,
         is_chain_break_after=is_chain_break_after,
     )
+    if num_residues > 0:
+        caps = detect_terminal_caps(system)
+        system.hydrogen_mask = determine_hydrogen_mask(
+            residue_types,
+            loc_types,
+            hydrogen_coordinates,
+            heavy_coordinates=heavy_coordinates,
+            protonation_states=protonation_states,
+            terminal_caps=caps,
+        )
+    return system
 
 
 def _new_parsed_residue(
@@ -632,39 +683,45 @@ def systems_from_pdb_path(
     """Parse one or all MODEL blocks from a PDB (or .pdb.gz) file."""
     log = logger if logger is not None else _LOGGER
     path = Path(pdb_path)
-    cryst1: str | None = None
+    global_cryst1: str | None = None
+    model_cryst1: str | None = None
 
-    models_data: list[tuple[list[_ParsedResidue], list[HetatmRecord]]] = []
+    models_data: list[tuple[list[_ParsedResidue], list[HetatmRecord], str | None]] = []
     residues: list[_ParsedResidue] = []
     hetatm_records: list[HetatmRecord] = []
-    hetatm_by_key: dict[tuple[str, str, str, int, str, str], tuple[tuple[int, str], int]] = {}
+    hetatm_by_key: dict[tuple[int, str, str, str, str, int, str, str], tuple[tuple[int, str], int]] = {}
     passthrough_atom_resnames: set[str] = set()
 
     seen_model = False
     in_model = True
+    in_explicit_model = False
     total_models = 0
 
     force_new_chain = False
     current_chain_key: str | None = None
     current_res_key: tuple[str, int, str] | None = None
     chain_counter: int = -1
+    hetatm_chain_group: int = 0
     last_record_kind: str | None = None
     pending_ter_for_passthrough = False
     last_passthrough_atom_idx: int | None = None
 
-    def _flush_model() -> None:
-        nonlocal residues, hetatm_records, hetatm_by_key
+    def _flush_model(*, force: bool = False) -> None:
+        nonlocal residues, hetatm_records, hetatm_by_key, model_cryst1
         nonlocal force_new_chain, current_chain_key, current_res_key, chain_counter
-        nonlocal last_record_kind, pending_ter_for_passthrough, last_passthrough_atom_idx
-        if residues or hetatm_records:
-            models_data.append((residues, hetatm_records))
+        nonlocal hetatm_chain_group, last_record_kind, pending_ter_for_passthrough, last_passthrough_atom_idx
+        eff_cryst1 = model_cryst1 if model_cryst1 is not None else global_cryst1
+        if force or residues or hetatm_records:
+            models_data.append((residues, hetatm_records, eff_cryst1))
         residues = []
         hetatm_records = []
         hetatm_by_key = {}
+        model_cryst1 = None
         force_new_chain = False
         current_chain_key = None
         current_res_key = None
         chain_counter = -1
+        hetatm_chain_group = 0
         last_record_kind = None
         pending_ter_for_passthrough = False
         last_passthrough_atom_idx = None
@@ -672,29 +729,62 @@ def systems_from_pdb_path(
     try:
         with _open_read(path) as f:
             for line_num, line in enumerate(f, start=1):
-                if line.startswith("CRYST1"):
-                    if cryst1 is None:
-                        cryst1 = line.rstrip("\r\n")
-                    continue
                 if line.startswith("MODEL"):
-                    total_models += 1
                     if not seen_model:
-                        seen_model = True
-                        in_model = True
-                    elif all_models:
-                        _flush_model()
-                        in_model = True
+                        if residues or hetatm_records:
+                            # Pre-MODEL coordinates belong to a distinct initial model
+                            total_models += 1
+                            _flush_model(force=True)
+                            seen_model = True
+                            total_models += 1
+                            if all_models:
+                                in_model = True
+                                in_explicit_model = True
+                            else:
+                                in_model = False
+                                in_explicit_model = False
+                        else:
+                            total_models += 1
+                            seen_model = True
+                            in_model = True
+                            in_explicit_model = True
                     else:
-                        in_model = False
+                        total_models += 1
+                        if all_models:
+                            if in_explicit_model or residues or hetatm_records:
+                                _flush_model(force=in_explicit_model)
+                            in_model = True
+                            in_explicit_model = True
+                        else:
+                            in_model = False
+                            in_explicit_model = False
                     continue
                 if line.startswith("ENDMDL"):
                     if seen_model and in_model:
                         if all_models:
-                            _flush_model()
+                            _flush_model(force=in_explicit_model)
                         in_model = False
+                        in_explicit_model = False
+                    elif not seen_model and (residues or hetatm_records):
+                        total_models += 1
+                        _flush_model(force=True)
+                        seen_model = True
+                        in_model = False
+                        in_explicit_model = False
                     continue
+                if line[:6].strip() == "END":
+                    break
 
                 if seen_model and not in_model:
+                    continue
+
+                if line.startswith("CRYST1"):
+                    cryst_line = line.rstrip("\r\n")
+                    if not seen_model:
+                        if global_cryst1 is None:
+                            global_cryst1 = cryst_line
+                    elif model_cryst1 is None:
+                        model_cryst1 = cryst_line
                     continue
 
                 if line.startswith("TER"):
@@ -706,6 +796,7 @@ def systems_from_pdb_path(
                     current_res_key = None
                     pending_ter_for_passthrough = True
                     last_record_kind = None
+                    hetatm_chain_group += 1
                     continue
 
                 is_atom = line.startswith("ATOM  ")
@@ -728,6 +819,10 @@ def systems_from_pdb_path(
                     raise InputFileError(
                         f"Malformed coordinates in '{path}' at line {line_num}."
                     ) from exc
+                if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                    raise InputFileError(
+                        f"Non-finite coordinates in '{path}' at line {line_num}."
+                    )
 
                 occ_str = padded[54:60].strip()
                 bfac_str = padded[60:66].strip()
@@ -739,11 +834,26 @@ def systems_from_pdb_path(
                     b_factor = float(bfac_str) if bfac_str else 0.0
                 except ValueError:
                     b_factor = 0.0
+                if not (math.isfinite(occupancy) and math.isfinite(b_factor)):
+                    raise InputFileError(
+                        f"Non-finite occupancy or B-factor in '{path}' at line {line_num}."
+                    )
                 element = padded[76:78].strip()
                 charge = padded[78:80].strip()
 
                 # Polymer selenomethionine: treat HETATM MSE as polymer if it has backbone atom or continues a chain
-                is_poly_mse = is_hetatm and raw_res_name == "MSE"
+                is_poly_mse = (
+                    is_hetatm
+                    and raw_res_name == "MSE"
+                    and (
+                        atom_name in ("N", "CA", "C", "O")
+                        or (
+                            not force_new_chain
+                            and current_chain_key == raw_chain
+                            and last_record_kind == "POLY"
+                        )
+                    )
+                )
                 res_name = ALTERNATIVE_RESIDUE_NAME.get(raw_res_name, raw_res_name)
                 res_type = RESIDUE_TYPE_ENCODER.get(res_name)
 
@@ -767,6 +877,8 @@ def systems_from_pdb_path(
                     new_residue = new_chain or (res_key != current_res_key)
 
                     if new_chain:
+                        if current_chain_key is not None and not force_new_chain:
+                            hetatm_chain_group += 1
                         if residues and not residues[-1].ter_after:
                             residues[-1].ter_after = True
                         chain_counter += 1
@@ -810,6 +922,8 @@ def systems_from_pdb_path(
                                 )
                             else:
                                 continue
+                        elif alt_rank < curr_res.res_alt_rank:
+                            curr_res.res_alt_rank = alt_rank
 
                     res_idx = len(residues) - 1
                     _insert_atom(
@@ -841,6 +955,13 @@ def systems_from_pdb_path(
                         ):
                             hetatm_records[last_passthrough_atom_idx].ter_after = True
                             rec_ter_before = True
+                            hetatm_chain_group += 1
+                        elif (
+                            last_record_kind == "POLY"
+                            and bool(residues)
+                            and raw_chain != residues[-1].raw_chain
+                        ):
+                            hetatm_chain_group += 1
                         pending_ter_for_passthrough = False
                     else:
                         rec_before_idx = None
@@ -871,17 +992,18 @@ def systems_from_pdb_path(
                             ter_before=rec_ter_before,
                             ter_after=False,
                         ),
+                        chain_group_id=hetatm_chain_group,
                     )
                     if is_atom:
                         last_record_kind = "PASSTHROUGH_ATOM"
                         last_passthrough_atom_idx = saved_idx
     except FileNotFoundError:
         raise
-    except OSError as exc:
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError) as exc:
         raise InputFileError(f"Failed to read '{path}': {exc}") from exc
 
-    if residues or hetatm_records:
-        _flush_model()
+    if residues or hetatm_records or (all_models and in_explicit_model):
+        _flush_model(force=all_models and in_explicit_model)
 
     if passthrough_atom_resnames:
         names_str = ", ".join(sorted(passthrough_atom_resnames))
@@ -896,20 +1018,20 @@ def systems_from_pdb_path(
     if not models_data:
         return [
             _assemble_system(
-                [], cryst1, None, [], chain_break_cutoff=chain_break_cutoff, log=log
+                [], global_cryst1, None, [], chain_break_cutoff=chain_break_cutoff, log=log
             )
         ]
 
     return [
         _assemble_system(
             res_list,
-            cryst1,
+            frame_cryst1,
             None,
             het_list,
             chain_break_cutoff=chain_break_cutoff,
             log=log,
         )
-        for res_list, het_list in models_data
+        for res_list, het_list, frame_cryst1 in models_data
     ]
 
 
@@ -960,16 +1082,44 @@ def _tokenize_cif_row(line: str) -> list[str]:
     return tokens
 
 
+def _can_cif_quote(value: str, quote: str) -> bool:
+    if "\n" in value or "\r" in value:
+        return False
+    n = len(value)
+    for i, ch in enumerate(value):
+        if ch == quote and (i + 1 == n or value[i + 1].isspace()):
+            return False
+    return True
+
+
 def _format_cif_field(value: str) -> str:
     if not value:
         return "."
-    if any(ch.isspace() for ch in value) or "'" in value or '"' in value:
-        if '"' not in value:
-            return f'"{value}"'
-        if "'" not in value:
-            return f"'{value}'"
-        return '"' + value.replace('"', "") + '"'
-    return value
+    low = value.lower()
+    needs_quote = (
+        value in (".", "?")
+        or value[0] in ("_", "#", "$", "[", "]", ";")
+        or low in ("loop_", "stop_", "global_")
+        or low.startswith(("data_", "save_"))
+        or any(ch.isspace() or ch in ("'", '"') for ch in value)
+    )
+    if not needs_quote:
+        return value
+    if _can_cif_quote(value, '"'):
+        return f'"{value}"'
+    if _can_cif_quote(value, "'"):
+        return f"'{value}'"
+    if not any(line.startswith(";") for line in value.splitlines()):
+        return f"\n;{value}\n;\n"
+    return '"' + value.replace('"', "'") + '"'
+
+
+def _parse_cif_float(raw: str) -> float:
+    s = raw.strip()
+    if not s:
+        raise ValueError("empty float string")
+    s = _CIF_ESD_RE.sub("", s)
+    return float(s)
 
 
 def _iter_cif_tokens(lines: Iterable[str]) -> Iterator[tuple[str, bool]]:
@@ -1031,94 +1181,112 @@ def systems_from_cif_path(
     log = logger if logger is not None else _LOGGER
     path = Path(cif_path)
 
-    cell_vals: dict[str, str] = {}
-    space_group = "P 1"
-    z_value = 1
+    block_cell_vals: dict[int, dict[str, str]] = {0: {}}
+    block_space_group: dict[int, str] = {0: "P 1"}
+    block_z_value: dict[int, int] = {0: 1}
+    block_idx = 0
+    seen_data_block = False
 
-    model_order: list[str] = []
-    model_residues: dict[str, list[_ParsedResidue]] = {}
-    model_hetatms: dict[str, list[HetatmRecord]] = {}
-    model_het_keys: dict[str, dict[tuple[str, str, str, int, str, str], tuple[tuple[int, str], int]]] = {}
-    model_state: dict[str, list] = {}
+    model_order: list[tuple[int, str]] = []
+    model_residues: dict[tuple[int, str], list[_ParsedResidue]] = {}
+    model_hetatms: dict[tuple[int, str], list[HetatmRecord]] = {}
+    model_het_keys: dict[
+        tuple[int, str],
+        dict[tuple[int, str, str, str, str, int, str, str], tuple[tuple[int, str], int]],
+    ] = {}
+    model_state: dict[tuple[int, str], list] = {}
     passthrough_atom_resnames: set[str] = set()
 
-    first_model: str | None = None
-    extra_models_seen: set[str] = set()
+    first_model: tuple[int, str] | None = None
+    extra_models_seen: set[tuple[int, str]] = set()
 
-    def _get_model_buckets(model_num: str):
-        if model_num not in model_residues:
-            model_order.append(model_num)
-            model_residues[model_num] = []
-            model_hetatms[model_num] = []
-            model_het_keys[model_num] = {}
-            # [current_chain_key, current_res_key, chain_counter, last_kind, last_pt_chain, last_pt_idx]
-            model_state[model_num] = [None, None, -1, None, None, None]
+    def _get_model_buckets(model_key: tuple[int, str]):
+        if model_key not in model_residues:
+            model_order.append(model_key)
+            model_residues[model_key] = []
+            model_hetatms[model_key] = []
+            model_het_keys[model_key] = {}
+            # [current_chain_key, current_res_key, chain_counter, last_kind, last_pt_chain, last_pt_idx, het_chain_group]
+            model_state[model_key] = [None, None, -1, None, None, None, 0]
         return (
-            model_residues[model_num],
-            model_hetatms[model_num],
-            model_het_keys[model_num],
-            model_state[model_num],
+            model_residues[model_key],
+            model_hetatms[model_key],
+            model_het_keys[model_key],
+            model_state[model_key],
         )
 
-    def _process_atom_row(values: list[str], col_idx: dict[str, int]) -> None:
+    def _process_atom_row(
+        values: list[str],
+        quoted_flags: list[bool],
+        col_idx: dict[str, int],
+        cur_block: int,
+    ) -> None:
         nonlocal first_model
 
-        def _get(col: str, default: str = "") -> str:
+        def _get(col: str, default: str = "", *, strip: bool = True) -> str:
             c = col_idx.get(col)
             if c is None:
                 return default
             val = values[c]
-            if val in (".", "?"):
+            if not quoted_flags[c] and val in (".", "?"):
                 return default
-            return val
+            return val.strip() if strip else val
 
-        group_pdb = _get("_atom_site.group_PDB", "ATOM")
+        group_pdb = _get("_atom_site.group_pdb", "ATOM").upper()
         if group_pdb not in ("ATOM", "HETATM"):
             return
 
-        model_num = _get("_atom_site.pdbx_PDB_model_num", "1")
+        model_num = _get("_atom_site.pdbx_pdb_model_num", "1") or "1"
+        model_key = (cur_block, model_num)
         if first_model is None:
-            first_model = model_num
-        elif not all_models and model_num != first_model:
-            extra_models_seen.add(model_num)
+            first_model = model_key
+        elif not all_models and model_key != first_model:
+            extra_models_seen.add(model_key)
             return
 
-        residues, hetatm_records, hetatm_by_key, state = _get_model_buckets(model_num)
+        residues, hetatm_records, hetatm_by_key, state = _get_model_buckets(model_key)
 
         atom_name = _get("_atom_site.auth_atom_id") or _get("_atom_site.label_atom_id")
         raw_res_name = _get("_atom_site.auth_comp_id") or _get("_atom_site.label_comp_id")
-        auth_chain = _get("_atom_site.auth_asym_id")
+        raw_auth_chain = _get("_atom_site.auth_asym_id", strip=False)
+        auth_chain = raw_auth_chain.strip() if raw_auth_chain.strip() else raw_auth_chain
         label_chain = _get("_atom_site.label_asym_id")
         raw_chain = auth_chain or label_chain or " "
         chain_split_key = (label_chain or raw_chain, raw_chain)
         seq_str = _get("_atom_site.auth_seq_id") or _get("_atom_site.label_seq_id")
         label_seq_raw = _get("_atom_site.label_seq_id", "")
-        alt_raw = _get("_atom_site.label_alt_id", " ")
+        alt_raw = _get("_atom_site.label_alt_id", " ", strip=False)
         alt_loc = alt_raw[0] if alt_raw else " "
-        ins_raw = _get("_atom_site.pdbx_PDB_ins_code", " ")
+        ins_raw = _get("_atom_site.pdbx_pdb_ins_code", " ", strip=False)
         ins_code = ins_raw[0] if ins_raw else " "
 
-        x_str = _get("_atom_site.Cartn_x", "")
-        y_str = _get("_atom_site.Cartn_y", "")
-        z_str = _get("_atom_site.Cartn_z", "")
+        x_str = _get("_atom_site.cartn_x", "")
+        y_str = _get("_atom_site.cartn_y", "")
+        z_str = _get("_atom_site.cartn_z", "")
         if not x_str or not y_str or not z_str:
-            x = y = z = float("nan")
-        else:
-            try:
-                x = float(x_str)
-                y = float(y_str)
-                z = float(z_str)
-            except ValueError:
-                x = y = z = float("nan")
-
+            raise InputFileError(f"Missing coordinates in '{path}'.")
         try:
-            occupancy = float(_get("_atom_site.occupancy", "1.0"))
+            x = _parse_cif_float(x_str)
+            y = _parse_cif_float(y_str)
+            z = _parse_cif_float(z_str)
+        except ValueError as exc:
+            raise InputFileError(f"Malformed coordinates in '{path}'.") from exc
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise InputFileError(f"Non-finite coordinates in '{path}'.")
+
+        occ_str = _get("_atom_site.occupancy", "")
+        try:
+            occupancy = _parse_cif_float(occ_str) if occ_str else 1.0
         except ValueError:
             occupancy = 1.0
+        bfac_str = _get("_atom_site.b_iso_or_equiv", "")
         try:
-            b_factor = float(_get("_atom_site.B_iso_or_equiv", "0.0"))
+            b_factor = _parse_cif_float(bfac_str) if bfac_str else 0.0
         except ValueError:
             b_factor = 0.0
+        if not (math.isfinite(occupancy) and math.isfinite(b_factor)):
+            raise InputFileError(f"Non-finite occupancy or B-factor in '{path}'.")
+
         element = _get("_atom_site.type_symbol", "")
         charge = _get("_atom_site.pdbx_formal_charge", "")
 
@@ -1146,6 +1314,7 @@ def systems_from_cif_path(
                 last_kind,
                 last_pt_chain,
                 last_pt_idx,
+                het_chain_group,
             ) = state
             if (
                 last_kind == "PASSTHROUGH_ATOM"
@@ -1153,11 +1322,14 @@ def systems_from_cif_path(
                 and chain_split_key != last_pt_chain
             ):
                 hetatm_records[last_pt_idx].ter_after = True
+                het_chain_group += 1
             new_chain = current_chain_key is None or chain_split_key != current_chain_key
             res_key = (chain_split_key, res_num, ins_code)
             new_residue = new_chain or (res_key != current_res_key)
 
             if new_chain:
+                if current_chain_key is not None and last_kind != "PASSTHROUGH_ATOM":
+                    het_chain_group += 1
                 if residues and not residues[-1].ter_after:
                     residues[-1].ter_after = True
                 chain_counter += 1
@@ -1202,12 +1374,16 @@ def systems_from_cif_path(
                         state[1] = current_res_key
                         state[2] = chain_counter
                         state[3] = "POLY"
+                        state[6] = het_chain_group
                         return
+                elif alt_rank < curr_res.res_alt_rank:
+                    curr_res.res_alt_rank = alt_rank
 
             state[0] = current_chain_key
             state[1] = current_res_key
             state[2] = chain_counter
             state[3] = "POLY"
+            state[6] = het_chain_group
 
             res_idx = len(residues) - 1
             _insert_atom(
@@ -1235,11 +1411,13 @@ def systems_from_cif_path(
                     if chain_split_key != last_pt_chain:
                         hetatm_records[last_pt_idx].ter_after = True
                         rec_ter_before = True
+                        state[6] += 1
                 elif last_kind == "POLY" and residues:
                     prev_res = residues[-1]
                     if chain_split_key != (prev_res.label_chain, prev_res.raw_chain):
                         rec_ter_before = True
                         prev_res.ter_after = True
+                        state[6] += 1
             else:
                 rec_before_idx = None
                 rec_ter_before = False
@@ -1269,6 +1447,8 @@ def systems_from_cif_path(
                     ter_before=rec_ter_before,
                     ter_after=False,
                 ),
+                chain_group_id=state[6],
+                sub_group=label_chain,
             )
             if group_pdb == "ATOM":
                 state[3] = "PASSTHROUGH_ATOM"
@@ -1282,9 +1462,20 @@ def systems_from_cif_path(
         "_cell.angle_alpha",
         "_cell.angle_beta",
         "_cell.angle_gamma",
-        "_cell.Z_PDB",
-        "_symmetry.space_group_name_H-M",
+        "_cell.z_pdb",
+        "_symmetry.space_group_name_h-m",
     })
+
+    def _apply_cell_tag(b_idx: int, tag_low: str, val_tok: str) -> None:
+        if tag_low == "_symmetry.space_group_name_h-m":
+            block_space_group[b_idx] = val_tok.strip() or "P 1"
+        elif tag_low == "_cell.z_pdb":
+            with contextlib.suppress(ValueError, OverflowError):
+                zf = _parse_cif_float(val_tok)
+                if math.isfinite(zf):
+                    block_z_value[b_idx] = int(zf)
+        else:
+            block_cell_vals.setdefault(b_idx, {})[tag_low] = val_tok
 
     try:
         with _open_read(path) as f:
@@ -1304,7 +1495,15 @@ def systems_from_cif_path(
                 if item is None:
                     break
                 tok, quoted = item
-                if not quoted and tok == "loop_":
+                tok_low = tok.lower()
+                if not quoted and tok_low.startswith("data_"):
+                    if seen_data_block:
+                        block_idx += 1
+                    seen_data_block = True
+                    block_cell_vals.setdefault(block_idx, {})
+                    block_space_group.setdefault(block_idx, "P 1")
+                    block_z_value.setdefault(block_idx, 1)
+                elif not quoted and tok_low == "loop_":
                     headers: list[str] = []
                     col_idx: dict[str, int] = {}
                     while True:
@@ -1313,8 +1512,9 @@ def systems_from_cif_path(
                             break
                         ntok, nq = nxt
                         if not nq and ntok.startswith("_"):
-                            col_idx[ntok] = len(headers)
-                            headers.append(ntok)
+                            ntok_low = ntok.lower()
+                            col_idx[ntok_low] = len(headers)
+                            headers.append(ntok_low)
                         else:
                             pending = nxt
                             break
@@ -1322,95 +1522,127 @@ def systems_from_cif_path(
                     if n_cols == 0:
                         continue
                     is_atom_loop = any(h.startswith("_atom_site.") for h in headers)
+                    is_cell_loop = (not is_atom_loop) and any(h in _CELL_TAGS for h in headers)
                     row_buf: list[str] = []
+                    row_q_buf: list[bool] = []
                     while True:
                         nxt = _next_tok()
                         if nxt is None:
                             break
                         ntok, nq = nxt
+                        ntok_low = ntok.lower()
                         if not nq and (
-                            ntok == "loop_"
-                            or ntok.startswith("data_")
-                            or ntok.startswith("save_")
-                            or ntok.startswith("_")
+                            ntok_low in ("loop_", "stop_", "global_")
+                            or ntok_low.startswith("data_")
+                            or ntok_low.startswith("save_")
+                            or ntok_low.startswith("_")
                         ):
                             pending = nxt
                             break
                         if is_atom_loop:
                             row_buf.append(ntok)
+                            row_q_buf.append(nq)
                             if len(row_buf) == n_cols:
-                                _process_atom_row(row_buf, col_idx)
+                                _process_atom_row(row_buf, row_q_buf, col_idx, block_idx)
                                 row_buf = []
-                elif not quoted and tok in _CELL_TAGS:
+                                row_q_buf = []
+                        elif is_cell_loop:
+                            row_buf.append(ntok)
+                            row_q_buf.append(nq)
+                            if len(row_buf) == n_cols:
+                                for col_tag, col_val, col_q in zip(
+                                    headers, row_buf, row_q_buf, strict=True
+                                ):
+                                    if col_tag in _CELL_TAGS and (
+                                        col_q or col_val not in (".", "?")
+                                    ):
+                                        _apply_cell_tag(block_idx, col_tag, col_val)
+                                row_buf = []
+                                row_q_buf = []
+                    if is_atom_loop and row_buf:
+                        raise InputFileError(
+                            f"Truncated _atom_site loop row in '{path}' "
+                            f"(expected {n_cols} columns, got {len(row_buf)})."
+                        )
+                elif not quoted and tok_low in _CELL_TAGS:
                     val_item = _next_tok()
                     if val_item is not None:
-                        val_tok, _ = val_item
-                        if val_tok not in (".", "?"):
-                            if tok == "_symmetry.space_group_name_H-M":
-                                space_group = val_tok
-                            elif tok == "_cell.Z_PDB":
-                                with contextlib.suppress(ValueError):
-                                    z_value = int(float(val_tok))
-                            else:
-                                cell_vals[tok] = val_tok
+                        val_tok, val_q = val_item
+                        if val_q or val_tok not in (".", "?"):
+                            _apply_cell_tag(block_idx, tok_low, val_tok)
     except FileNotFoundError:
         raise
-    except OSError as exc:
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError) as exc:
         raise InputFileError(f"Failed to read '{path}': {exc}") from exc
 
-    # Build box_vectors and CRYST1 string if _cell.* was present
-    cryst1: str | None = None
-    box_vectors: NDArray[np.float64] | None = None
-    if {"_cell.length_a", "_cell.length_b", "_cell.length_c"} <= cell_vals.keys():
-        try:
-            a = float(cell_vals["_cell.length_a"])
-            b = float(cell_vals["_cell.length_b"])
-            c = float(cell_vals["_cell.length_c"])
-            alpha = float(cell_vals.get("_cell.angle_alpha", "90.0"))
-            beta = float(cell_vals.get("_cell.angle_beta", "90.0"))
-            gamma = float(cell_vals.get("_cell.angle_gamma", "90.0"))
-            box_vectors = cell_params_to_box_vectors(a, b, c, alpha, beta, gamma)
-            if box_vectors is not None:
-                cryst1 = format_cryst1_from_cell(
-                    a, b, c, alpha, beta, gamma, space_group=space_group, z_value=z_value
-                )
-        except ValueError:
-            pass
+    # Build box_vectors and CRYST1 string per data_ block
+    block_cryst: dict[int, tuple[str | None, NDArray[np.float64] | None]] = {}
+    for b_idx, cvals in block_cell_vals.items():
+        c1: str | None = None
+        bv: NDArray[np.float64] | None = None
+        if {"_cell.length_a", "_cell.length_b", "_cell.length_c"} <= cvals.keys():
+            try:
+                a = _parse_cif_float(cvals["_cell.length_a"])
+                b = _parse_cif_float(cvals["_cell.length_b"])
+                c = _parse_cif_float(cvals["_cell.length_c"])
+                alpha = _parse_cif_float(cvals.get("_cell.angle_alpha", "90.0"))
+                beta = _parse_cif_float(cvals.get("_cell.angle_beta", "90.0"))
+                gamma = _parse_cif_float(cvals.get("_cell.angle_gamma", "90.0"))
+                bv = cell_params_to_box_vectors(a, b, c, alpha, beta, gamma)
+                if bv is not None:
+                    c1 = format_cryst1_from_cell(
+                        a,
+                        b,
+                        c,
+                        alpha,
+                        beta,
+                        gamma,
+                        space_group=block_space_group.get(b_idx, "P 1"),
+                        z_value=block_z_value.get(b_idx, 1),
+                    )
+            except ValueError:
+                pass
+        block_cryst[b_idx] = (c1, bv)
 
     if passthrough_atom_resnames:
         names_str = ", ".join(sorted(passthrough_atom_resnames))
         log.info(f"Preserving non-protein ATOM residue(s) as rigid obstacles: {names_str}")
 
-    if not all_models and extra_models_seen:
+    if not all_models and extra_models_seen and first_model is not None:
         log.warning(
             f"Input mmCIF contains {1 + len(extra_models_seen)} models; "
-            f"only the first model ({first_model}) was parsed "
+            f"only the first model ({first_model[1]}) was parsed "
             "(use --all-models to process every model)."
         )
 
-    for m in model_order:
-        st = model_state[m]
+    for m_key in model_order:
+        st = model_state[m_key]
         if st[3] == "PASSTHROUGH_ATOM" and st[5] is not None:
-            model_hetatms[m][st[5]].ter_after = True
+            model_hetatms[m_key][st[5]].ter_after = True
 
     if not model_order:
+        c0, bv0 = block_cryst.get(0, (None, None))
         return [
             _assemble_system(
-                [], cryst1, box_vectors, [], chain_break_cutoff=chain_break_cutoff, log=log
+                [], c0, bv0, [], chain_break_cutoff=chain_break_cutoff, log=log
             )
         ]
 
-    return [
-        _assemble_system(
-            model_residues[m],
-            cryst1,
-            box_vectors.copy() if box_vectors is not None else None,
-            model_hetatms[m],
-            chain_break_cutoff=chain_break_cutoff,
-            log=log,
+    out_systems: list[System] = []
+    for m_key in model_order:
+        b_idx = m_key[0]
+        c_b, bv_b = block_cryst.get(b_idx, (None, None))
+        out_systems.append(
+            _assemble_system(
+                model_residues[m_key],
+                c_b,
+                bv_b.copy() if bv_b is not None else None,
+                model_hetatms[m_key],
+                chain_break_cutoff=chain_break_cutoff,
+                log=log,
+            )
         )
-        for m in model_order
-    ]
+    return out_systems
 
 
 def system_from_cif_path(
@@ -1495,11 +1727,42 @@ def _format_pdb_atom_name(atom_name: str, element: str) -> str:
 
 def _format_pdb_coord(val: float) -> str:
     """Format a PDB coordinate into an 8-char field cleanly."""
+    if not math.isfinite(val) or val < -9999999.0 or val > 99999999.0:
+        raise OutputFormatError(
+            f"Coordinate value {val!r} cannot be represented in 8-character PDB fixed-width format."
+        )
     if -999.999 <= val <= 9999.999:
-        return f"{val:>8.3f}"
+        s = f"{val:>8.3f}"
+        if len(s) == 8:
+            return s
     if -9999.99 <= val <= 99999.99:
-        return f"{val:>8.2f}"
-    return f"{val:>8.1f}"
+        s = f"{val:>8.2f}"
+        if len(s) == 8:
+            return s
+    if -99999.9 <= val <= 999999.9:
+        s = f"{val:>8.1f}"
+        if len(s) == 8:
+            return s
+    s = f"{val:>8.0f}"
+    if len(s) != 8:
+        raise OutputFormatError(
+            f"Coordinate value {val!r} overflows 8-character PDB fixed-width format."
+        )
+    return s
+
+
+def _format_pdb_float6(val: float, default: float = 0.0) -> str:
+    """Format a PDB occupancy or B-factor into a 6-char field cleanly."""
+    v = float(val) if math.isfinite(val) else default
+    for fmt in ("6.2f", "6.1f", "6.0f"):
+        s = format(v, fmt)
+        if len(s) == 6:
+            return s
+    if v >= 999999.0:
+        return "999999"
+    if v <= -99999.0:
+        return "-99999"
+    return f"{v:>6.0f}"[:6]
 
 
 def _write_pdb_body(
@@ -1562,7 +1825,7 @@ def _write_pdb_body(
             f"{rec_tag}{serial_fmt} {atom_field}{alt_char}{res_name_3:<3} "
             f"{chain_char}{res_num_fmt:>4}{ins_char}   "
             f"{_format_pdb_coord(rec.x)}{_format_pdb_coord(rec.y)}{_format_pdb_coord(rec.z)}"
-            f"{rec.occupancy:>6.2f}{rec.b_factor:>6.2f}          "
+            f"{_format_pdb_float6(rec.occupancy, 1.0)}{_format_pdb_float6(rec.b_factor, 0.0)}          "
             f"{elem_str:>2}{charge_str:<2}\n"
         )
         atom_id += 1
@@ -1658,7 +1921,7 @@ def _write_pdb_body(
                 f"ATOM  {serial_fmt} {atom_field} {residue_name:<3} "
                 f"{chain_char}{res_num_fmt:>4}{ins_char}   "
                 f"{_format_pdb_coord(x)}{_format_pdb_coord(y)}{_format_pdb_coord(z)}"
-                f"{occ:>6.2f}{bfac:>6.2f}          {elem:>2}  \n"
+                f"{_format_pdb_float6(occ, 1.0)}{_format_pdb_float6(bfac, 0.0)}          {elem:>2}  \n"
             )
             atom_id += 1
             just_wrote_ter = False
@@ -1682,7 +1945,7 @@ def _write_pdb_body(
                 f"ATOM  {serial_fmt} {atom_field} {residue_name:<3} "
                 f"{chain_char}{res_num_fmt:>4}{ins_char}   "
                 f"{_format_pdb_coord(x)}{_format_pdb_coord(y)}{_format_pdb_coord(z)}"
-                f"  1.00{bfac:>6.2f}           H  \n"
+                f"  1.00{_format_pdb_float6(bfac, 0.0)}           H  \n"
             )
             atom_id += 1
             just_wrote_ter = False
@@ -1722,18 +1985,9 @@ def write_pdb_models(pdb_path: Path | str, systems: Sequence[System]) -> None:
         write_pdb_from_system(path, systems[0])
         return
     with _open_write(path) as pdb:
-        if systems:
-            first = systems[0]
-            cryst1_line = first.cryst1
-            if cryst1_line is None and first.box_vectors is not None:
-                params = box_vectors_to_cell_params(first.box_vectors)
-                if params is not None:
-                    cryst1_line = format_cryst1_from_cell(*params)
-            if cryst1_line is not None:
-                pdb.write(f"{cryst1_line.rstrip()}\n")
         for model_idx, sys_frame in enumerate(systems, start=1):
             pdb.write(f"MODEL     {model_idx:>4}\n")
-            _write_pdb_body(pdb, sys_frame, write_cryst1=False, write_end=False)
+            _write_pdb_body(pdb, sys_frame, write_cryst1=True, write_end=False)
             pdb.write("ENDMDL\n")
         pdb.write("END\n")
 
@@ -1746,7 +2000,7 @@ def _write_cif_header(cif: TextIO, system: System) -> None:
     z_value = 1
     if system.cryst1 is not None:
         parsed = parse_cryst1_params(system.cryst1)
-        if parsed is not None:
+        if parsed is not None and cell_params_to_box_vectors(*parsed[:6]) is not None:
             cell_tuple = parsed[:6]
             space_group = parsed[6]
             z_value = parsed[7]
@@ -1809,13 +2063,16 @@ def _write_cif_model_rows(
     label_chain_gen = chain_id_generator()
     atom_id = atom_id_start
     residue_id = 0
-    current_chain_id = None
-    fallback_chain = next(chain_names_gen)
     used_label_chains: set[str] = set()
-    current_label_chain = ""
+    n_res = len(system)
 
     def _alloc_label_chain(preferred: str) -> str:
-        if preferred and preferred != "." and preferred not in used_label_chains:
+        if (
+            preferred
+            and preferred != "."
+            and preferred == _format_cif_field(preferred)
+            and preferred not in used_label_chains
+        ):
             used_label_chains.add(preferred)
             return preferred
         while True:
@@ -1824,24 +2081,148 @@ def _write_cif_model_rows(
                 used_label_chains.add(cand)
                 return cand
 
-    for idx in range(len(system)):
-        chain_id = int(system.chain_ids[idx])
-        if system.chain_names is not None:
-            raw_chain = str(system.chain_names[idx]).strip()
-            auth_chain_c = _format_cif_field(raw_chain if raw_chain else ".")
-        else:
-            auth_chain_c = fallback_chain
+    def _norm_chain_val(raw_str: str) -> str:
+        return raw_str if (raw_str and not raw_str.strip()) else raw_str.strip()
 
-        if current_chain_id is None:
-            current_chain_id = chain_id
-            current_label_chain = _alloc_label_chain(auth_chain_c)
-        elif current_chain_id != chain_id:
-            current_chain_id = chain_id
+    atom_passthrough_buckets: dict[int, list[HetatmRecord]] = {}
+    trailing_hetatms: list[HetatmRecord] = []
+    if system.hetatm_records:
+        for rec in system.hetatm_records:
+            if (
+                rec.record_type == "ATOM"
+                and rec.before_residue_idx is not None
+                and 0 <= rec.before_residue_idx <= n_res
+            ):
+                atom_passthrough_buckets.setdefault(rec.before_residue_idx, []).append(rec)
+            else:
+                trailing_hetatms.append(rec)
+
+    poly_label_chains: list[str] = []
+    poly_raw_chains: list[str] = []
+    poly_auth_chains_fmt: list[str] = []
+    cur_cid: int | None = None
+    cur_lbl = ""
+    fb_chain = next(chain_names_gen)
+    for idx in range(n_res):
+        chain_id = int(system.chain_ids[idx])
+        new_poly_chain = False
+        if cur_cid is None:
+            cur_cid = chain_id
+            new_poly_chain = True
+        elif cur_cid != chain_id:
+            cur_cid = chain_id
+            fb_chain = next(chain_names_gen)
+            new_poly_chain = True
+        if system.chain_names is not None:
+            raw_chain_val = _norm_chain_val(str(system.chain_names[idx]))
+            auth_chain_c = _format_cif_field(raw_chain_val)
+            preferred_lbl = raw_chain_val.strip()
+        else:
+            raw_chain_val = fb_chain
+            auth_chain_c = fb_chain
+            preferred_lbl = fb_chain
+        if new_poly_chain:
+            cur_lbl = _alloc_label_chain(preferred_lbl)
+        poly_label_chains.append(cur_lbl)
+        poly_raw_chains.append(raw_chain_val)
+        poly_auth_chains_fmt.append(auth_chain_c)
+
+    def _emit_cif_hetatm(rec: HetatmRecord, label_asym: str) -> None:
+        nonlocal atom_id
+        if not (math.isfinite(rec.x) and math.isfinite(rec.y) and math.isfinite(rec.z)):
+            raise OutputFormatError(
+                f"Non-finite coordinates in HetatmRecord {rec.res_name}:{rec.atom_name}."
+            )
+        occ = float(rec.occupancy) if math.isfinite(rec.occupancy) else 1.0
+        bfac = float(rec.b_factor) if math.isfinite(rec.b_factor) else 0.0
+        elem_raw = rec.element.strip() or (
+            rec.atom_name.strip()[0] if rec.atom_name.strip() else "X"
+        )
+        elem = _format_cif_field(elem_raw)
+        alt_c = _format_cif_field(rec.alt_loc.strip())
+        atom_name_c = _format_cif_field(rec.atom_name.strip())
+        res_name_c = _format_cif_field(rec.res_name.strip())
+        chain_val = _norm_chain_val(rec.chain_name)
+        chain_c = _format_cif_field(chain_val)
+        ins_c = _format_cif_field(rec.ins_code.strip())
+        charge_c = _format_cif_field(rec.charge.strip())
+        group_tag = "ATOM  " if rec.record_type == "ATOM" else "HETATM"
+        cif.write(
+            f"{group_tag} {(atom_id + 1):>5} {elem:<3} {atom_name_c:<4} {alt_c} "
+            f"{res_name_c:<4} {label_asym:<1} ?     . {ins_c} "
+            f"{rec.x:10.4f} {rec.y:10.4f} {rec.z:10.4f} "
+            f"{occ:5.2f} {bfac:5.2f}  ?  ?  ?  ?  ?  {charge_c}  "
+            f"{int(rec.res_num):>5} {res_name_c:<4} {chain_c:<1} "
+            f"{atom_name_c:>4} {model_num:>5}\n"
+        )
+        atom_id += 1
+
+    def _emit_cif_atom_bucket(bucket: list[HetatmRecord], idx: int) -> None:
+        segments: list[list[HetatmRecord]] = []
+        for rec in bucket:
+            r_chain = _norm_chain_val(rec.chain_name)
+            if (
+                not segments
+                or rec.ter_before
+                or segments[-1][-1].ter_after
+                or r_chain != _norm_chain_val(segments[-1][-1].chain_name)
+            ):
+                segments.append([rec])
+            else:
+                segments[-1].append(rec)
+
+        n_seg = len(segments)
+        for seg_i, seg in enumerate(segments):
+            seg_chain = _norm_chain_val(seg[0].chain_name)
+            seg_ter_before = seg[0].ter_before
+            seg_ter_after = seg[-1].ter_after
+            label_asym: str | None = None
+
+            if (
+                seg_i == 0
+                and idx > 0
+                and not seg_ter_before
+                and seg_chain == poly_raw_chains[idx - 1]
+                and (
+                    seg_ter_after
+                    or n_seg > 1
+                    or idx == n_res
+                    or seg_chain != poly_raw_chains[idx]
+                    or poly_label_chains[idx - 1] == poly_label_chains[idx]
+                )
+            ):
+                label_asym = poly_label_chains[idx - 1]
+
+            if (
+                label_asym is None
+                and seg_i == n_seg - 1
+                and idx < n_res
+                and not seg_ter_after
+                and seg_chain == poly_raw_chains[idx]
+            ):
+                label_asym = poly_label_chains[idx]
+
+            if label_asym is None:
+                label_asym = _alloc_label_chain(seg_chain.strip())
+
+            for rec in seg:
+                _emit_cif_hetatm(rec, label_asym)
+
+    prev_chain_id: int | None = None
+    for idx in range(n_res):
+        chain_id = int(system.chain_ids[idx])
+        if prev_chain_id is None:
+            prev_chain_id = chain_id
+        elif prev_chain_id != chain_id:
+            prev_chain_id = chain_id
             residue_id = 0
-            fallback_chain = next(chain_names_gen)
-            if system.chain_names is None:
-                auth_chain_c = fallback_chain
-            current_label_chain = _alloc_label_chain(auth_chain_c)
+
+        bucket = atom_passthrough_buckets.get(idx)
+        if bucket:
+            _emit_cif_atom_bucket(bucket, idx)
+
+        current_label_chain = poly_label_chains[idx]
+        auth_chain_c = poly_auth_chains_fmt[idx]
 
         residue_type = int(system.residue_types[idx])
         prot = (
@@ -1859,7 +2240,7 @@ def _write_cif_model_rows(
 
         if system.insertion_codes is not None and system.insertion_codes[idx]:
             ins_raw = str(system.insertion_codes[idx]).strip()
-            ins_c = _format_cif_field(ins_raw if ins_raw else ".")
+            ins_c = _format_cif_field(ins_raw)
         else:
             ins_c = "."
 
@@ -1917,34 +2298,21 @@ def _write_cif_model_rows(
 
         residue_id += 1
 
+    trailing_atom_bucket = atom_passthrough_buckets.get(n_res)
+    if trailing_atom_bucket:
+        _emit_cif_atom_bucket(trailing_atom_bucket, n_res)
+
     het_label_chain_map: dict[tuple[str, str], str] = {}
-    if system.hetatm_records:
-        for rec in system.hetatm_records:
-            elem = _format_cif_field(
-                rec.element.strip() or (rec.atom_name[0] if rec.atom_name else "X")
-            )
-            alt_c = _format_cif_field(rec.alt_loc.strip() or ".")
-            atom_name_c = _format_cif_field(rec.atom_name.strip() or ".")
-            res_name_c = _format_cif_field(rec.res_name.strip() or ".")
-            chain_c = _format_cif_field(rec.chain_name.strip() or ".")
-            ins_c = _format_cif_field(rec.ins_code.strip() or ".")
-            charge_c = _format_cif_field(rec.charge.strip() or ".")
-            group_tag = "ATOM  " if rec.record_type == "ATOM" else "HETATM"
-            is_water = rec.res_name.strip().upper() in ("HOH", "WAT", "DOD", "H2O")
-            het_key = (f"{rec.record_type}:W" if is_water else rec.record_type, chain_c)
-            het_label_chain = het_label_chain_map.get(het_key)
-            if het_label_chain is None:
-                het_label_chain = _alloc_label_chain(chain_c)
-                het_label_chain_map[het_key] = het_label_chain
-            cif.write(
-                f"{group_tag} {(atom_id + 1):>5} {elem:<3} {atom_name_c:<4} {alt_c} "
-                f"{res_name_c:<4} {het_label_chain:<1} ?     . {ins_c} "
-                f"{rec.x:10.4f} {rec.y:10.4f} {rec.z:10.4f} "
-                f"{rec.occupancy:5.2f} {rec.b_factor:5.2f}  ?  ?  ?  ?  ?  {charge_c}  "
-                f"{int(rec.res_num):>5} {res_name_c:<4} {chain_c:<1} "
-                f"{atom_name_c:>4} {model_num:>5}\n"
-            )
-            atom_id += 1
+    for rec in trailing_hetatms:
+        chain_val = _norm_chain_val(rec.chain_name)
+        chain_c = _format_cif_field(chain_val)
+        is_water = rec.res_name.strip().upper() in ("HOH", "WAT", "DOD", "H2O")
+        het_key = (f"{rec.record_type}:W" if is_water else rec.record_type, chain_c)
+        het_label_chain = het_label_chain_map.get(het_key)
+        if het_label_chain is None:
+            het_label_chain = _alloc_label_chain(chain_val.strip())
+            het_label_chain_map[het_key] = het_label_chain
+        _emit_cif_hetatm(rec, het_label_chain)
 
     return atom_id
 
@@ -1967,6 +2335,8 @@ def write_cif_models(cif_path: Path | str, systems: Sequence[System]) -> None:
     """Write one or more System frames as a multi-model mmCIF (or .cif.gz) file."""
     path = Path(cif_path)
     if not systems:
+        with _open_write(path) as cif:
+            cif.write("data_cgback\n")
         return
     with _open_write(path) as cif:
         _write_cif_header(cif, systems[0])

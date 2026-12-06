@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import cgback
 from cgback import BackmapConfig, Backmapper, load_models, write_models
@@ -470,3 +471,114 @@ def test_trajectory_ca_selection_hetatm_update_streaming_and_zero_box(tmp_path, 
     mda_nohet = list(iter_trajectory_frames(top_pdb, traj_xtc))
     assert len(mda_nohet) == 1
     assert np.allclose(mda_nohet[0][1].heavy_coordinates[:, 1], [[1.0, 0.0, 0.0], [4.0, 2.0, 0.0]])
+
+
+def test_live_mdtraj_bug30_free_aa_hetatm_bug31_chain_break_and_bug38_re11(tmp_path):
+    mdtraj = pytest.importorskip("mdtraj")
+    from cgback.exceptions import ConfigurationError, InputFileError
+
+    # Build topology PDB with protein ALA A 1, GLY A 2 + free HETATM GLY B 501 + HETATM ALA B 502
+    top_pdb = tmp_path / "top_free_aa.pdb"
+    top_pdb.write_text(
+        "\n".join(
+            [
+                "CRYST1   50.000   50.000   50.000  90.00  90.00  90.00 P 1           1",
+                "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N  ",
+                "ATOM      2  CA  ALA A   1       1.450   0.000   0.000  1.00  0.00           C  ",
+                "ATOM      3  C   ALA A   1       2.000   1.400   0.000  1.00  0.00           C  ",
+                "ATOM      4  O   ALA A   1       1.300   2.400   0.000  1.00  0.00           O  ",
+                "ATOM      5  CB  ALA A   1       1.900  -0.700   1.200  1.00  0.00           C  ",
+                "ATOM      6  N   GLY A   2       3.300   1.400   0.000  1.00  0.00           N  ",
+                "ATOM      7  CA  GLY A   2       4.000   2.600   0.000  1.00  0.00           C  ",
+                "ATOM      8  C   GLY A   2       5.500   2.500   0.000  1.00  0.00           C  ",
+                "ATOM      9  O   GLY A   2       6.100   1.400   0.000  1.00  0.00           O  ",
+                "TER",
+                "HETATM   10  N   GLY B 501      20.000  20.000  20.000  1.00  0.00           N  ",
+                "HETATM   11  CA  GLY B 501      21.400  20.000  20.000  1.00  0.00           C  ",
+                "HETATM   12  CA  ALA B 502      25.000  20.000  20.000  1.00  0.00           C  ",
+                "END",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    t_base = mdtraj.load_pdb(str(top_pdb))
+    assert t_base.n_atoms == 12
+    # Frame 0: CA[0]-CA[1] ~ 3.6 A (1 chain); Frame 1: CA[1] jumps +15 A in x (2 chains!)
+    xyz0 = t_base.xyz[0].copy()  # nm
+    xyz1 = t_base.xyz[0].copy()
+    xyz1[6] = xyz1[1] + np.array([1.2, 0.0, 0.0], dtype=np.float32)  # 12.0 A in nm
+    xyz1[10:] += np.array([0.2, 0.0, 0.0], dtype=np.float32)  # HETATMs move +2 A
+
+    traj_xtc = tmp_path / "live.xtc"
+    t_traj = mdtraj.Trajectory(
+        xyz=np.stack([xyz0, xyz1], axis=0),
+        topology=t_base.topology,
+        unitcell_lengths=np.array([[5.0, 5.0, 5.0], [6.0, 6.0, 6.0]], dtype=np.float32),
+        unitcell_angles=np.array([[90.0, 90.0, 90.0], [90.0, 90.0, 90.0]], dtype=np.float32),
+    )
+    t_traj.save_xtc(str(traj_xtc))
+
+    # BUG-30 + BUG-31 + BUG-17 via live mdtraj
+    frames = list(iter_trajectory_frames(top_pdb, traj_xtc, chain_break_cutoff=4.5))
+    assert len(frames) == 2
+    assert len(frames[0][1]) == 2 and len(frames[1][1]) == 2
+    assert frames[0][1].num_chains == 1
+    assert list(frames[0][1].loc_types) == [0b01, 0b10]
+    # Frame 1 recomputes chain_break_cutoff -> splits into 2 chains!
+    assert frames[1][1].num_chains == 2
+    assert list(frames[1][1].loc_types) == [0b11, 0b11]
+    assert frames[1][1].hetatm_records is not None
+    assert [r.res_name for r in frames[1][1].hetatm_records] == ["GLY", "GLY", "ALA"]
+    assert frames[1][1].hetatm_records[1].x == pytest.approx(23.4, abs=0.05)
+    assert frames[0][1].cryst1 is not None and "50.000" in frames[0][1].cryst1
+    assert frames[1][1].cryst1 is not None and "60.000" in frames[1][1].cryst1
+
+    # chain_break_cutoff=0.0 disables per-frame break splitting
+    frames_no_brk = list(iter_trajectory_frames(top_pdb, traj_xtc, chain_break_cutoff=0.0))
+    assert frames_no_brk[1][1].num_chains == 1
+
+    # BUG-38 & RE-11: validation and error wrapping
+    with pytest.raises(InputFileError):
+        iter_trajectory_frames(tmp_path / "missing_top.pdb", top_pdb)
+    corrupt_xtc = tmp_path / "corrupt.xtc"
+    corrupt_xtc.write_bytes(b"not-a-valid-xtc-binary-stream")
+    with pytest.raises(InputFileError):
+        list(iter_trajectory_frames(top_pdb, corrupt_xtc))
+    for bad_kw in (
+        {"start": True},
+        {"start": 1.5},
+        {"stride": 0},
+        {"stride": True},
+        {"stop": -1},
+        {"chain_break_cutoff": -1.0},
+    ):
+        with pytest.raises(ConfigurationError):
+            iter_trajectory_frames(top_pdb, **bad_kw)  # type: ignore[arg-type]
+
+    # Empty HETATM-only MODEL 2 rejected by iter_trajectory_frames
+    het_m2 = tmp_path / "het_m2.pdb"
+    het_m2.write_text(
+        "MODEL        1\nATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C  \nENDMDL\n"
+        "MODEL        2\nHETATM    2  ZN  ZN  Z 501      10.000   0.000   0.000  1.00  0.00          ZN  \nENDMDL\n"
+    )
+    with pytest.raises(InputFileError, match="no valid residues"):
+        list(iter_trajectory_frames(het_m2))
+
+
+def test_bug17_per_frame_cryst1_multi_model_backmap_trajectory_roundtrip(tmp_path):
+    base = cgback.load(DATA_DIR / "cg_2lcn.pdb")
+    f1 = base.clone()
+    f1.cryst1 = "CRYST1   50.000   50.000   50.000  90.00  90.00  90.00 P 1           1"
+    f2 = base.clone()
+    f2.cryst1 = "CRYST1   60.000   60.000   60.000  90.00  90.00  90.00 P 1           1"
+    in_multi = tmp_path / "multi_cryst.pdb"
+    out_multi = tmp_path / "out_multi_cryst.pdb"
+    write_models([f1, f2], in_multi)
+
+    bm = Backmapper(config=BackmapConfig(model="S", device="cpu", seed=42))
+    out_frames, _ = bm.backmap_trajectory(in_multi, out_multi)
+    assert len(out_frames) == 2
+    reloaded = load_models(out_multi)
+    assert [m.cryst1 for m in reloaded] == [f1.cryst1, f2.cryst1]

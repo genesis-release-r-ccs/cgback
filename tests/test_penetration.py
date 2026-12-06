@@ -314,3 +314,27 @@ def test_pro_ring_vs_preceding_peptide_bond():
     # Invalid folded C[0] placed on opposite side across the interior of PRO ring -> detected
     system.heavy_coordinates[0, c_slot] = [0.0, 1.1, -1.2]
     assert find_penetrations(system, rds, nl) == [(0, 0)]
+
+
+def test_bug42_pro_shared_vertex_peptide_bond_excluded():
+    """PRO's normal shared-vertex C[r-1]-N[r] bond (<= 1.55 A) is excluded even across ring plane."""
+    system = _blank_system(["ALA", "PRO"], chain_ids=[0, 0])
+    system.loc_types[:] = [LOC_TYPE_ENCODER["NTER"], LOC_TYPE_ENCODER["CTER"]]
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    pro = HEAVY_ATOM_TYPE_ENCODER["PRO"]
+
+    system.heavy_coordinates[0, ca] = [-1.5, 1.0, -1.2]
+    system.heavy_coordinates[1, ca] = [0.0, 0.0, 0.0]
+    # Puckered PRO ring where N[1] sits at +z and C[0] sits at -z (<= 1.55 A from N[1])
+    system.heavy_coordinates[1, pro["N"]] = [0.0, 1.1, 0.5]
+    system.heavy_coordinates[1, pro["CA"]] = [0.0, 0.0, 0.0]
+    system.heavy_coordinates[1, pro["CB"]] = [1.2, 0.6, 0.0]
+    system.heavy_coordinates[1, pro["CG"]] = [1.0, 2.0, 0.0]
+    system.heavy_coordinates[1, pro["CD"]] = [-0.4, 2.2, 0.0]
+    system.heavy_coordinates[0, c_slot] = [0.0, 1.1, -0.8]  # d(C[0]-N[1]) = 1.30 A <= 1.55 A
+
+    ring_idxs = find_residues_with_rings(system)
+    nl = build_ring_neighbor_list(system, ring_idxs)
+    rds = initialize_ring_descriptors(system, ring_idxs)
+    assert find_penetrations(system, rds, nl) == []

@@ -16,9 +16,12 @@ from scipy.spatial import cKDTree
 from torch import Tensor
 
 from cgback.clash import (
+    _build_cap_hetatm_exclusions,
+    _hetatm_orig_indices,
     build_hetatm_tree,
     find_clashes,
     find_unfixable_ca_clashes,
+    find_unfixable_ca_hetatm_pairs,
     update_clashes,
 )
 from cgback.config import RefinementConfig
@@ -29,8 +32,11 @@ from cgback.exceptions import InputFileError, RefinementError
 from cgback.hydrogen import (
     calculate_num_chiral_centers,
     calculate_num_peptide_bonds,
+    calculate_u12,
+    find_bond_length_errors,
     find_incorrect_chiral_centers,
     find_peptide_geometry_errors,
+    find_unfixable_peptide_bonds,
     place_oxt_atoms,
     update_hydrogen_coordinates,
 )
@@ -47,17 +53,26 @@ from cgback.system import System
 from cgback.topology import (
     BACKBONE_ATOM_TYPE_ENCODER,
     CROSS_PEPTIDE_HH,
+    ELEMENT_XH_BOND_LENGTHS,
     HEAVY_ATOM_TYPE_ENCODER,
+    HYDROGEN_ATOM_TYPE_ENCODER,
     LOC_TYPE_ENCODER,
     RESIDUE_TYPE_DECODER,
+    RESIDUE_TYPE_ENCODER,
+    TerminalCaps,
     detect_disulfide_bonds,
+    detect_terminal_caps,
 )
 
 _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
 _N_SLOT = BACKBONE_ATOM_TYPE_ENCODER["N"]
 _C_SLOT = BACKBONE_ATOM_TYPE_ENCODER["C"]
+_CB_SLOT = HEAVY_ATOM_TYPE_ENCODER["CYS"]["CB"]
 _SG_SLOT = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
 _SG_LOC = _SG_SLOT - 2  # Local target layout: 0=N, 1=C, 2=O, 3=CB, 4=SG
+_CYS_TYPE = RESIDUE_TYPE_ENCODER["CYS"]
+_CYS_HG_SLOT = HYDROGEN_ATOM_TYPE_ENCODER["CYS"]["HG"]
+_D_SH = ELEMENT_XH_BOND_LENGTHS["S"]
 _CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
 _NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
 
@@ -77,16 +92,19 @@ class QualityReport:
     num_unfixable_ca_clashes: int = 0
     num_chirality_errors: int = 0
     num_peptide_errors: int = 0
+    num_bond_errors: int = 0
     ring_score_pct: float = 0.0
     clash_score_pct: float = 0.0
     chirality_score_pct: float = 0.0
     peptide_score_pct: float = 0.0
+    bond_score_pct: float = 0.0
     disulfide_bonds: list[tuple[int, int]] = field(default_factory=list)
     penetrations: list[tuple[int, int]] = field(default_factory=list)
     clashes: list[tuple[int, int]] = field(default_factory=list)
     unfixable_ca_clashes: list[tuple[int, int]] = field(default_factory=list)
     chirality_errors: list[tuple[int, str]] = field(default_factory=list)
     peptide_errors: list[tuple[int, int, str]] = field(default_factory=list)
+    bond_errors: list[tuple[int, str]] = field(default_factory=list)
 
     @property
     def total_artifacts(self) -> int:
@@ -95,11 +113,12 @@ class QualityReport:
             + self.num_clashes
             + self.num_chirality_errors
             + self.num_peptide_errors
+            + self.num_bond_errors
         )
 
     @property
     def is_clean(self) -> bool:
-        return self.total_artifacts == 0
+        return self.total_artifacts == 0 and self.num_unfixable_ca_clashes == 0
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -109,7 +128,10 @@ class QualityReport:
 
     def write_json(self, path: str | Path) -> Path:
         out = Path(path)
-        out.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        out.write_text(
+            json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
         return out
 
 
@@ -120,6 +142,7 @@ class BackmapReport:
     device: str = "cpu"
     precision: str = "fp32"
     seed: int | None = 42
+    warm_start_step_used: int | None = None
     num_frames: int = 1
     refinement_iterations: int = 0
     refinement_converged: bool = True
@@ -138,7 +161,10 @@ class BackmapReport:
 
     def write_json(self, path: str | Path) -> Path:
         out = Path(path)
-        out.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        out.write_text(
+            json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
         return out
 
 
@@ -148,7 +174,9 @@ def check_quality(
     check_clashes: bool = True,
     check_hetatm: bool = True,
     check_peptide_geometry: bool = True,
+    check_bond_lengths: bool = True,
     ca_tree: cKDTree | None = None,
+    terminal_caps: TerminalCaps | None = None,
 ) -> QualityReport:
     """Compute a complete physical-invariant QualityReport for a System."""
     n = len(system)
@@ -161,6 +189,7 @@ def check_quality(
 
     disulfides = detect_disulfide_bonds(system)
     ss_set = set(disulfides)
+    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
 
     ring_res = find_residues_with_rings(system)
     ring_nbrs = build_ring_neighbor_list(system, ring_res, ca_tree=ca_tree)
@@ -173,13 +202,25 @@ def check_quality(
     num_chiral_total = calculate_num_chiral_centers(system)
 
     het_tree = build_hetatm_tree(system) if check_hetatm else None
+    unfixable_het_pairs = (
+        find_unfixable_ca_hetatm_pairs(
+            system, ca_tree=ca_tree, hetatm_tree=het_tree, terminal_caps=caps
+        )
+        if (check_clashes and check_hetatm)
+        else set()
+    )
     unfixable_set = (
         find_unfixable_ca_clashes(
-            system, ca_tree=ca_tree, hetatm_tree=het_tree, check_hetatm=check_hetatm
+            system,
+            ca_tree=ca_tree,
+            hetatm_tree=het_tree,
+            check_hetatm=check_hetatm,
+            terminal_caps=caps,
         )
         if check_clashes
         else set()
     )
+    unfixable_ca_ca = {c for c in unfixable_set if c[1] >= 0}
     all_clashes = (
         find_clashes(
             system,
@@ -187,19 +228,24 @@ def check_quality(
             hetatm_tree=het_tree,
             ca_tree=ca_tree,
             disulfide_pairs=ss_set,
+            excluded_hetatm_pairs=unfixable_het_pairs,
+            terminal_caps=caps,
         )
         if check_clashes
         else []
     )
-    fixable_clashes = [c for c in all_clashes if c not in unfixable_set]
+    fixable_clashes = [c for c in all_clashes if c not in unfixable_ca_ca]
 
     peptide_errs = (
         find_peptide_geometry_errors(system) if check_peptide_geometry else []
     )
     num_peptide_bonds = calculate_num_peptide_bonds(system)
 
+    bond_errs = find_bond_length_errors(system) if check_bond_lengths else []
+
     bad_rings = len({ring_descs[p[0]].residue_index for p in penetrations})
     bad_clash_res = len({idx for pair in fixable_clashes for idx in pair if idx >= 0})
+    bad_bond_res = len({r_idx for r_idx, _ in bond_errs})
 
     ring_score = (bad_rings / len(ring_res) * 100.0) if ring_res else 0.0
     clash_score = (bad_clash_res / n * 100.0) if n > 0 else 0.0
@@ -207,6 +253,7 @@ def check_quality(
     peptide_score = (
         (len(peptide_errs) / num_peptide_bonds * 100.0) if num_peptide_bonds > 0 else 0.0
     )
+    bond_score = (bad_bond_res / n * 100.0) if n > 0 else 0.0
 
     return QualityReport(
         num_residues=n,
@@ -220,16 +267,19 @@ def check_quality(
         num_unfixable_ca_clashes=len(unfixable_set),
         num_chirality_errors=num_chiral_bad,
         num_peptide_errors=len(peptide_errs),
+        num_bond_errors=len(bond_errs),
         ring_score_pct=round(ring_score, 3),
         clash_score_pct=round(clash_score, 3),
         chirality_score_pct=round(chiral_score, 3),
         peptide_score_pct=round(peptide_score, 3),
+        bond_score_pct=round(bond_score, 3),
         disulfide_bonds=disulfides,
         penetrations=[(ring_descs[p[0]].residue_index, p[1]) for p in penetrations],
         clashes=fixable_clashes,
         unfixable_ca_clashes=sorted(unfixable_set),
         chirality_errors=chiral_errs,
         peptide_errors=peptide_errs,
+        bond_errors=bond_errs,
     )
 
 
@@ -246,6 +296,7 @@ def build_guidance_fn(
     start_step: int = 10,
     obstacle_cutoff: float = 2.0,
     max_step_norm: float = 0.35,
+    terminal_caps: TerminalCaps | None = None,
 ) -> GuidanceFn | None:
     """Build a lightweight zero-retrain analytical potential guidance callback for late denoising steps.
 
@@ -262,6 +313,13 @@ def build_guidance_fn(
     n_res_sys = len(system)
     batch_res_set = set(batch_res_indices)
     ss_set = set(detect_disulfide_bonds(system))
+    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
+    excl_heavy_cap, _ = _build_cap_hetatm_exclusions(system, terminal_caps=caps)
+    orig_het_map = (
+        _hetatm_orig_indices(system, len(hetatm_tree[1]))
+        if hetatm_tree is not None
+        else np.empty(0, dtype=np.intp)
+    )
 
     valid_ca_indices: NDArray[np.intp] | None = None
     if ca_tree is None:
@@ -348,8 +406,18 @@ def build_guidance_fn(
             htree, hdata = hetatm_tree
             hcands = htree.query_ball_point(ca_center, r=9.0)
             if hcands:
+                hmask = np.ones((n_h, len(hcands)), dtype=np.float32)
+                res_excl_slots = excl_heavy_cap.get(res_idx)
+                if res_excl_slots:
+                    for col_pos, c_idx in enumerate(hcands):
+                        orig_h = int(orig_het_map[c_idx])
+                        slots = res_excl_slots.get(orig_h)
+                        if slots:
+                            for t_pos, t_slot in enumerate(target_slots):
+                                if t_slot in slots:
+                                    hmask[t_pos, col_pos] = 0.0
                 local_obs.append(hdata[hcands] - ca_center)
-                local_masks.append(np.ones((n_h, len(hcands)), dtype=np.float32))
+                local_masks.append(hmask)
 
         if local_obs and n_h > 0:
             cloud_np = np.concatenate(local_obs, axis=0).astype(np.float32, copy=False)
@@ -368,8 +436,13 @@ def build_guidance_fn(
             and (int(system.loc_types[res_idx - 1]) & _CTER_FLAG) == 0
             and (int(system.loc_types[res_idx]) & _NTER_FLAG) == 0
         ):
+            ca_prev = system.heavy_coordinates[res_idx - 1, _CA_SLOT]
             c_prev = system.heavy_coordinates[res_idx - 1, _C_SLOT]
-            if np.isfinite(c_prev).all():
+            if (
+                np.isfinite(ca_prev).all()
+                and np.isfinite(c_prev).all()
+                and float(np.linalg.norm(ca_center - ca_prev)) <= 5.0
+            ):
                 tether_node_idxs.append(offset)  # N atom
                 tether_anchor_pts.append((c_prev - ca_center).astype(np.float32))
 
@@ -381,10 +454,40 @@ def build_guidance_fn(
             and (int(system.loc_types[res_idx]) & _CTER_FLAG) == 0
             and (int(system.loc_types[res_idx + 1]) & _NTER_FLAG) == 0
         ):
+            ca_next = system.heavy_coordinates[res_idx + 1, _CA_SLOT]
             n_next = system.heavy_coordinates[res_idx + 1, _N_SLOT]
-            if np.isfinite(n_next).all():
+            if (
+                np.isfinite(ca_next).all()
+                and np.isfinite(n_next).all()
+                and float(np.linalg.norm(ca_next - ca_center)) <= 5.0
+            ):
                 tether_node_idxs.append(offset + 1)  # C atom
                 tether_anchor_pts.append((n_next - ca_center).astype(np.float32))
+
+        # Terminal cap peptide-bond anchors (N-ACE.C and C-NME.N toward 1.33 A)
+        if (
+            ca_is_finite
+            and n_h >= 1
+            and res_idx in caps.ace_c_idx
+            and system.hetatm_records
+        ):
+            ace_rec = system.hetatm_records[caps.ace_c_idx[res_idx]]
+            ace_c = np.array([ace_rec.x, ace_rec.y, ace_rec.z], dtype=np.float32)
+            if np.isfinite(ace_c).all() and float(np.linalg.norm(ace_c - ca_center)) <= 5.0:
+                tether_node_idxs.append(offset)  # N atom
+                tether_anchor_pts.append((ace_c - ca_center).astype(np.float32))
+
+        if (
+            ca_is_finite
+            and n_h >= 2
+            and res_idx in caps.nme_n_idx
+            and system.hetatm_records
+        ):
+            nme_rec = system.hetatm_records[caps.nme_n_idx[res_idx]]
+            nme_n = np.array([nme_rec.x, nme_rec.y, nme_rec.z], dtype=np.float32)
+            if np.isfinite(nme_n).all() and float(np.linalg.norm(nme_n - ca_center)) <= 5.0:
+                tether_node_idxs.append(offset + 1)  # C atom
+                tether_anchor_pts.append((nme_n - ca_center).astype(np.float32))
 
         offset += n_h + n_u
 
@@ -431,8 +534,10 @@ def build_guidance_fn(
                     coupled_mask_t = torch.from_numpy(cmask).to(device)
                 coupled_pairs.append((lo1, hi1, ca1_t, lo2, hi2, ca2_t, coupled_mask_t))
                 if is_linked:
-                    # C[r1] is local node lo1 + 1; N[r2] is local node lo2 + 0
-                    coupled_peptides.append((lo1 + 1, ca1_t, lo2, ca2_t))
+                    ca2 = system.heavy_coordinates[r2, _CA_SLOT]
+                    if np.isfinite(ca2).all() and float(np.linalg.norm(ca2 - ca1)) <= 5.0:
+                        # C[r1] is local node lo1 + 1; N[r2] is local node lo2 + 0
+                        coupled_peptides.append((lo1 + 1, ca1_t, lo2, ca2_t))
 
     if not obs_clouds and not tether_node_idxs and not coupled_pairs:
         return None
@@ -561,6 +666,7 @@ def run_refinement(
     denoise_fn: Callable[..., NDArray[np.float32]],
     logger: logging.Logger,
     on_iteration: RefinementCallback | None = None,
+    terminal_caps: TerminalCaps | None = None,
 ) -> tuple[int, bool, QualityReport]:
     """Run incremental iterative structure refinement on ``system`` in place.
 
@@ -570,13 +676,13 @@ def run_refinement(
     if num_residues == 0:
         return 0, True, QualityReport()
 
-    hydrogens_active = not (
-        skip_add_hydrogen or bool(np.isnan(system.hydrogen_coordinates).all())
-    )
+    hydrogens_active = not skip_add_hydrogen
     max_iters = config.max_iterations
     check_clashes = config.check_clashes
     check_hetatm = config.check_hetatm
     check_peptide = config.check_peptide_geometry
+    initial_heavy_mask = system.heavy_mask.copy()
+    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
 
     if ca_tree is None:
         ca = np.ascontiguousarray(system.heavy_coordinates[:, _CA_SLOT, :], dtype=np.float32)
@@ -591,17 +697,67 @@ def run_refinement(
     num_peptide_bonds = calculate_num_peptide_bonds(system)
 
     hetatm_tree = build_hetatm_tree(system) if (check_clashes and check_hetatm) else None
+    unfixable_het_pairs = (
+        find_unfixable_ca_hetatm_pairs(
+            system, ca_tree=ca_tree, hetatm_tree=hetatm_tree, terminal_caps=caps
+        )
+        if (check_clashes and check_hetatm)
+        else set()
+    )
     unfixable_ca_clashes = (
         find_unfixable_ca_clashes(
-            system, ca_tree=ca_tree, hetatm_tree=hetatm_tree, check_hetatm=check_hetatm
+            system,
+            ca_tree=ca_tree,
+            hetatm_tree=hetatm_tree,
+            check_hetatm=check_hetatm,
+            terminal_caps=caps,
         )
         if check_clashes
         else set()
     )
+    unfixable_ca_ca = {c for c in unfixable_ca_clashes if c[1] >= 0}
     if unfixable_ca_clashes:
         logger.warning(
             f"Detected {len(unfixable_ca_clashes)} unfixable CA clash(es); "
             "excluding them from resampling to prevent stagnation."
+        )
+
+    unfixable_peptide_bonds: set[tuple[int, int]] = (
+        find_unfixable_peptide_bonds(system) if check_peptide else set()
+    )
+    if unfixable_peptide_bonds:
+        logger.warning(
+            f"Detected {len(unfixable_peptide_bonds)} unfixable peptide bond(s) "
+            "(CA-CA > 5.0 A); excluding them from resampling."
+        )
+
+    isolated_ood_candidates: set[int] = set()
+    ca_coords_all = system.heavy_coordinates[:, _CA_SLOT]
+    for r_idx in range(num_residues):
+        if (int(system.loc_types[r_idx]) & 0b11) != 0b11:
+            continue
+        ca_r = ca_coords_all[r_idx]
+        if not np.isfinite(ca_r).all():
+            isolated_ood_candidates.add(r_idx)
+            continue
+        if ca_tree is not None:
+            nbrs = ca_tree.query_ball_point(ca_r, r=fix_cutoff)
+            has_nbr = any(int(nb) != r_idx for nb in nbrs)
+        else:
+            diff = ca_coords_all - ca_r
+            d2 = np.sum(diff * diff, axis=-1)
+            finite_d2 = np.isfinite(d2)
+            finite_d2[r_idx] = False
+            has_nbr = bool(np.any(d2[finite_d2] <= fix_cutoff * fix_cutoff))
+        if not has_nbr:
+            isolated_ood_candidates.add(r_idx)
+
+    masked_isolated = sum(1 for i in isolated_ood_candidates if system.heavy_mask[i])
+    if masked_isolated > 0:
+        logger.warning(
+            f"Detected {masked_isolated} isolated single-residue (NTER|CTER) fragment(s) "
+            "with 0 CA neighbors within cutoff; single-residue graphs are out-of-distribution "
+            "for the backmapping model."
         )
 
     ring_neighbor_list = build_ring_neighbor_list(system, ring_residue_idxs, ca_tree=ca_tree)
@@ -621,16 +777,51 @@ def run_refinement(
 
     disulfides = detect_disulfide_bonds(system)
     ss_set = set(disulfides)
+    prev_ss_set = set(ss_set)
     penetrations: list[tuple[int, int]] = []
     incorrect_chiral_centers: list[tuple[int, str]] = []
     clashes: list[tuple[int, int]] = []
     peptide_errors: list[tuple[int, int, str]] = []
+    bond_errors: list[tuple[int, str]] = []
     masked_bad_indexes: list[int] = []
     dirty_indexes: list[int] = []
 
     # Anti-starvation tracker: count consecutive iterations each residue fails
     stagnant_counts: dict[int, int] = {}
+    isolated_resample_counts: dict[int, int] = {}
+    unfixable_isolated_res: set[int] = set()
     stagnation_threshold = 20
+    cap_tether_attempts: dict[int, int] = {}
+    exhausted_cap_tethers: set[int] = set()
+    cap_tether_max_attempts = 10
+
+    def _find_unattached_cap_residues() -> set[int]:
+        out_caps: set[int] = set()
+        if not system.hetatm_records:
+            return out_caps
+        for r_idx in caps.ace_c_idx:
+            if not initial_heavy_mask[r_idx] or r_idx in exhausted_cap_tethers:
+                continue
+            rec = system.hetatm_records[caps.ace_c_idx[r_idx]]
+            ace_c = np.array([rec.x, rec.y, rec.z], dtype=np.float64)
+            n_pos = system.heavy_coordinates[r_idx, _N_SLOT].astype(np.float64)
+            if np.isfinite(ace_c).all() and (
+                not np.isfinite(n_pos).all()
+                or float(np.linalg.norm(n_pos - ace_c)) > 1.8
+            ):
+                out_caps.add(r_idx)
+        for r_idx in caps.nme_n_idx:
+            if not initial_heavy_mask[r_idx] or r_idx in exhausted_cap_tethers:
+                continue
+            rec = system.hetatm_records[caps.nme_n_idx[r_idx]]
+            nme_n = np.array([rec.x, rec.y, rec.z], dtype=np.float64)
+            c_pos = system.heavy_coordinates[r_idx, _C_SLOT].astype(np.float64)
+            if np.isfinite(nme_n).all() and (
+                not np.isfinite(c_pos).all()
+                or float(np.linalg.norm(c_pos - nme_n)) > 1.8
+            ):
+                out_caps.add(r_idx)
+        return out_caps
 
     while True:
         if iterations == 0:
@@ -649,13 +840,49 @@ def run_refinement(
                     hetatm_tree=hetatm_tree,
                     ca_tree=ca_tree,
                     disulfide_pairs=ss_set,
+                    excluded_hetatm_pairs=unfixable_het_pairs,
+                    terminal_caps=caps,
                 )
-                clashes = [c for c in raw_clashes if c not in unfixable_ca_clashes]
+                clashes = [c for c in raw_clashes if c not in unfixable_ca_ca]
             if check_peptide:
-                peptide_errors = _find_refinement_peptide_errors(system)
+                peptide_errors = [
+                    e
+                    for e in _find_refinement_peptide_errors(system)
+                    if (e[0], e[1]) not in unfixable_peptide_bonds
+                ]
+            bond_errors = find_bond_length_errors(system)
         else:
             disulfides = detect_disulfide_bonds(system)
             ss_set = set(disulfides)
+            if ss_set != prev_ss_set:
+                changed_ss = sorted({r for pair in (ss_set ^ prev_ss_set) for r in pair})
+                dirty_indexes = sorted(set(dirty_indexes) | set(changed_ss))
+                if hydrogens_active:
+                    ss_residues = {r for pair in ss_set for r in pair}
+                    for cys_idx in changed_ss:
+                        if int(system.residue_types[cys_idx]) != _CYS_TYPE:
+                            continue
+                        if not np.isfinite(system.hydrogen_coordinates[cys_idx]).any():
+                            continue
+                        has_hg = bool(
+                            np.isfinite(system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT]).all()
+                        )
+                        should_have_hg = cys_idx not in ss_residues
+                        if system.protonation_states is not None:
+                            tag = str(system.protonation_states[cys_idx] or "").strip().upper()
+                            if tag in ("CYX", "CYM"):
+                                should_have_hg = False
+                        if has_hg and not should_have_hg:
+                            system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = np.nan
+                        elif (not has_hg) and should_have_hg:
+                            ca_c = system.heavy_coordinates[cys_idx, _CA_SLOT]
+                            cb_c = system.heavy_coordinates[cys_idx, _CB_SLOT]
+                            sg_c = system.heavy_coordinates[cys_idx, _SG_SLOT]
+                            system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = (
+                                sg_c + _D_SH * calculate_u12(ca_c, cb_c)
+                            )
+                prev_ss_set = set(ss_set)
+
             penetrations = update_penetrations(
                 system,
                 ring_descriptors,
@@ -688,18 +915,64 @@ def run_refinement(
                     hetatm_tree=hetatm_tree,
                     ca_tree=ca_tree,
                     disulfide_pairs=ss_set,
+                    excluded_hetatm_pairs=unfixable_het_pairs,
+                    terminal_caps=caps,
                 )
-                clashes = [c for c in raw_clashes if c not in unfixable_ca_clashes]
+                clashes = [c for c in raw_clashes if c not in unfixable_ca_ca]
 
             if check_peptide:
                 dirty_pep_set = set(dirty_indexes)
                 kept_pep = [
                     e for e in peptide_errors if e[0] not in dirty_pep_set and e[1] not in dirty_pep_set
                 ]
-                rechecked_pep = _find_refinement_peptide_errors(
-                    system, residue_indexes=dirty_indexes
-                )
+                rechecked_pep = [
+                    e
+                    for e in _find_refinement_peptide_errors(
+                        system, residue_indexes=dirty_indexes
+                    )
+                    if (e[0], e[1]) not in unfixable_peptide_bonds
+                ]
                 peptide_errors = sorted(set(kept_pep + rechecked_pep), key=lambda e: (e[0], e[1]))
+
+            dirty_bond_set = set(masked_bad_indexes)
+            kept_bond = [item for item in bond_errors if item[0] not in dirty_bond_set]
+            rechecked_bond = find_bond_length_errors(
+                system, residue_indexes=masked_bad_indexes
+            )
+            bond_errors = sorted(kept_bond + rechecked_bond, key=lambda item: (item[0], item[1]))
+
+        unary_geom_bad = (
+            {idx for idx, _ in bond_errors}
+            | {idx for idx, _ in incorrect_chiral_centers}
+            | {idx0 for idx0, idx1 in clashes if idx0 == idx1 and idx0 >= 0}
+        )
+        for idx in isolated_ood_candidates:
+            if idx not in unary_geom_bad:
+                isolated_resample_counts.pop(idx, None)
+            elif (
+                isolated_resample_counts.get(idx, 0) >= stagnation_threshold
+                and idx not in unfixable_isolated_res
+            ):
+                unfixable_isolated_res.add(idx)
+                seq = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
+                logger.warning(
+                    f"Isolated single-residue {seq}:{idx} (NTER|CTER, 0 CA neighbors) "
+                    f"remained unresolvable after {stagnation_threshold} resampling attempts; "
+                    "halting resampling for it."
+                )
+
+        unattached_caps = _find_unattached_cap_residues()
+        for r_idx in list(cap_tether_attempts):
+            if r_idx not in unattached_caps:
+                cap_tether_attempts.pop(r_idx, None)
+            elif cap_tether_attempts[r_idx] >= cap_tether_max_attempts:
+                exhausted_cap_tethers.add(r_idx)
+                unattached_caps.discard(r_idx)
+                seq = RESIDUE_TYPE_DECODER[int(system.residue_types[r_idx])]
+                logger.warning(
+                    f"Terminal cap tether on {seq}:{r_idx} remained > 1.8 A after "
+                    f"{cap_tether_max_attempts} attempts; stopping cap-distance resampling."
+                )
 
         # Populate fix_mask
         for p0, p1 in penetrations:
@@ -716,6 +989,12 @@ def run_refinement(
         for p_i, n_i, _ in peptide_errors:
             fix_mask[p_i] = True
             fix_mask[n_i] = True
+        for idx, _ in bond_errors:
+            fix_mask[idx] = True
+        for idx in unattached_caps:
+            fix_mask[idx] = True
+        for idx in unfixable_isolated_res:
+            fix_mask[idx] = False
 
         # Detailed logging at DEBUG/INFO
         for idx1, idx2 in penetrations:
@@ -737,13 +1016,18 @@ def run_refinement(
             seq0 = RESIDUE_TYPE_DECODER[int(system.residue_types[p_i])]
             seq1 = RESIDUE_TYPE_DECODER[int(system.residue_types[n_i])]
             logger.debug(f"Peptide geometry error between {seq0}:{p_i} and {seq1}:{n_i} ({reason})")
+        for idx, reason in bond_errors:
+            seq = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
+            logger.debug(f"Bond length error in {seq}:{idx}:{reason}")
 
         bad_ring_count = len({ring_descriptors[item[0]].residue_index for item in penetrations})
         bad_clash_res = len({idx for pair in clashes for idx in pair if idx >= 0})
+        bad_bond_res = len({idx for idx, _ in bond_errors})
         ring_score = (bad_ring_count / len(ring_residue_idxs) * 100.0) if ring_residue_idxs else 0.0
         clash_score = (bad_clash_res / num_residues * 100.0) if num_residues > 0 else 0.0
         chirality_score = (num_chiral_bad / num_chiral_centers * 100.0) if num_chiral_centers > 0 else 0.0
         peptide_score = (len(peptide_errors) / num_peptide_bonds * 100.0) if num_peptide_bonds > 0 else 0.0
+        bond_score = (bad_bond_res / num_residues * 100.0) if num_residues > 0 else 0.0
 
         line = f"Iteration: {iterations:6} | Ring: {ring_score:5.2f}%"
         if check_clashes:
@@ -751,9 +1035,11 @@ def run_refinement(
         line += f" | Chiral: {chirality_score:5.2f}%"
         if check_peptide:
             line += f" | Peptide: {peptide_score:5.2f}%"
+        line += f" | Bond: {bond_score:5.2f}%"
         line += f" | Bad rings: {bad_ring_count} | Bad res: {bad_clash_res} | Bad chiral: {num_chiral_bad}"
         if check_peptide:
             line += f" | Bad pep: {len(peptide_errors)}"
+        line += f" | Bad bond: {len(bond_errors)}"
         logger.info(line)
 
         if on_iteration is not None:
@@ -764,18 +1050,23 @@ def run_refinement(
                     "clash_score": clash_score,
                     "chirality_score": chirality_score,
                     "peptide_score": peptide_score,
+                    "bond_score": bond_score,
                     "bad_rings": bad_ring_count,
                     "bad_clashes": len(clashes),
                     "bad_chiral": num_chiral_bad,
                     "bad_peptide": len(peptide_errors),
+                    "bad_bonds": len(bond_errors),
                 }
             )
 
         bad_indexes = np.flatnonzero(fix_mask).tolist()
 
         if len(bad_indexes) == 0:
-            logger.info("Fixing structure artifacts finished")
-            converged = True
+            if unfixable_isolated_res or unfixable_peptide_bonds:
+                converged = False
+            else:
+                logger.info("Fixing structure artifacts finished")
+                converged = True
             break
 
         if iterations >= max_iters:
@@ -787,6 +1078,7 @@ def run_refinement(
                     ("ring penetrations", len(penetrations)),
                     ("chirality errors", num_chiral_bad),
                     ("peptide errors", len(peptide_errors) if check_peptide else 0),
+                    ("bond length errors", len(bond_errors)),
                 )
                 if cnt > 0
             ]
@@ -837,6 +1129,8 @@ def run_refinement(
                     binary_partners.setdefault(n_i, set()).add(p_i)
             for idx, _ in incorrect_chiral_centers:
                 unary_bad.add(idx)
+            for idx, _ in bond_errors:
+                unary_bad.add(idx)
 
             masked_bad_set = set(masked_bad_indexes)
             binary_u_threshold = max(2, stagnation_threshold // 2)
@@ -861,6 +1155,12 @@ def run_refinement(
                     seq = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
                     logger.info(f"Regenerating existing residue {seq}:{idx} (anti-starvation)")
                 masked_bad_indexes = sorted(masked_bad_set | set(to_unmask))
+
+        for idx in masked_bad_indexes:
+            if idx in isolated_ood_candidates and idx in unary_geom_bad:
+                isolated_resample_counts[idx] = isolated_resample_counts.get(idx, 0) + 1
+            if idx in unattached_caps:
+                cap_tether_attempts[idx] = cap_tether_attempts.get(idx, 0) + 1
 
         logger.info(f"Regenerating {len(masked_bad_indexes)} residues")
 
@@ -898,6 +1198,7 @@ def run_refinement(
                     device=device,
                     strength=config.guidance_strength,
                     start_step=_start_step,
+                    terminal_caps=caps,
                 )
 
             guidance_factory = _make_guidance
@@ -911,11 +1212,14 @@ def run_refinement(
         system.heavy_coordinates[masked_bad_indexes] = new_coordinates
 
         # Always keep C-terminal OXT up to date even when hydrogens are inactive
-        place_oxt_atoms(system, residue_indexes=masked_bad_indexes)
+        place_oxt_atoms(system, residue_indexes=masked_bad_indexes, terminal_caps=caps)
 
         if hydrogens_active:
             updated_h_residues = update_hydrogen_coordinates(
-                system, residue_indexes=masked_bad_indexes, place_oxt=False
+                system,
+                residue_indexes=masked_bad_indexes,
+                place_oxt=False,
+                terminal_caps=caps,
             )
             dirty_indexes = sorted(set(masked_bad_indexes) | set(updated_h_residues))
         else:
@@ -929,6 +1233,13 @@ def run_refinement(
         if keep_intermediate and output_path is not None and write_intermediate is not None:
             write_intermediate(system, _iter_suffix(iterations))
 
+    final_peptide_errors = find_peptide_geometry_errors(system) if check_peptide else []
+    final_peptide_score = (
+        (len(final_peptide_errors) / num_peptide_bonds * 100.0)
+        if num_peptide_bonds > 0
+        else 0.0
+    )
+
     report = QualityReport(
         num_residues=num_residues,
         num_chains=system.num_chains,
@@ -940,17 +1251,26 @@ def run_refinement(
         num_clashes=len(clashes),
         num_unfixable_ca_clashes=len(unfixable_ca_clashes),
         num_chirality_errors=len(incorrect_chiral_centers),
-        num_peptide_errors=len(peptide_errors),
+        num_peptide_errors=len(final_peptide_errors),
+        num_bond_errors=len(bond_errors),
         ring_score_pct=round(ring_score, 3),
         clash_score_pct=round(clash_score, 3),
         chirality_score_pct=round(chirality_score, 3),
-        peptide_score_pct=round(peptide_score, 3),
+        peptide_score_pct=round(final_peptide_score, 3),
+        bond_score_pct=round(bond_score, 3),
         disulfide_bonds=disulfides,
         penetrations=[(ring_descriptors[p[0]].residue_index, p[1]) for p in penetrations],
         clashes=clashes,
         unfixable_ca_clashes=sorted(unfixable_ca_clashes),
         chirality_errors=incorrect_chiral_centers,
-        peptide_errors=peptide_errors,
+        peptide_errors=final_peptide_errors,
+        bond_errors=bond_errors,
+    )
+
+    converged = (
+        report.total_artifacts == 0
+        and len(unfixable_isolated_res) == 0
+        and len(unfixable_peptide_bonds) == 0
     )
 
     if config.strict and not converged:
@@ -958,7 +1278,8 @@ def run_refinement(
             f"Refinement reached max_iterations={max_iters} with {report.total_artifacts} "
             f"unresolved artifact(s) (clashes={report.num_clashes}, "
             f"penetrations={report.num_ring_penetrations}, "
-            f"chirality={report.num_chirality_errors}, peptide={report.num_peptide_errors})."
+            f"chirality={report.num_chirality_errors}, peptide={report.num_peptide_errors}, "
+            f"bond={report.num_bond_errors})."
         )
 
     return iterations, converged, report
