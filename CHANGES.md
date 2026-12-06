@@ -1,5 +1,23 @@
 # Changes
 
+## 1.3.2 - 2026-12-06
+
+Changes since version 1.3.1:
+
+### Breaking changes
+
+- **`--report FILE` requires an explicit path**: Removed bare `--report` auto-naming so `--report` can no longer consume or overwrite positional input files, and added upfront validation for empty, unwritable, or colliding report/output paths.
+- **`InputFileError` hierarchy**: Stopped subclassing `FileNotFoundError` so malformed-file and directory errors report the true parser diagnostic instead of a misleading "No such file or directory" message.
+
+### Fixes
+
+- **Quality checks & isolated residues**: Added intra-residue covalent bond-length checks (`[0.85, 1.90] Å`, `2.15 Å` for sulfur) to `check_quality` and structure refinement, plus explicit warnings and stagnation guards for isolated single-residue (`NTER | CTER`) fragments; aligned final reports and `--strict` with canonical `[1.15, 1.55] Å` peptide bounds and enforced `--strict` even with `--skip-fix-structure` or after energy minimization.
+- **PDB/mmCIF I/O & metadata**: Preserved `HG`/`1HG`/`HE` protein hydrogens in element-less PDBs; fixed mmCIF reserved-token quoting, case-insensitive STAR keywords/tags, ESD uncertainties, multi-`data_` block separation, and non-protein `ATOM` passthrough ordering; preserved per-frame `CRYST1` unit cells across multi-`MODEL` PDB I/O; guarded against `NaN`/`Inf`, PDB fixed-width overflows, truncated/corrupt `.gz` streams, free `HETATM MSE` ligands, altloc microheterogeneity, pre-`MODEL` atoms, and `System.from_ca_coords()` protonation/validation edge cases.
+- **Refinement, chemistry & terminal caps**: Recognized covalently bonded `ACE`/`NME` caps across clash detection, guided refinement, hydrogen/OXT placement, and OpenMM obstacles; synchronized incremental disulfide dirty sets and unmasked follower amide hydrogens; isolated unfixable `CA–HETATM` masks per obstacle; fixed `--skip-sampling` hydrogen placement, pre-existing `OXT` preservation, `PRO` shared-vertex ring exclusion, expanded incremental clash radii, and `> 5.0 Å` unfixable peptide-gap guards.
+- **Trajectories, SDEdit & Python API**: Fixed `--check-only` with `--all-models`/`-t`, trajectory residue matching alongside free amino-acid `HETATM` ligands, per-frame `chain_break_cutoff` updates for `mdtraj`/`MDAnalysis`, `--warm-start-step` validation/reporting, `seed=None` RNG isolation, 64-bit seed validation, `config=` + keyword conflict checks, and multi-model error consistency.
+- **OpenMM minimization**: Fixed triclinic PBC cutoff clamping via perpendicular box heights with lattice reduction and box validation; prevented `CYM` and skipped single-residue cysteines from losing `HG` without a disulfide bond; checked per-residue hydrogen completeness with `--skip-add-hydrogen`; fixed blank-element obstacle VdW inference, `CUDA`/`OpenCL`/`Reference` fallback, singular-overlap `NaN` guards, direct `minimize_energy()` validation, OpenMM `ValueError` wrapping, and `-v` iteration logging.
+- **CLI & terminal UI**: Added upfront validation for output paths, device targets, and incompatible flag combinations (`--all-models` with `--num-samples`, `--temporal-coherence` without trajectory); warned when `--precision fp16` falls back on CPU/MPS; fixed `--ascii` panel alignment on wide/Unicode filenames, narrow terminal layout, and timing percentage edge cases.
+
 ## 1.3.1 - 2026-12-05
 
 Changes since version 1.3.0:
