@@ -165,7 +165,7 @@ TER
 
 ### Preserved metadata, `HETATM` / non-protein records, and multi-model inputs
 
-CGBack preserves original chain IDs, residue numbering (including Hybrid-36 beyond 9999), insertion codes, protein B-factors/pLDDT & occupancies, `CRYST1` / mmCIF `_cell` unit cells, and both `HETATM` and non-protein `ATOM` records (such as DNA/RNA, `ACE`/`NME` caps, ligands, ions, or waters) across `.pdb`, `.cif`, `.pdb.gz`, and `.cif.gz` files. Preserved non-protein atoms are treated as rigid steric obstacles during both structure refinement and OpenMM energy minimization.
+CGBack preserves original chain IDs, residue numbering (including Hybrid-36 beyond 9999), insertion codes, protein B-factors/pLDDT & occupancies, `CRYST1` / mmCIF `_cell` unit cells, and both `HETATM` and non-protein `ATOM` records (such as DNA/RNA, `ACE`/`NME` caps, ligands, ions, or waters) across `.pdb`, `.cif`, `.pdb.gz`, and `.cif.gz` files. Preserved non-protein atoms are treated as rigid steric obstacles during both structure refinement and OpenMM energy minimization, while covalently bonded `ACE`/`NME` terminal caps are recognized automatically.
 
 For multi-`MODEL` PDB or mmCIF inputs, CGBack parses the first model by default and warns if additional models are present; pass `--all-models` to backmap every model (optionally with `--temporal-coherence` for SDEdit warm-start trajectories).
 
@@ -207,7 +207,7 @@ Compressed formats, JSON quality reports, and check-only auditing:
 
 ```bash
 cgback input.pdb.gz -o out.cif.gz --report report.json  # writes JSON quality & timing report to report.json
-cgback existing_all_atom.pdb --check-only --strict       # audit clashes/rings/chirality/peptide geometry
+cgback existing_all_atom.pdb --check-only --strict       # audit clashes/rings/chirality/bonds/peptide geometry
 ```
 
 Multi-model trajectories, SDEdit temporal coherence, and multi-conformer ensembles:

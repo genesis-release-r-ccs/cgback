@@ -20,7 +20,7 @@ Hide
 Type "cp tests/data/cg_1yiw.cif 1yiw_cg.cif && clear" Enter
 Show
 
-Type "cgback 1yiw_cg.cif -o 1yiw_aa.pdb -m M -d cuda --report"
+Type "cgback 1yiw_cg.cif -o 1yiw_aa.pdb -m M -d cuda --report 1yiw_aa.json"
 Sleep 600ms
 Enter
 Sleep 4s

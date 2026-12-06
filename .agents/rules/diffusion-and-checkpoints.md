@@ -14,6 +14,7 @@ description: "Constraints for diffusion models, EGNN layers, noise schedulers, g
   - `collate_fn` casts `num_h` and `num_u` to `torch.int32` (never `uint8`) and offsets edge indices `e` safely; streaming denoising keeps `O(batch)` graph memory and supports `EdgeBudgetBatchSampler` (`--max-edges`).
   - Under `torch.autocast` (`bf16`/`fp16`), cast scattered message tensors to match the destination accumulator dtype before `index_add_` (e.g. `msg.to(h.dtype)` / `msg.to(x.dtype)` in `egnn.py`).
 - **Preserve determinism and library/CLI boundaries**:
-  - Use local `torch.Generator` (including explicit `generator=...` on `DataLoader`) + `torch.random.fork_rng` on model init so `Backmapper` never mutates global Python/NumPy/PyTorch RNGs.
+  - Use a local `torch.Generator` (seeded via `os.urandom` when `seed=None`, including explicit `generator=...` on `DataLoader`) + `torch.random.fork_rng` on model init so `Backmapper` never mutates global Python/NumPy/PyTorch RNGs.
+  - Validate 64-bit seeds, output/report paths, device indices, and incompatible CLI/config combinations upfront; require an explicit file path for `--report FILE` (no optional bare auto-naming) and warn when `--precision fp16` falls back on CPU/MPS.
   - Keep `Backmapper` reusable, lazily loaded, and library-safe (`NullHandler` logging, no `sys.exit`): raise typed `CGBackError` subclasses in library code and translate errors to non-zero `sys.exit(1)` only at the CLI boundary in `backmapper_app.py`.
-  - All CLI terminal output (zero-dependency `isolf`-style `ui.py`) writes strictly to `stderr`; never depend on `rich`.
+  - All CLI terminal output (zero-dependency `isolf`-style `ui.py`, ASCII/narrow-terminal safe) writes strictly to `stderr`; never depend on `rich`.

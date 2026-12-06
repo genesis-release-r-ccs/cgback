@@ -16,8 +16,8 @@ Consult [model-contracts.md](./references/model-contracts.md) for the exact 60-d
 
 Before changing any model, scheduler, or graph-building code:
 1. Verify whether the change affects `state_dict` keys or tensor shapes in `Diffuser` (`features_embedding`, `egnn`) or `CompleteLocalFrameEGNN`. Packaged slim `.pt` files in `src/cgback/checkpoints/` must load cleanly with `weights_only=True` without `RuntimeError`.
-2. Note that `Diffuser` uses `CompleteLocalFrameEGNN` (preserving its batch-mean centering for `v1.2.x` checkpoint fidelity), while `tests/test_egcl.py` and `tests/test_egnn.py` cover both `EGCL`/`EGNN` and `CompleteLocalFrameEGCL`/`CompleteLocalFrameEGNN`. Keep both families numerically stable and tested.
-3. Verify graph node ordering: `ProteinDataset` places `num_h` target heavy atoms first (`N`, `C`, `O`, sidechain; no `CA` or `OXT`) and `num_u` fixed `CA` context nodes second (central `CA` at `w[0]`, shifted to origin). `Backmapper.coordinates_from_batches` unpacks `batch.xw` assuming this exact layout.
+2. Note that `Diffuser` uses `CompleteLocalFrameEGNN` with `center_batch=False` (`m = 0`, CA-centered origin since `v1.3.0`) for strict batch-size invariance and `sqrt(u + 1e-12)` backward stability, while `tests/test_egcl.py` and `tests/test_egnn.py` cover both `EGCL`/`EGNN` and `CompleteLocalFrameEGCL`/`CompleteLocalFrameEGNN`. Keep both families numerically stable and tested.
+3. Verify graph node ordering: `ProteinDataset` places `num_h` target heavy atoms first (`N`, `C`, `O`, sidechain; no `CA` or `OXT`) and `num_u` fixed `CA` context nodes second (central `CA` at `w[0]`, shifted to origin). `Backmapper._scatter_batch_coordinates` unpacks `batch.xw` assuming this exact layout.
 
 ## 2. Device, Dtype & Determinism Checklist
 
@@ -26,7 +26,7 @@ Before changing any model, scheduler, or graph-building code:
 - **Batch collation**: `collate_fn` concatenates graphs, offsets `e`, builds binary `mask` (`1` for target atoms, `0` for `CA` context), and stores `num_h`/`num_u` as `torch.int32` (never `uint8`).
 - **Hoisted static projection**: `Diffuser` projects static `hu` features once per sampling call and adds the per-step time contribution inside the denoising loop.
 - **Library & CLI boundaries**: Keep `Backmapper` reusable without `argparse.Namespace` or `sys.exit`; raise typed `CGBackError` subclasses in library code and exit with code `1` only in `backmapper_app.py`.
-- **RNG stability**: Avoid introducing extra `np.random` or `torch.randn` calls in `ProteinDataset`, `Diffuser.sample`, or `Backmapper.fix_structure`, as they shift golden coordinates.
+- **RNG stability**: Use a local `torch.Generator` (seeded via `os.urandom` when `seed=None`) and avoid introducing extra random draws in `ProteinDataset`, `Diffuser.sample`, or `refinement.py`, as they shift golden coordinates.
 
 ## 3. Validate
 

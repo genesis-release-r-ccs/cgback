@@ -32,7 +32,7 @@ Each node feature vector `hu` has **60 dimensions** (one-hot concatenation):
   - Coordinates `x` and `w` are translated by subtracting `w[0]` (central `CA`).
   - Edges `e`: fully connected directed graph without self-loops, looked up from cached complete-graph edge templates by node count.
 - `collate_fn` converts `num_h` and `num_u` to `torch.int32`.
-- `Backmapper.coordinates_from_batches` unpacks each residue relative to `batch.xw[upper]` (central `CA`):
+- `Backmapper._scatter_batch_coordinates` unpacks each residue relative to `batch.xw[upper]` (central `CA`):
   - `slot 0` (`N`) <- `xw[lower]`
   - `slot 1` (`CA`) <- `0` (then shifted back by input `CA` in `Backmapper.sampling`)
   - `slots 2..3` (`C, O`) <- `xw[lower+1 : lower+3]`
@@ -42,10 +42,10 @@ Each node feature vector `hu` has **60 dimensions** (one-hot concatenation):
 ## Neural Architecture & Diffuser (`egnn.py`, `diffuser.py`, `schedulers.py`)
 
 - **`CompleteLocalFrameEGNN`** (active in `Diffuser`):
-  - Centers coordinates via batch mean (`c = x - mean(x, dim=0, keepdim=True)` — preserved intentionally in `v1.2.x` for checkpoint fidelity), passes through `num_layers - 1` full `CompleteLocalFrameEGCL` layers + 1 final layer with `invariant_update=False`, then adds back the mean.
-  - Builds edge-wise frame `(u1, u2, u3)` from `dx = xi - xj`, `xi x xj`, and `u1 x u2` (regularized with `1e-8`) and aggregates messages with `index_add_`.
+  - Uses CA-centered coordinates by default (`center_batch=False`, `m = 0`, introduced in `v1.3.0`) for strict batch-size invariance, passes through `num_layers - 1` full `CompleteLocalFrameEGCL` layers + 1 final layer with `invariant_update=False` (with final-layer edge pruning and fused `phi_u1/u2/u3`), and uses `sqrt(u + 1e-12)` backward stability.
+  - Builds edge-wise frame `(u1, u2, u3)` from `dx = xi - xj`, `xi x xj`, and `u1 x u2` (regularized with `1e-8`) and aggregates messages with `index_add_` (casting messages to accumulator dtype under autocast).
 - **`EGNN` / `EGCL`** (retained and unit-tested in `test_egcl.py`, `test_egnn.py`).
-- **`Diffuser`**: single DDPM reverse-diffusion module (`DDIM` and `--diffuser` were removed in `v1.2.0`; `DDPM` is kept as an alias if needed only where tested — check `diffuser.py`).
+- **`Diffuser`**: single DDPM reverse-diffusion module (`DDIM` and `--diffuser` were removed in `v1.2.0`) supporting streaming `O(batch)` sampling, SDEdit warm-start, and coupled reverse-diffusion guidance.
 - **`LinearScheduler` & `CosineScheduler`**:
-  - Register `_betas`, `_alphas`, `_alpha_bars` as module buffers; `Backmapper` uses `"cosine"`.
+  - Register `_betas`, `_alphas`, `_alpha_bars` as module buffers plus non-persistent precomputed reverse-step buffers (`persistent=False`, zero GPU syncs); `Backmapper` uses `"cosine"`.
   - Support scalar `t` (`(1,)`) and node-wise `t` (`(N,)`) with safe `t == 1` (`alpha_bar_prev = 1.0`) and non-mutating noise handling.

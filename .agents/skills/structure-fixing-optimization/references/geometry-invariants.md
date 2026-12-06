@@ -2,17 +2,12 @@
 
 ## Clash Detection (`src/cgback/clash.py`)
 
-- **Cutoff**: `_CLASH_DISTANCE_CUTOFF = 1.2` Å (`_CLASH_DISTANCE_CUTOFF_SQUARED = 1.44`), compared via squared Euclidean distance (`<= 1.44`) without `sqrt`. `NaN` coordinates yield `NaN` distances, and `NaN <= 1.44` evaluates to `False`.
-- **Neighbor list**: `build_clash_neighbor_list(system, cutoff=20.0)` queries `scipy.spatial.KDTree` on `CA` coordinates (`BACKBONE_ATOM_TYPE_ENCODER["CA"] == 1`) and returns `int32` pairs sorted lexicographically by `(i, j)`.
-- **Batching & incremental updates**: `find_clashes` processes `neighbor_list` in chunks of `_CLASH_BATCH_SIZE = 4096` and short-circuits across heavy-heavy (`dr`), hydrogen-hydrogen (`dh`), heavy-hydrogen (`drh`), and hydrogen-heavy (`dhr`). `update_clashes` re-evaluates only neighbor pairs touching dirty residues.
-- **Chain-aware adjacent-residue masking** (`abs(i - j) == 1 and chain_ids[i] == chain_ids[j]`, identical in scalar `find_clash` and vectorized `_mark_adjacent_*_mask`):
-  - **Heavy-heavy (`dr`)**: masks `[:5, :]` and `[:, :5]` (backbone `N, CA, C, O, OXT`).
-  - **Hydrogen-hydrogen (`dh`)**:
-    - For `i`: `GLY` masks `[:, :]`; `PRO` masks `[:3, :]`; other residues mask `[:5, :]`.
-    - For `j`: `GLY` masks `[:, :]`; `PRO` masks `[:, :3]`; other residues mask `[:, :5]`.
-  - **Heavy-hydrogen (`drh`)**: masks `[:5, :]` on `i`, plus for `j`: `GLY` masks `[:, :]`, `PRO` masks `[:, :3]`, other residues mask `[:, :5]`.
-  - **Hydrogen-heavy (`dhr`)**: for `i`: `GLY` masks `[:, :]`, `PRO` masks `[:3, :]`, other residues mask `[:5, :]`; plus `[:, :5]` on `j`.
-- **`HETATM` steric obstacles**: `build_hetatm_tree`, `find_hetatm_clash`, and `find_hetatm_clashes` detect clashes between protein heavy/hydrogen atoms and passthrough `System.hetatm_coordinates` within `1.2 Å` by default.
+- **Pair-class cutoffs**: Heavy–heavy `1.6 Å` (`2.56 Å²`), heavy–H and H–H `1.2 Å` (`1.44 Å²`), compared via squared Euclidean distance without `sqrt`. `NaN` coordinates yield `NaN` distances, which evaluate to `False`.
+- **Atom-level `cKDTree` & incremental updates**: `find_clashes` uses atom-level `cKDTree` queries (including intra-residue clashes), while `update_clashes` re-evaluates neighbor pairs touching dirty residues (using an expanded incremental CA cutoff so long sidechain clashes are never missed).
+- **Exact topological exclusions (`src/cgback/topology.py`)**:
+  - Excludes only exact 1–2 and 1–3 bonded pairs (`INTRA_BONDED_*` intra-residue and `CROSS_PEPTIDE_*` across same-chain adjacent residues gated by `chain_ids` AND `loc_types` CTER/NTER), plus detected disulfide `SG–SG` bonds.
+  - Excludes covalently bonded `ACE`/`NME` terminal-cap atoms (`TerminalCaps`, mapped cleanly from `hetatm_records` to `hetatm_coordinates`).
+- **`HETATM` steric obstacles & anti-starvation**: `build_hetatm_tree`, `find_hetatm_clash`, `find_hetatm_clashes`, and `find_unfixable_ca_clashes` detect clashes between protein atoms and passthrough `System.hetatm_coordinates`, isolating unfixable `CA–HETATM` masks per obstacle `(res_i, orig_het_idx)` so fixable sidechain clashes on the same residue are not hidden.
 
 ## Ring Penetration Detection (`src/cgback/penetration.py`, `src/cgback/topology.py`)
 
@@ -22,27 +17,28 @@
   - `PRO`: 1 ring (`N, CA, CB, CG, CD`)
   - `TRP`: 2 rings (`CG, CD1, NE1, CE2, CD2` and `CD2, CE2, CZ2, CH2, CZ3, CE3`)
   - `TYR`: 1 ring (`CG, CD1, CE1, CZ, CE2, CD2`)
-- **Neighbor list**: `build_ring_neighbor_list(system, indexes, cutoff=10.0)` performs a single batched `KDTree.query_ball_point(ca_ring, r=cutoff)`, excludes self (`jdx != idx`), sorts neighbor residue indices, and pads rows with `-1` (`int32`).
-- **Bonds checked per neighbor**: All intra-residue heavy-heavy bonds (including `GLN` `CD–NE2` and `GLU` `CD–OE2`), heavy-hydrogen bonds, and inter-residue same-chain peptide bonds `C[i]–N[i+1]` (`_has_peptide_bond`), skipping any bond containing `NaN`.
+- **Neighbor list & culling**: `build_ring_neighbor_list(system, indexes, cutoff=15.0)` performs batched `cKDTree.query_ball_point` with bounding-sphere culling and a reverse neighbor index.
+- **Bonds checked per neighbor**: All intra-residue heavy-heavy bonds (including `GLN` `CD–NE2` and `GLU` `CD–OE2`), heavy-hydrogen bonds, disulfide `SG–SG` bonds, and both endpoints of inter-residue same-chain peptide bonds `C[i]–N[i+1]` (excluding `PRO`'s shared-vertex `C[r-1]–N[r]` bond), skipping any bond containing `NaN`.
 - **Incremental updates**: `update_penetrations` re-evaluates only ring descriptors whose ring residue or neighbor residues are in the dirty set.
 
-## Hydrogen/OXT Placement & Chirality (`src/cgback/hydrogen.py`, `src/cgback/topology.py`)
+## Hydrogen/OXT Placement, Bond Lengths, Peptide Geometry & Chirality (`src/cgback/hydrogen.py`, `src/cgback/topology.py`)
 
-- **Trigger & incremental mode**: `update_hydrogen_coordinates(system, indexes=None)` processes masked residues (or only the specified `indexes`, including `idx + 1` same-chain amide neighbors when called from `fix_structure`).
+- **Trigger & incremental mode**: `update_hydrogen_coordinates(system, residue_indexes=None)` processes masked residues or specified `residue_indexes`, syncing disulfide-partner `HG` atoms and unmasked follower (`idx + 1`) amide `H` atoms.
 - **Geometry & chemistry**:
-  - Element-accurate X–H bond lengths (`C–H 1.09 Å`, `N–H 1.01 Å`, `O–H 0.96 Å`, `S–H 1.34 Å`).
-  - Unit-normalized tetrahedral `calculate_cx3h1`, zero-norm guards (`_safe_normalize`), and consistent `ASN`/`GLN` amide hydrogen placement.
-  - Histidine preserves existing `HD1`/`HE2` presence (defaulting to `HD1` if neither is present).
-  - Disulfide-bonded cysteines (`detect_disulfide_residues`) skip `HG`.
-  - Non-`NTER` non-`PRO` residues place amide `H` using `idx - 1` backbone `C` on the same chain; `CTER` places `OXT` at `1.24 Å`.
-- **Chirality checks (`find_incorrect_chiral_centers(system, indexes=None)`)**:
-  - Skips `GLY`. Checks `CA(L)` for all non-`GLY`, `ILE CB(S)`, and `THR CB(R)` (handling `NaN` safely and supporting incremental `indexes`).
+  - Element-accurate X–H bond lengths (`C–H 1.09 Å`, `N–H 1.01 Å`, `O–H 0.96 Å`, `S–H 1.34 Å`), unit-normalized tetrahedral `calculate_cx3h1`, and zero-norm guards.
+  - Preserves explicit protonation states (`HID`/`HIE`/`HIP`/`CYX`/`CYM`/`ASH`/`GLH`/`LYN`) and respects covalently bonded `ACE`/`NME` caps (skipping N-term `H1–H3` on `ACE`-capped termini and `OXT` on `NME`-capped termini).
+  - Protonation-aware disulfide detection excludes `CYM` (and single-residue cysteines when excluded from OpenMM) from `HG` stripping.
+  - `place_oxt_atoms` (`1.24 Å`) is decoupled from `--skip-add-hydrogen` and preserves existing finite `OXT` when `--skip-sampling` is active.
+- **Quality checks**:
+  - **Covalent bond lengths (`find_bond_length_errors`)**: Flags intra-residue heavy-atom bonds outside `[0.85, 1.90] Å` (`2.15 Å` for sulfur bonds); evaluated in both `check_quality` and `run_refinement`.
+  - **Chirality (`find_incorrect_chiral_centers`)**: Skips `GLY`; checks `CA(L)` for non-`GLY`, `ILE CB(S)`, and `THR CB(R)` with planar (`== 0`) and `NaN` guards.
+  - **Peptide geometry (`find_peptide_geometry_errors`)**: Checks canonical `C–N` in `[1.15, 1.55] Å` (refinement uses an internal `0.005 Å` margin on mutable bonds, never leaked to final `QualityReport` or `--strict`) and non-`PRO` *cis*-`ω` (`|ω| < 90°`).
 
-## Iterative `Backmapper.fix_structure` Loop (`src/cgback/backmapper.py`)
+## Iterative Guided Refinement (`src/cgback/refinement.py`)
 
 1. Reuses the already-loaded model when `fix_structure_model == model` (otherwise loads `fix_structure_model`).
-2. Precomputes `ring_residue_idxs`, `num_chiral_centers`, `neighbor_clash_list`, `hetatm_tree`, `ring_neighbor_list`, and `ring_descriptors`.
-3. Runs full detection on iteration 0, then incremental dirty-set updates (`update_penetrations`, incremental chirality, `update_clashes` + `HETATM` clashes) on subsequent iterations.
-4. Stops when `bad_indexes` is empty or `iterations == fix_structure_max_iterations` (warning on unsolved penetrations, chirality centers, and clashes).
-5. Prefers regenerating masked bad residues (`system.heavy_mask[index] == True`); if none are masked, unlocks `bad_indexes`.
-6. Draws fresh `x_T` noise for `masked_bad_indexes`, runs lazy subset `ProteinDataset` + `self.sampling`, updates `system`, incrementally refreshes hydrogens (for regenerated residues + same-chain `idx + 1` amide neighbors) and affected `ring_descriptors`.
+2. Detects unfixable `CA–CA`, per-obstacle `CA–HETATM`, and `> 5.0 Å` peptide gaps upfront; emits explicit warnings and stagnation guards for isolated single-residue (`NTER | CTER`) fragments.
+3. Runs full detection on iteration 0, then incremental dirty-set updates (including disulfide symmetric-difference sync `prev_ss ^ curr_ss`) on subsequent iterations.
+4. Prefers regenerating masked bad residues (`system.heavy_mask[index] == True`); if none are masked, unlocks `bad_indexes`.
+5. Draws fresh `x_T` noise for `masked_bad_indexes`, runs lazy subset `ProteinDataset` + `Diffuser.sample` with coupled obstacle, cap-tether & peptide-tether guidance (`build_guidance_fn`, toggleable via `RefinementConfig(guided=...)`), updates `system`, and refreshes hydrogens and affected descriptors.
+6. Computes final `QualityReport` with canonical bounds and enforces `--strict` (`RefinementError`) even when `--skip-fix-structure` is set or after Stage 5 minimization.

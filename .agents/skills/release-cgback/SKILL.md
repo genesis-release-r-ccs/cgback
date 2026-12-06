@@ -15,8 +15,9 @@ description: >-
 
 1. Bump `version` in `pyproject.toml`.
 2. Add a concise, dated release section in `CHANGES.md` (~10–15 short user-facing bullets grouped by Breaking changes, Features, Performance, Fixes and packaging; avoid exhaustive internal filenames or symbol lists).
-3. Audit `README.md` (which renders as the PyPI project page): verify dependency floors, extras, CLI examples, and any Python API snippets by executing them live. Match existing heading/emoji style and keep the AI-assisted development disclosure brief and version-agnostic. Ensure any embedded raw image/GIF URLs point to the **public** mirror `https://raw.githubusercontent.com/genesis-release-r-ccs/cgback/main/...` (not private `bondrewd/cgback`) and verify HTTP 200 with `curl -sI` once `main` is pushed to `sugitalab`.
-4. Refresh `AGENTS.md` and `.agents/` if architecture, CLI flags, checkpoints, or workflows changed. Confirm `[tool.hatch.build.targets.sdist]` still excludes `/.agents`, `/AGENTS.md`, and `/assets`.
+3. Audit `README.md` (which renders as the PyPI project page): verify dependency floors, extras, CLI examples, and any Python API snippets by executing them live. Match existing heading/emoji style and keep the AI-assisted development disclosure brief and version-agnostic. Ensure any embedded raw image/GIF URLs point to the **public** mirror `https://raw.githubusercontent.com/genesis-release-r-ccs/cgback/main/...` (not a private development remote) and verify HTTP 200 with `curl -sI` once `main` is pushed to `sugitalab`.
+4. If CLI flags, banner output, or version changed, update `assets/demo.tape` and regenerate `assets/demo.gif` after bumping and syncing the release version into the local environment.
+5. Refresh `AGENTS.md` and `.agents/` if architecture, CLI flags, checkpoints, or workflows changed, keeping them general and free of credentials or host-specific details. Confirm `[tool.hatch.build.targets.sdist]` still excludes `/.agents`, `/AGENTS.md`, and `/assets`.
 
 ## 2. Synchronize Lockfiles
 
@@ -50,11 +51,11 @@ git checkout work
 git push origin main work
 ```
 
-Wait for `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest`, and `openmm-integration`) to pass before publishing to PyPI. Because the workspace has two remotes (`origin` = private `bondrewd/cgback`, the default; `sugitalab` = public `genesis-release-r-ccs/cgback`), pass `-R bondrewd/cgback` to `gh` (or run `gh repo set-default bondrewd/cgback` once). With a minimal Fine-Grained PAT (`Actions: Read-only`, `Metadata: Read-only`), **use `--json` rather than bare `gh run view <id>`** (bare `gh run view` queries `/check-runs/.../annotations` and fails with HTTP 403):
+Wait for `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest`, and `openmm-integration`) to pass before publishing to PyPI. If multiple GitHub remotes are configured, pass `-R <owner>/<repo>` to `gh` (or set a default with `gh repo set-default`). When using read-only CI tokens, prefer `--json` over bare `gh run view <id>` to avoid extra check-run annotation queries:
 
 ```bash
-gh run list -R bondrewd/cgback --branch main --limit 5 --json databaseId,status,conclusion,headSha,url
-gh run view <RUN_ID> -R bondrewd/cgback --json jobs,status,conclusion
+gh run list --branch main --limit 5 --json databaseId,status,conclusion,headSha,url
+gh run view <RUN_ID> --json jobs,status,conclusion
 ```
 
 Once CI is green on `main`, mirror `main` to the public `sugitalab` remote so any updated `README.md` / `assets/` URLs resolve with HTTP 200 before publishing:

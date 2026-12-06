@@ -60,7 +60,7 @@ uv run pytest
 
 `tests/test_backmapper.py` compares generated outputs against fixtures in `tests/data/`:
 - Non-coordinate columns and non-`ATOM` records (`TER`, `END`, `CRYST1`, `HETATM`, mmCIF headers) are compared for **exact** string equality.
-- Neural full-pipeline golden cases use `abs_tol=1e-2` (to tolerate 0.001 Å cross-CPU/BLAS rounding across Linux/macOS/Windows CI), while deterministic geometry-only cases (e.g. `skip_backmapping`) use `abs_tol=1e-3`, alongside physical-invariant assertions (0 clashes, 0 penetrations, 0 chirality errors, 0 peptide errors, valid `C[i]-N[i+1]` peptide bond lengths).
+- Neural full-pipeline golden cases use `abs_tol=1e-2` (to tolerate 0.001 Å cross-CPU/BLAS rounding across Linux/macOS/Windows CI), while deterministic geometry-only cases (e.g. `skip_backmapping`) use `abs_tol=1e-3`, alongside physical-invariant assertions (0 clashes, 0 penetrations, 0 chirality errors, 0 covalent bond-length errors, 0 peptide errors, valid `C[i]-N[i+1]` peptide bond lengths).
 - Do not loosen tolerances or regenerate `tests/data/` fixtures to hide unintended numerical drift.
 
 ## 4. CLI & Python API Smoke Tests
