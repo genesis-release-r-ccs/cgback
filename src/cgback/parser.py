@@ -136,8 +136,8 @@ def _open_read(path: Path) -> TextIO:
 
 def _open_write(path: Path) -> TextIO:
     if _is_gzip_path(path):
-        return gzip.open(path, "wt", encoding="utf-8")
-    return open(path, "w", encoding="utf-8")
+        return gzip.open(path, "wt", encoding="utf-8", newline="\n")
+    return open(path, "w", encoding="utf-8", newline="\n")
 
 
 def make_intermediate_path(output_path: str | Path, suffix: str) -> Path:
