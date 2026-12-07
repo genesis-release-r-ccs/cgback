@@ -301,7 +301,7 @@ def build_guidance_fn(
     device: torch.device,
     strength: float = 0.25,
     start_step: int = 10,
-    obstacle_cutoff: float = 2.0,
+    obstacle_cutoff: float = 2.5,
     max_step_norm: float = 0.35,
     terminal_caps: TerminalCaps | None = None,
     disulfide_pairs: set[tuple[int, int]] | None = None,
@@ -1446,32 +1446,74 @@ def run_refinement(
             if idx in unattached_caps:
                 cap_tether_attempts[idx] = cap_tether_attempts.get(idx, 0) + 1
 
+        # Stagnant pocket expansion (stagnant >= 4, cadence every 4 steps):
+        # temporarily include up to 4 nearest flexible (initial_heavy_mask == True)
+        # neighbors within <= 5.0 A heavy-atom distance for one coupled guided step.
+        stagnant_triggers = [
+            r
+            for r in masked_bad_indexes
+            if (sc_r := stagnant_counts.get(r, 0)) >= 4 and (sc_r - 4) % 4 == 0
+        ]
+        if stagnant_triggers:
+            aabb_min, aabb_max = residue_aabbs
+            heavy_all = system.heavy_coordinates
+            masked_bad_set = set(masked_bad_indexes)
+            eligible_mask = initial_heavy_mask.copy()
+            eligible_mask[masked_bad_indexes] = False
+            for iso_r in unfixable_isolated_res:
+                eligible_mask[iso_r] = False
+            if np.any(eligible_mask):
+                pocket_additions: set[int] = set()
+                r_heavy_fin_all: NDArray[np.bool_] = np.asarray(
+                    np.isfinite(heavy_all).all(axis=-1), dtype=bool
+                )
+                for r in stagnant_triggers:
+                    r_fin = r_heavy_fin_all[r]
+                    if not np.any(r_fin):
+                        continue
+                    r_pts = heavy_all[r, r_fin]
+                    r_lo = aabb_min[r] - 5.0
+                    r_hi = aabb_max[r] + 5.0
+                    cand_mask = (
+                        eligible_mask
+                        & np.all(aabb_max >= r_lo, axis=1)
+                        & np.all(aabb_min <= r_hi, axis=1)
+                    )
+                    cand_idxs = np.flatnonzero(cand_mask)
+                    if len(cand_idxs) == 0:
+                        continue
+                    dist_pairs: list[tuple[float, int]] = []
+                    for nb in cand_idxs.tolist():
+                        nb_fin = r_heavy_fin_all[nb]
+                        if not np.any(nb_fin):
+                            continue
+                        nb_pts = heavy_all[nb, nb_fin]
+                        diff = r_pts[:, None, :] - nb_pts[None, :, :]
+                        min_d2 = float(np.min(np.sum(diff * diff, axis=-1)))
+                        if min_d2 <= 25.0:
+                            dist_pairs.append((min_d2, nb))
+                    if dist_pairs:
+                        dist_pairs.sort()
+                        for _d2, nb in dist_pairs[:4]:
+                            pocket_additions.add(nb)
+                if pocket_additions:
+                    masked_bad_indexes = sorted(masked_bad_set | pocket_additions)
+                    logger.info(
+                        f"Stagnant pocket expansion added {len(pocket_additions)} flexible neighbor(s)"
+                    )
+
         logger.info(f"Regenerating {len(masked_bad_indexes)} residues")
 
-        # Parallel multi-candidate (Best-of-K) batched refinement with greedy per-residue
-        # freezing and single-residue coordinate-descent recombination across K pre-sampled poses.
+        # Unified device-agnostic multi-candidate (Best-of-K) policy for small residual sets
         m_bad = len(masked_bad_indexes)
         num_candidates = 1
-        max_masked_stagnant = max(
-            (stagnant_counts.get(idx, 0) for idx in masked_bad_indexes), default=0
-        )
-        if (
-            m_bad > 0
-            and not unmasked_bad_indexes
-            and (
-                (device.type != "cpu" and iterations >= 1 and m_bad <= 128)
-                or (device.type == "cpu" and max_masked_stagnant >= 12 and m_bad <= 16)
-            )
-        ):
-            target_batch = 160 if device.type != "cpu" else 16
-            k_cand = min(8, max(2, target_batch // m_bad))
+        if m_bad > 0 and not unmasked_bad_indexes and iterations >= 1 and m_bad <= 16:
+            k_cand = min(4, max(2, 32 // m_bad))
+            if batch_size > 0:
+                k_cand = min(k_cand, max(1, batch_size // m_bad))
             if max_edges is not None:
                 # Keep all K copies inside a single edge-budget batch
-                max_k = max(1, max_edges // max(1, m_bad * 500))
-                k_cand = min(k_cand, max_k)
-            elif batch_size > 0:
-                max_k = max(1, batch_size // max(1, m_bad))
-                k_cand = min(k_cand, max_k)
+                k_cand = min(k_cand, max(1, max_edges // max(1, m_bad * 500)))
             if k_cand >= 2:
                 num_candidates = k_cand
 
@@ -1559,9 +1601,309 @@ def run_refinement(
             guidance_factory=guidance_factory,
         )
 
+        def _score_cap_tether(r: int, active_unattached_caps: set[int]) -> int:
+            if r not in active_unattached_caps:
+                return 0
+            pen = 0
+            if r in caps.ace_c_idx and system.hetatm_records:
+                rec = system.hetatm_records[caps.ace_c_idx[r]]
+                n_pt = system.heavy_coordinates[r, _N_SLOT]
+                if not np.isfinite(n_pt).all() or float(
+                    np.linalg.norm(
+                        n_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
+                    )
+                ) > 1.8:
+                    pen += 2
+            if r in caps.nme_n_idx and system.hetatm_records:
+                rec = system.hetatm_records[caps.nme_n_idx[r]]
+                c_pt = system.heavy_coordinates[r, _C_SLOT]
+                if not np.isfinite(c_pt).all() or float(
+                    np.linalg.norm(
+                        c_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
+                    )
+                ) > 1.8:
+                    pen += 2
+            return pen
+
+        already_synced_end = False
         if num_candidates == 1:
-            new_coordinates += system.heavy_coordinates[masked_bad_indexes, 1:2, :]
-            system.heavy_coordinates[masked_bad_indexes] = new_coordinates
+            prev_heavy = system.heavy_coordinates[masked_bad_indexes].copy()
+            can_revert: list[bool] = []
+            eligible_rollback = False
+            for pos, r in enumerate(masked_bad_indexes):
+                new_fin = np.isfinite(new_coordinates[pos]).all(axis=-1)
+                new_fin[4] = False
+                rev_ok = (
+                    bool(np.any(new_fin))
+                    and bool(np.isfinite(prev_heavy[pos, :4]).all())
+                    and bool(np.isfinite(prev_heavy[pos, new_fin]).all())
+                )
+                can_revert.append(rev_ok)
+                if rev_ok:
+                    sc_r = stagnant_counts.get(r, 0)
+                    if not (sc_r >= 6 and (sc_r - 6) % 5 == 0):
+                        eligible_rollback = True
+
+            if not eligible_rollback:
+                new_coordinates += system.heavy_coordinates[masked_bad_indexes, 1:2, :]
+                system.heavy_coordinates[masked_bad_indexes] = new_coordinates
+            else:
+                k1_set = set(masked_bad_indexes)
+                k1_owner_map: dict[int, int] = {r: r for r in masked_bad_indexes}
+                if hydrogens_active:
+                    for r in masked_bad_indexes:
+                        nxt = r + 1
+                        if (
+                            nxt < num_residues
+                            and nxt not in k1_owner_map
+                            and system.chain_ids[r] == system.chain_ids[nxt]
+                            and (int(system.loc_types[nxt]) & _NTER_FLAG) == 0
+                            and RESIDUE_TYPE_DECODER[int(system.residue_types[nxt])] != "PRO"
+                            and (
+                                bool(system.heavy_mask[nxt])
+                                or bool(system.hydrogen_mask[nxt])
+                                or bool(np.isfinite(system.hydrogen_coordinates[nxt]).any())
+                            )
+                        ):
+                            k1_owner_map[nxt] = r
+
+                before_scores: dict[int, int] = dict.fromkeys(masked_bad_indexes, 0)
+                for r, _ in bond_errors:
+                    if r in before_scores:
+                        before_scores[r] += 3
+                for r, _ in incorrect_chiral_centers:
+                    if r in before_scores:
+                        before_scores[r] += 3
+                if unattached_caps:
+                    for r in masked_bad_indexes:
+                        if r in unattached_caps:
+                            before_scores[r] += _score_cap_tether(r, unattached_caps)
+                if check_peptide:
+                    for p_i, n_i, _ in peptide_errors:
+                        if p_i in before_scores:
+                            before_scores[p_i] += 3
+                        if n_i in before_scores and n_i != p_i:
+                            before_scores[n_i] += 3
+                if check_clashes:
+                    for i0, i1 in clashes:
+                        o0 = k1_owner_map.get(i0)
+                        o1 = k1_owner_map.get(i1) if i1 >= 0 else None
+                        if o0 is not None:
+                            before_scores[o0] += 1
+                        if o1 is not None and o1 != o0:
+                            before_scores[o1] += 1
+                for p0, p1 in penetrations:
+                    r0 = ring_descriptors[p0].residue_index
+                    o0 = k1_owner_map.get(r0)
+                    o1 = k1_owner_map.get(p1) if p1 >= 0 else None
+                    if o0 is not None:
+                        before_scores[o0] += 3
+                    if o1 is not None and o1 != o0:
+                        before_scores[o1] += 3
+
+                k1_has_cys = has_any_cys and any(
+                    int(system.residue_types[r]) == _CYS_TYPE for r in masked_bad_indexes
+                )
+                k1_cys_indices = (
+                    np.flatnonzero(system.residue_types == _CYS_TYPE)
+                    if (k1_has_cys and hydrogens_active)
+                    else None
+                )
+                prev_cys_hg = (
+                    system.hydrogen_coordinates[k1_cys_indices, _CYS_HG_SLOT].copy()
+                    if (k1_cys_indices is not None and len(k1_cys_indices) > 0)
+                    else None
+                )
+
+                new_coordinates += system.heavy_coordinates[masked_bad_indexes, 1:2, :]
+                system.heavy_coordinates[masked_bad_indexes] = new_coordinates
+
+                place_oxt_atoms(system, residue_indexes=masked_bad_indexes, terminal_caps=caps)
+                if k1_has_cys:
+                    after_disulfides = detect_disulfide_bonds(system)
+                    after_ss_set = set(after_disulfides)
+                    after_ss_res_set = {x for pair in after_ss_set for x in pair}
+                else:
+                    after_disulfides = disulfides
+                    after_ss_set = ss_set
+                    after_ss_res_set = {x for pair in after_ss_set for x in pair}
+
+                if hydrogens_active:
+                    h_eval_res = (
+                        sorted(
+                            k1_set | {x for pair in (after_ss_set ^ ss_set) for x in pair}
+                        )
+                        if (k1_has_cys and after_ss_set != ss_set)
+                        else masked_bad_indexes
+                    )
+                    updated_h_k1 = update_hydrogen_coordinates(
+                        system,
+                        residue_indexes=h_eval_res,
+                        disulfide_residues=after_ss_res_set,
+                        place_oxt=False,
+                        terminal_caps=caps,
+                    )
+                    eval_dirty_k1 = sorted(k1_set | set(updated_h_k1))
+                else:
+                    eval_dirty_k1 = sorted(k1_set)
+
+                update_ring_descriptors(
+                    system,
+                    ring_descriptors,
+                    residue_indexes=masked_bad_indexes,
+                    ring_descs_by_res=ring_descs_by_res,
+                )
+                update_residue_aabbs(system, residue_aabbs[0], residue_aabbs[1], eval_dirty_k1)
+                if res_max_r is not None:
+                    update_residue_max_ca_radius(system, res_max_r, eval_dirty_k1)
+
+                after_scores: dict[int, int] = dict.fromkeys(masked_bad_indexes, 0)
+                for r, _ in find_bond_length_errors(system, residue_indexes=masked_bad_indexes):
+                    if r in after_scores:
+                        after_scores[r] += 3
+                ch_after, _ = find_incorrect_chiral_centers(
+                    system, residue_indexes=masked_bad_indexes
+                )
+                for r, _ in ch_after:
+                    if r in after_scores:
+                        after_scores[r] += 3
+                if unattached_caps:
+                    for r in masked_bad_indexes:
+                        if r in unattached_caps:
+                            after_scores[r] += _score_cap_tether(r, unattached_caps)
+                if check_peptide:
+                    for p_i, n_i, _ in _find_refinement_peptide_errors(
+                        system, residue_indexes=masked_bad_indexes
+                    ):
+                        if (p_i, n_i) in unfixable_peptide_bonds:
+                            continue
+                        if p_i in after_scores:
+                            after_scores[p_i] += 3
+                        if n_i in after_scores and n_i != p_i:
+                            after_scores[n_i] += 3
+                if check_clashes:
+                    after_clashes = find_clashes(
+                        system,
+                        None,
+                        check_hetatm=check_hetatm,
+                        residue_indexes=eval_dirty_k1,
+                        hetatm_tree=hetatm_tree,
+                        ca_tree=ca_tree,
+                        disulfide_pairs=after_ss_set,
+                        excluded_hetatm_pairs=unfixable_het_pairs,
+                        terminal_caps=caps,
+                        res_max_r=res_max_r,
+                        residue_aabbs=residue_aabbs,
+                    )
+                    for i0, i1 in after_clashes:
+                        if (i0, i1) in unfixable_ca_ca:
+                            continue
+                        o0 = k1_owner_map.get(i0)
+                        o1 = k1_owner_map.get(i1) if i1 >= 0 else None
+                        if o0 is not None:
+                            after_scores[o0] += 1
+                        if o1 is not None and o1 != o0:
+                            after_scores[o1] += 1
+                after_pens = find_dirty_penetrations(
+                    system,
+                    ring_descriptors,
+                    ring_neighbor_list,
+                    eval_dirty_k1,
+                    reverse_index=ring_reverse_index,
+                    disulfide_bonds=after_disulfides,
+                    return_all=True,
+                    residue_aabbs=residue_aabbs,
+                    peptide_linked=peptide_linked,
+                )
+                for p0, p1 in after_pens:
+                    r0 = ring_descriptors[p0].residue_index
+                    o0 = k1_owner_map.get(r0)
+                    o1 = k1_owner_map.get(p1) if p1 >= 0 else None
+                    if o0 is not None:
+                        after_scores[o0] += 3
+                    if o1 is not None and o1 != o0:
+                        after_scores[o1] += 3
+
+                reverted_positions: list[int] = []
+                reverted_res: list[int] = []
+                for pos, r in enumerate(masked_bad_indexes):
+                    if not can_revert[pos]:
+                        continue
+                    sc_r = stagnant_counts.get(r, 0)
+                    if sc_r >= 6 and (sc_r - 6) % 5 == 0:
+                        continue
+                    if after_scores[r] > before_scores[r]:
+                        reverted_positions.append(pos)
+                        reverted_res.append(r)
+
+                if reverted_res:
+                    reverted_has_cys = k1_has_cys and any(
+                        int(system.residue_types[r]) == _CYS_TYPE for r in reverted_res
+                    )
+                    after_cys_hg = (
+                        system.hydrogen_coordinates[k1_cys_indices, _CYS_HG_SLOT].copy()
+                        if (reverted_has_cys and k1_cys_indices is not None and prev_cys_hg is not None)
+                        else None
+                    )
+                    system.heavy_coordinates[reverted_res] = prev_heavy[reverted_positions]
+                    place_oxt_atoms(system, residue_indexes=reverted_res, terminal_caps=caps)
+                    extra_rev_dirty: set[int] = set(reverted_res)
+                    if hydrogens_active:
+                        if (
+                            reverted_has_cys
+                            and k1_cys_indices is not None
+                            and prev_cys_hg is not None
+                        ):
+                            system.hydrogen_coordinates[k1_cys_indices, _CYS_HG_SLOT] = prev_cys_hg
+                            final_ss_k1 = set(detect_disulfide_bonds(system))
+                            final_ss_res_k1: set[int] | None = {
+                                x for pair in final_ss_k1 for x in pair
+                            }
+                            h_sync_res = sorted(
+                                set(reverted_res)
+                                | {
+                                    r
+                                    for r in masked_bad_indexes
+                                    if int(system.residue_types[r]) == _CYS_TYPE
+                                }
+                                | {x for pair in (final_ss_k1 ^ ss_set) for x in pair}
+                            )
+                        else:
+                            final_ss_res_k1 = after_ss_res_set if k1_has_cys else None
+                            h_sync_res = reverted_res
+                        upd_rev_h = update_hydrogen_coordinates(
+                            system,
+                            residue_indexes=h_sync_res,
+                            disulfide_residues=final_ss_res_k1,
+                            place_oxt=False,
+                            terminal_caps=caps,
+                        )
+                        extra_rev_dirty.update(upd_rev_h)
+                        if (
+                            reverted_has_cys
+                            and k1_cys_indices is not None
+                            and after_cys_hg is not None
+                        ):
+                            final_cys_hg = system.hydrogen_coordinates[
+                                k1_cys_indices, _CYS_HG_SLOT
+                            ]
+                            diff_hg = ~np.isclose(
+                                final_cys_hg, after_cys_hg, equal_nan=True
+                            ).all(axis=-1)
+                            if np.any(diff_hg):
+                                extra_rev_dirty.update(
+                                    int(c) for c in k1_cys_indices[diff_hg].tolist()
+                                )
+                    update_ring_descriptors(
+                        system,
+                        ring_descriptors,
+                        residue_indexes=reverted_res,
+                        ring_descs_by_res=ring_descs_by_res,
+                    )
+                    dirty_indexes = sorted(set(eval_dirty_k1) | extra_rev_dirty)
+                else:
+                    dirty_indexes = eval_dirty_k1
+                already_synced_end = True
         else:
             # Phase 1: Lockstep greedy freezing across K candidates.
             # Any residue in active_res that achieves 0 local artifacts (including via followers)
@@ -1679,30 +2021,6 @@ def run_refinement(
                     update_residue_max_ca_radius(system, res_max_r, eval_dirty)
 
                 return eval_dirty, owner_map, eval_disulfides, eval_ss_set, eval_ss_res_set
-
-            def _score_cap_tether(r: int, active_unattached_caps: set[int]) -> int:
-                if r not in active_unattached_caps:
-                    return 0
-                pen = 0
-                if r in caps.ace_c_idx and system.hetatm_records:
-                    rec = system.hetatm_records[caps.ace_c_idx[r]]
-                    n_pt = system.heavy_coordinates[r, _N_SLOT]
-                    if not np.isfinite(n_pt).all() or float(
-                        np.linalg.norm(
-                            n_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
-                        )
-                    ) > 1.8:
-                        pen += 2
-                if r in caps.nme_n_idx and system.hetatm_records:
-                    rec = system.hetatm_records[caps.nme_n_idx[r]]
-                    c_pt = system.heavy_coordinates[r, _C_SLOT]
-                    if not np.isfinite(c_pt).all() or float(
-                        np.linalg.norm(
-                            c_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
-                        )
-                    ) > 1.8:
-                        pen += 2
-                return pen
 
             def _eval_subset_scores(
                 eval_res: list[int],
@@ -2180,26 +2498,27 @@ def run_refinement(
                         if not improved_any:
                             break
 
-        # Always keep C-terminal OXT up to date even when hydrogens are inactive
-        place_oxt_atoms(system, residue_indexes=masked_bad_indexes, terminal_caps=caps)
+        if not already_synced_end:
+            # Always keep C-terminal OXT up to date even when hydrogens are inactive
+            place_oxt_atoms(system, residue_indexes=masked_bad_indexes, terminal_caps=caps)
 
-        if hydrogens_active:
-            updated_h_residues = update_hydrogen_coordinates(
+            if hydrogens_active:
+                updated_h_residues = update_hydrogen_coordinates(
+                    system,
+                    residue_indexes=masked_bad_indexes,
+                    place_oxt=False,
+                    terminal_caps=caps,
+                )
+                dirty_indexes = sorted(set(masked_bad_indexes) | set(updated_h_residues))
+            else:
+                dirty_indexes = sorted(resampled_set)
+
+            update_ring_descriptors(
                 system,
+                ring_descriptors,
                 residue_indexes=masked_bad_indexes,
-                place_oxt=False,
-                terminal_caps=caps,
+                ring_descs_by_res=ring_descs_by_res,
             )
-            dirty_indexes = sorted(set(masked_bad_indexes) | set(updated_h_residues))
-        else:
-            dirty_indexes = sorted(resampled_set)
-
-        update_ring_descriptors(
-            system,
-            ring_descriptors,
-            residue_indexes=masked_bad_indexes,
-            ring_descs_by_res=ring_descs_by_res,
-        )
 
         fix_mask.fill(False)
         iterations += 1

@@ -304,3 +304,87 @@ def test_complete_local_frame_egnn_dynamo_no_graph_breaks_and_exact_mask(clf_egn
             h2_c, x2_c = compiled(h2, x2, e2, target_mask=mask2)
             assert torch.allclose(h2_c, h2_e, atol=1e-5)
             assert torch.allclose(x2_c, x2_e, atol=1e-5)
+
+
+def test_tiled_egnn_equivalence_with_hoisting_geom_blocks_and_bf16():
+    """Tiled EGNN (b0 folding, w_all, l0_proj hoisting, 65536 geom block, 4096/8192 tiles, e_last, bf16) matches untiled EGCL."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(101)
+    egnn = CompleteLocalFrameEGNN(dim_features=16, num_layers=3)
+    egnn.eval()
+
+    num_nodes = 5000
+    num_edges = 70000  # > _GEOM_BLOCK_EDGES (65536) and > _MLP_TILE_FP32 (4096) / _MLP_TILE_LOWP (8192)
+    h = torch.randn(num_nodes, 16)
+    x = torch.randn(num_nodes, 3)
+    raw_e = torch.randint(0, num_nodes, (2, num_edges + 1000), dtype=torch.int64)
+    e = raw_e[:, raw_e[0] != raw_e[1]][:, :num_edges]
+    mask = (torch.arange(num_nodes) % 2 == 0).to(torch.int64).unsqueeze(-1)
+    e_last = e[:, mask[e[0], 0] != 0]
+
+    def _untiled_forward(h_in, x_in, e_in, *, target_mask=None, pruned_e_last=None):
+        hc, xc = h_in, x_in
+        last_idx = len(egnn.layers) - 1
+        for idx, layer in enumerate(egnn.layers):
+            is_last = idx == last_idx
+            e_cur = pruned_e_last if (is_last and pruned_e_last is not None) else e_in
+            l_mask = None if (is_last and pruned_e_last is not None) else (target_mask if is_last else None)
+            hc, xc = layer(hc, xc, e_cur, target_mask=l_mask)
+        return hc, xc
+
+    with torch.inference_mode():
+        assert egnn._can_use_tiled_inference()
+
+        # 0. Exact atol=1e-5 fp32 equivalence on multi-tile (> 8192) graph
+        h_s = torch.randn(800, 16)
+        x_s = torch.randn(800, 3)
+        raw_es = torch.randint(0, 800, (2, 9500), dtype=torch.int64)
+        e_s = raw_es[:, raw_es[0] != raw_es[1]][:, :9000]
+        mask_s = (torch.arange(800) % 2 == 0).to(torch.int64).unsqueeze(-1)
+        h_ref_s, x_ref_s = _untiled_forward(h_s, x_s, e_s, target_mask=mask_s)
+        h_til_s, x_til_s = egnn(h_s, x_s, e_s, target_mask=mask_s)
+        assert torch.allclose(h_til_s, h_ref_s, atol=1e-5)
+        assert torch.allclose(x_til_s, x_ref_s, atol=1e-5)
+
+        # 1. fp32 without e_last + with Layer-0 static hoisting (l0_proj) across > 65536 geom block
+        h_ref, x_ref = _untiled_forward(h, x, e, target_mask=mask)
+        h_tiled, x_tiled = egnn(h, x, e, target_mask=mask)
+        assert torch.allclose(h_tiled, h_ref, atol=1e-5)
+        assert torch.allclose(x_tiled, x_ref, atol=2e-5)
+
+        packed = egnn._get_tiled_weights(x.device, h.dtype)
+        eq_w0, inv_w0 = packed[0]
+        l0_proj = F.linear(h, eq_w0.w_all)
+        if eq_w0.b0 is not None:
+            l0_proj[:, :16].add_(eq_w0.b0)
+        if inv_w0 is not None and inv_w0.b0 is not None:
+            l0_proj[:, 32:48].add_(inv_w0.b0)
+        h_hoist, x_hoist = egnn(h, x, e, target_mask=mask, l0_proj=l0_proj)
+        assert torch.allclose(h_hoist, h_ref, atol=1e-5)
+        assert torch.allclose(x_hoist, x_ref, atol=2e-5)
+
+        # 2. fp32 with e_last edge pruning
+        h_ref_p, x_ref_p = _untiled_forward(h, x, e, target_mask=mask, pruned_e_last=e_last)
+        h_tiled_p, x_tiled_p = egnn(h, x, e, target_mask=mask, e_last=e_last, l0_proj=l0_proj)
+        assert torch.allclose(h_tiled_p, h_ref_p, atol=1e-5)
+        assert torch.allclose(x_tiled_p, x_ref_p, atol=2e-5)
+        active = mask.squeeze(-1) != 0
+        assert torch.allclose(x_tiled_p[active], x_ref[active], atol=2e-5)
+        assert torch.allclose(x_tiled_p[~active], x_ref_p[~active], atol=2e-5)
+
+        # 3. bf16 autocast (exercises _MLP_TILE_LOWP=8192 and pre-cast weights)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            h_ref_bf, x_ref_bf = _untiled_forward(h, x, e, target_mask=mask, pruned_e_last=e_last)
+            packed_bf = egnn._get_tiled_weights(x.device, torch.bfloat16)
+            eq_w0_bf, inv_w0_bf = packed_bf[0]
+            l0_proj_bf = F.linear(h.to(torch.bfloat16), eq_w0_bf.w_all)
+            if eq_w0_bf.b0 is not None:
+                l0_proj_bf[:, :16].add_(eq_w0_bf.b0)
+            if inv_w0_bf is not None and inv_w0_bf.b0 is not None:
+                l0_proj_bf[:, 32:48].add_(inv_w0_bf.b0)
+            h_t_bf, x_t_bf = egnn(h, x, e, target_mask=mask, e_last=e_last, l0_proj=l0_proj_bf)
+        assert torch.isfinite(h_t_bf).all() and torch.isfinite(x_t_bf).all()
+        assert torch.allclose(h_t_bf, h_ref_bf, rtol=5e-2, atol=5e-2)
+        assert (x_t_bf - x_ref_bf).abs().mean() < 1e-2
+        assert torch.allclose(x_t_bf, x_ref_bf, rtol=5e-2, atol=0.2)

@@ -317,3 +317,44 @@ def test_gradient_numerical_stability(sample_diffuser, sample_graph):
     for param in sample_diffuser.parameters():
         if param.grad is not None:
             assert torch.isfinite(param.grad).all()
+
+
+def test_resolve_effective_precision_cuda_bf16_guard(monkeypatch):
+    from cgback.diffuser import resolve_effective_precision
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    assert resolve_effective_precision(torch.device("cuda"), "bf16") == "fp32"
+    assert resolve_effective_precision(torch.device("cuda"), "fp16") == "fp16"
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    assert resolve_effective_precision(torch.device("cuda"), "bf16") == "bf16"
+
+
+def test_diffuser_step_noise_validation_and_rng_parity(sample_diffuser, sample_graph):
+    sample_diffuser.eval()
+    n_nodes = sample_graph.xw.shape[0]
+    t_start = 5
+
+    # Invalid step_noise shape or ndim raises ValueError
+    bad_shape = torch.zeros((t_start - 1, n_nodes + 1, 3), dtype=sample_graph.xw.dtype)
+    with pytest.raises(ValueError, match="step_noise must have shape"):
+        sample_diffuser.sample(sample_graph, start_timestep=t_start, step_noise=bad_shape)
+
+    bad_ndim = torch.zeros((t_start - 1, n_nodes, 3, 1), dtype=sample_graph.xw.dtype)
+    with pytest.raises(ValueError, match="step_noise must have shape"):
+        sample_diffuser.sample(sample_graph, start_timestep=t_start, step_noise=bad_ndim)
+
+    # Exact parity between generator-drawn noise and pre-drawn step_noise
+    gen_ref = torch.Generator(device="cpu").manual_seed(31415)
+    out_gen = sample_diffuser.sample(sample_graph, start_timestep=t_start, generator=gen_ref)
+
+    gen_copy = torch.Generator(device="cpu").manual_seed(31415)
+    pre_noise = torch.stack(
+        [
+            torch.randn(sample_graph.xw.shape, dtype=sample_graph.xw.dtype, generator=gen_copy)
+            for _ in range(t_start - 1)
+        ],
+        dim=0,
+    )
+    out_pre = sample_diffuser.sample(sample_graph, start_timestep=t_start, step_noise=pre_noise)
+    assert torch.equal(out_gen.xw, out_pre.xw)

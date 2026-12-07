@@ -542,8 +542,14 @@ def test_run_refinement_dynamic_start_step_and_local_anti_starvation():
         )
         delta_by_step = dict(captured_deltas)
         if t_steps == 4:
+            import inspect
+
+            from cgback.refinement import build_guidance_fn
+
+            assert inspect.signature(build_guidance_fn).parameters["obstacle_cutoff"].default == 2.5
             assert delta_by_step[3] == 0.0  # step > start_step=2
-            assert abs(delta_by_step[2] - 0.25) < 1e-5  # full strength at start_step=2
+            # obstacle_cutoff=2.5 -> overlap=1.5 -> 0.25*1.5=0.375, clamped to max_step_norm=0.35
+            assert abs(delta_by_step[2] - 0.35) < 1e-5  # clamped at start_step=2
         else:
             # T=2 -> start_step=max(1, 2//2)=1 (does not divide by 10); step <= 1 returns xw_next
             assert expected_start == 1
@@ -1031,3 +1037,504 @@ def test_gate2_on_iteration_callback_receives_bad_bonds():
     assert seen_iters and "bad_bonds" in seen_iters[0]
     assert seen_iters[0]["bad_bonds"] >= 1
     assert seen_iters[-1]["bad_bonds"] == 0
+
+
+def test_phase1_partition_independent_components_and_phase2_short_circuit_recombination():
+    import torch
+
+    from cgback.refinement import _partition_independent_components, run_refinement
+
+    # 1. _partition_independent_components: small (<= 32) and large (> 32 cKDTree) paths
+    chain_ids_part = [0, 0] + list(range(1, 39))
+    sys_part = _make_guidance_system(["CYS"] * 40, chain_ids=chain_ids_part)
+    sys_part.loc_types[:] = 0b11
+    sys_part.loc_types[0] = 0b01
+    sys_part.loc_types[1] = 0b10
+    for i in range(40):
+        sys_part.heavy_coordinates[i, 1] = [i * 30.0, 0.0, 0.0]
+    # Put res 2 and 3 within 10 A (< 16 A cutoff)
+    sys_part.heavy_coordinates[3, 1] = [65.0, 0.0, 0.0]
+    # Make res 4 and 5 CA=NaN (grouped together)
+    sys_part.heavy_coordinates[4, 1] = [np.nan, 0.0, 0.0]
+    sys_part.heavy_coordinates[5, 1] = [np.nan, 0.0, 0.0]
+    # Disulfide (6, 7) grouped together even if CA > 16 A
+    comps_small = _partition_independent_components(
+        sys_part, [0, 1, 2, 3, 4, 5, 6, 7], ss_set={(6, 7)}, cutoff=16.0
+    )
+    assert [sorted(c) for c in comps_small] == [[0, 1], [2, 3], [4, 5], [6, 7]]
+
+    comps_large = _partition_independent_components(
+        sys_part, list(range(36)), ss_set={(6, 7)}, cutoff=16.0
+    )
+    comp_sets = [set(c) for c in comps_large]
+    assert {0, 1} in comp_sets
+    assert {2, 3} in comp_sets
+    assert {4, 5} in comp_sets
+    assert {6, 7} in comp_sets
+    assert sum(len(c) for c in comps_large) == 36
+
+    # 2. Multi-component Phase 2 recombination + unary short-circuiting:
+    #    Two independent pairs (0,1) and (2,3) separated by 50 A.
+    #    Iter 0 keeps all 4 bad so Iter 1 enters K=4 (m_bad=4 <= 16).
+    #    In Iter 1, candidate 0 fixes res 0 & 2 (but breaks bond on res 1 & 3 -> unary short-circuit skips clash/pen),
+    #    while candidate 1 fixes res 1 & 3 (but breaks bond on res 0 & 2).
+    #    Phase 2 coordinate descent recombines cand 0 for {0,2} and cand 1 for {1,3} -> 0 artifacts!
+    sys_comb = _make_guidance_system(["GLY", "GLY", "GLY", "GLY"], chain_ids=[0, 1, 2, 3])
+    sys_comb.loc_types[:] = 0b11
+    sys_comb.heavy_mask[:] = True
+    for idx, x_ca in enumerate((0.0, 5.2, 50.0, 55.2)):
+        sys_comb.heavy_coordinates[idx, 1] = [x_ca, 0.0, 0.0]
+        sys_comb.heavy_coordinates[idx, 0] = [x_ca - 1.45, 0.0, 0.0]
+        sys_comb.heavy_coordinates[idx, 2] = [x_ca + 1.45, 0.0, 0.0]
+        sys_comb.heavy_coordinates[idx, 3] = [x_ca + 1.45, 1.23, 0.0]
+    # Initial pairwise clashes (0,1) and (2,3)
+    sys_comb.heavy_coordinates[0, 3] = [2.5, 0.0, 0.0]
+    sys_comb.heavy_coordinates[1, 0] = [2.6, 0.0, 0.0]
+    sys_comb.heavy_coordinates[2, 3] = [52.5, 0.0, 0.0]
+    sys_comb.heavy_coordinates[3, 0] = [52.6, 0.0, 0.0]
+
+    call_n = [0]
+
+    def _recombine_denoise(ds, model, guidance_factory=None):
+        call_n[0] += 1
+        idxs = ds.indexes.tolist()
+        out = np.full((len(idxs), 15, 3), np.nan, dtype=np.float32)
+        if call_n[0] == 1:
+            # Iter 0 (K=1): leave all 4 clashing so Iter 1 enters K=4
+            for pos, r in enumerate(idxs):
+                out[pos] = sys_comb.heavy_coordinates[r] - sys_comb.heavy_coordinates[r, 1]
+            return out
+        # Iter 1 (K=4, len == 16): cand 0 fixes {0,2} & breaks {1,3} bonds; cand 1 fixes {1,3} & breaks {0,2} bonds;
+        # cand 2 & 3 break all bonds
+        assert len(idxs) == 16
+        for pos, r in enumerate(idxs):
+            k_cand = pos // 4
+            out[pos, 0] = [-1.45, 0.0, 0.0]
+            out[pos, 1] = [0.0, 0.0, 0.0]
+            out[pos, 2] = [1.45, 0.0, 0.0]
+            out[pos, 3] = [1.45, 1.23, 0.0]
+            good_for_r = (k_cand == 0 and r in (0, 2)) or (k_cand == 1 and r in (1, 3))
+            if not good_for_r:
+                # Exploded C-O bond (5.0 A) AND close to neighbor -> unary bond check short-circuits
+                out[pos, 3] = [1.45, 6.0, 0.0]
+        return out
+
+    class _FakeModel20:
+        num_timesteps = 20
+
+    iters_c, conv_c, q_c = run_refinement(
+        sys_comb,
+        config=RefinementConfig(guided=False, max_iterations=5, check_peptide_geometry=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_recombine_denoise,
+        logger=logging.getLogger("cgback.test.phase2.recombine"),
+    )
+    assert conv_c is True and q_c.is_clean and iters_c == 2
+
+
+def test_phase2_stagnant_pocket_expansion_k1_rollback_and_device_agnostic_policy():
+    import torch
+
+    from cgback.refinement import run_refinement
+
+    class _FakeModel20:
+        num_timesteps = 20
+
+    # 1. Stagnant pocket expansion at stagnant == 4:
+    #    - Res 0 (masked) is stubbornly clashing with fixed Res 1 (unmasked) for 4 iterations.
+    #    - Res 2 is flexible (initial_heavy_mask=True) within 4.0 A heavy-atom distance of Res 0 -> MUST be added at iter 3 (stagnant=4)!
+    #    - Res 3 is unmasked (initial_heavy_mask=False) within 4.0 A of Res 0 -> MUST NOT be added by pocket expansion!
+    #    - Res 4 is flexible (initial_heavy_mask=True) at 20.0 A (> 5.0 A) -> MUST NOT be added!
+    sys_pkt = _make_guidance_system(["GLY"] * 5, chain_ids=[0, 1, 2, 3, 4])
+    sys_pkt.loc_types[:] = 0b11
+    sys_pkt.heavy_mask[:] = [True, False, True, False, True]
+    for idx, pos in enumerate(([0.0, 0.0, 0.0], [5.2, 0.0, 0.0], [0.0, 3.8, 0.0], [0.0, -3.8, 0.0], [20.0, 0.0, 0.0])):
+        ca = np.array(pos, dtype=np.float32)
+        sys_pkt.heavy_coordinates[idx, 1] = ca
+        sys_pkt.heavy_coordinates[idx, 0] = ca + [-1.45, 0.0, 0.0]
+        sys_pkt.heavy_coordinates[idx, 2] = ca + [1.45, 0.0, 0.0]
+        sys_pkt.heavy_coordinates[idx, 3] = ca + [1.45, 1.23, 0.0]
+    # Make Res 0 clash with Res 1 initially (until pocket expansion runs): O[0]=[2.30,0,0] vs N[1]=[3.75,0,0] (d=1.45 < 1.60)
+    # When cleared, C[0]=[1.45,0,0] and OXT[0]~=[2.07,-1.07,0] are both > 1.60 A from N[1]=[3.75,0,0]!
+    sys_pkt.heavy_coordinates[0, 3] = [2.30, 0.0, 0.0]
+
+    seen_batches: list[list[int]] = []
+
+    def _pocket_denoise(ds, model, guidance_factory=None):
+        idxs = ds.indexes.tolist()
+        seen_batches.append(idxs)
+        out = np.full((len(idxs), 15, 3), np.nan, dtype=np.float32)
+        # Keep Res 0 clashing with Res 1 for the first 4 iterations (stagnant 1, 2, 3, 4), then clear on iter with pocket expansion!
+        expanded = 2 in idxs
+        for pos, r in enumerate(idxs):
+            if r == 0 and not expanded:
+                out[pos] = sys_pkt.heavy_coordinates[0] - sys_pkt.heavy_coordinates[0, 1]
+            else:
+                out[pos, 0] = [-1.45, 0.0, 0.0]
+                out[pos, 1] = [0.0, 0.0, 0.0]
+                out[pos, 2] = [1.45, 0.0, 0.0]
+                out[pos, 3] = [1.45, 1.23, 0.0]
+        return out
+
+    _, conv_p, q_p = run_refinement(
+        sys_pkt,
+        config=RefinementConfig(guided=False, max_iterations=10, check_peptide_geometry=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=1,  # Keep K=1 so seen_batches directly reflects masked_bad_indexes
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_pocket_denoise,
+        logger=logging.getLogger("cgback.test.phase2.pocket"),
+    )
+    assert conv_p is True and q_p.is_clean
+    # Iter 0..2 have stagnant 1..3 (only [0]); Iter 3 reaches stagnant=4 -> expands to [0, 2] (not 3 or 4)
+    assert seen_batches[0] == [0]
+    assert seen_batches[3] == [0, 2]
+    assert all(3 not in b and 4 not in b for b in seen_batches)
+
+    # 2. K=1 greedy rollback + stagnation escape hatch + no NaN revert on initial CG slots:
+    #    - Res 0 has valid finite coords (1 clash with Res 1), iter 0 proposes worse coords (score 1 -> 4) -> REVERTED!
+    #    - Iter 0..4 (stagnant 1..5): worse moves are reverted; at iter 5 (stagnant == 6, escape hatch),
+    #      an uphill move IS accepted!
+    sys_rb = _make_guidance_system(["GLY", "GLY"], chain_ids=[0, 1])
+    sys_rb.loc_types[:] = 0b11
+    sys_rb.heavy_mask[:] = [True, False]
+    sys_rb.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    sys_rb.heavy_coordinates[0, 0] = [-1.45, 0.0, 0.0]
+    sys_rb.heavy_coordinates[0, 2] = [1.45, 0.0, 0.0]
+    sys_rb.heavy_coordinates[0, 3] = [2.40, 0.0, 0.0]  # d(C-O)=0.95 valid; 1 clash with res 1 N=[3.75, 0, 0] (d=1.35 < 1.60)
+    sys_rb.heavy_coordinates[1, 1] = [5.20, 0.0, 0.0]
+    sys_rb.heavy_coordinates[1, 0] = [3.75, 0.0, 0.0]
+    sys_rb.heavy_coordinates[1, 2] = [6.65, 0.0, 0.0]
+    sys_rb.heavy_coordinates[1, 3] = [6.65, 1.23, 0.0]
+
+    rb_call = [0]
+    observed_o_x: list[float] = []
+
+    def _rollback_denoise(ds, model, guidance_factory=None):
+        rb_call[0] += 1
+        observed_o_x.append(float(sys_rb.heavy_coordinates[0, 3, 0]))
+        out = np.full((1, 15, 3), np.nan, dtype=np.float32)
+        out[0, 0] = [-1.45, 0.0, 0.0]
+        out[0, 1] = [0.0, 0.0, 0.0]
+        if rb_call[0] <= 6:
+            # Worse pose: explodes O to [2.50, 10, 0] (adds bond error score=3 > before=1!)
+            out[0, 2] = [1.45, 0.0, 0.0]
+            out[0, 3] = [2.50, 10.0, 0.0]
+        else:
+            # Clean pose after escape hatch accepted on stagnant == 6
+            out[0, 2] = [1.45, 0.0, 0.0]
+            out[0, 3] = [1.45, 1.23, 0.0]
+        return out
+
+    _, conv_rb, q_rb = run_refinement(
+        sys_rb,
+        config=RefinementConfig(guided=False, max_iterations=10, check_peptide_geometry=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=1,  # Force K=1 across all iterations
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_rollback_denoise,
+        logger=logging.getLogger("cgback.test.phase2.rollback"),
+    )
+    assert conv_rb is True and q_rb.is_clean
+    # Calls 1..6 saw O.x reverted back to 2.40; call 6 (iter 5, stagnant=6) accepted uphill 2.50, so call 7 saw 2.50!
+    assert all(abs(x - 2.40) < 1e-4 for x in observed_o_x[:6])
+    assert abs(observed_o_x[6] - 2.50) < 1e-4
+
+    # Never revert initial CG NaN slots back to NaN on K=1
+    sys_cg_nan = _make_guidance_system(["ALA", "GLY"], chain_ids=[0, 1])
+    sys_cg_nan.loc_types[:] = 0b11
+    sys_cg_nan.heavy_mask[:] = [True, False]
+    sys_cg_nan.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+    # Leave ALA[0] N/C/O/CB as NaN (initial CG input); only CA is finite (creates bond error? No, CA-only has no finite bond pairs except missing heavy triggers refinement via chirality/missing? Let's make N/C/O finite and CB=NaN with an intra clash, OR bad chirality)
+    sys_cg_nan.heavy_coordinates[0, 0] = [-1.45, 0.0, 0.0]
+    sys_cg_nan.heavy_coordinates[0, 2] = [2.0, 0.0, 0.0]  # bond error -> triggers iter 0
+    sys_cg_nan.heavy_coordinates[0, 3] = [2.0, 1.23, 0.0]
+    # Leave CB (slot 5) as NaN initially
+    sys_cg_nan.heavy_coordinates[1, 1] = [3.5, 0.0, 0.0]
+    sys_cg_nan.heavy_coordinates[1, 0] = [2.05, 0.0, 0.0]
+    sys_cg_nan.heavy_coordinates[1, 2] = [4.95, 0.0, 0.0]
+    sys_cg_nan.heavy_coordinates[1, 3] = [4.95, 1.23, 0.0]
+
+    def _cg_nan_worse_denoise(ds, model, guidance_factory=None):
+        out = np.full((1, 15, 3), np.nan, dtype=np.float32)
+        out[0, 0] = [-1.45, 0.0, 0.0]
+        out[0, 1] = [0.0, 0.0, 0.0]
+        out[0, 2] = [1.45, 0.0, 0.0]
+        out[0, 3] = [1.45, 1.23, 0.0]
+        out[0, 5] = [0.0, -5.0, 0.0]  # Finite CB even if bad bond -> must NOT revert CB back to NaN!
+        return out
+
+    run_refinement(
+        sys_cg_nan,
+        config=RefinementConfig(guided=False, max_iterations=1, check_peptide_geometry=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=1,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=True,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_cg_nan_worse_denoise,
+        logger=logging.getLogger("cgback.test.phase2.nannan"),
+    )
+    assert np.isfinite(sys_cg_nan.heavy_coordinates[0, 5]).all()
+
+    # 3. Unified device-agnostic K=2..4 policy triggers identically on cpu and non-cpu device
+    k_observed: dict[str, list[int]] = {}
+    for dev_str in ("cpu", "cuda"):
+        sys_dev = _make_guidance_system(["GLY", "GLY"], chain_ids=[0, 1])
+        sys_dev.loc_types[:] = 0b11
+        sys_dev.heavy_mask[:] = [True, False]
+        sys_dev.heavy_coordinates[0, 1] = [0.0, 0.0, 0.0]
+        sys_dev.heavy_coordinates[0, 0] = [-1.45, 0.0, 0.0]
+        sys_dev.heavy_coordinates[0, 2] = [2.2, 0.0, 0.0]  # unary bond error on Res 0 only (unmasked_bad_indexes == [])
+        sys_dev.heavy_coordinates[0, 3] = [2.2, 1.23, 0.0]
+        sys_dev.heavy_coordinates[1, 1] = [10.0, 0.0, 0.0]
+        sys_dev.heavy_coordinates[1, 0] = [8.55, 0.0, 0.0]
+        sys_dev.heavy_coordinates[1, 2] = [11.45, 0.0, 0.0]
+        sys_dev.heavy_coordinates[1, 3] = [11.45, 1.23, 0.0]
+        lens: list[int] = []
+
+        def _dev_denoise(ds, model, guidance_factory=None, _lens=lens):
+            _lens.append(len(ds.indexes))
+            out = np.full((len(ds), 15, 3), np.nan, dtype=np.float32)
+            for pos in range(len(ds)):
+                out[pos, 0] = [-1.45, 0.0, 0.0]
+                out[pos, 1] = [0.0, 0.0, 0.0]
+                if len(_lens) == 1:
+                    out[pos, 2] = [2.2, 0.0, 0.0]
+                    out[pos, 3] = [2.2, 1.23, 0.0]
+                else:
+                    out[pos, 2] = [1.45, 0.0, 0.0]
+                    out[pos, 3] = [1.45, 1.23, 0.0]
+            return out
+
+        run_refinement(
+            sys_dev,
+            config=RefinementConfig(guided=False, max_iterations=5, check_peptide_geometry=False),
+            fix_model=_FakeModel20(),  # type: ignore[arg-type]
+            fix_cutoff=8.0,
+            device=torch.device(dev_str),
+            batch_size=32,
+            max_edges=None,
+            precision="fp32",
+            generator=None,
+            ca_tree=None,
+            skip_add_hydrogen=True,
+            keep_intermediate=False,
+            output_path=None,
+            write_intermediate=None,
+            denoise_fn=_dev_denoise,
+            logger=logging.getLogger(f"cgback.test.phase2.dev.{dev_str}"),
+        )
+        k_observed[dev_str] = lens
+    # Iter 0 uses K=1 (len=1); Iter 1 uses K=4 (len=4) identically on both cpu and cuda!
+    assert k_observed["cpu"] == [1, 4]
+    assert k_observed["cuda"] == [1, 4]
+
+
+def test_phase2_k1_rollback_multi_cys_resyncs_accepted_cys_and_disulfide_partners():
+    """Regression: K=1 rollback with >=2 masked CYS must re-sync HG on accepted CYS and flipped outside partners."""
+    import torch
+
+    from cgback.hydrogen import find_bond_length_errors, update_hydrogen_coordinates
+    from cgback.refinement import run_refinement
+    from cgback.topology import HEAVY_ATOM_TYPE_ENCODER, HYDROGEN_ATOM_TYPE_ENCODER
+
+    cys_enc = HEAVY_ATOM_TYPE_ENCODER["CYS"]
+    cys_h_enc = HYDROGEN_ATOM_TYPE_ENCODER["CYS"]
+    hg_slot = cys_h_enc["HG"]
+    sg_slot = cys_enc["SG"]
+
+    class _FakeModel20:
+        num_timesteps = 20
+
+    def _set_clean_cys(sys_obj: System, r_idx: int, ca_xyz: tuple[float, float, float]) -> None:
+        ca = np.array(ca_xyz, dtype=np.float32)
+        sys_obj.heavy_coordinates[r_idx, cys_enc["N"]] = ca + [-1.45, 0.0, 0.0]
+        sys_obj.heavy_coordinates[r_idx, cys_enc["CA"]] = ca
+        sys_obj.heavy_coordinates[r_idx, cys_enc["C"]] = ca + [0.52, 1.42, 0.0]
+        sys_obj.heavy_coordinates[r_idx, cys_enc["O"]] = ca + [1.72, 1.68, 0.0]
+        sys_obj.heavy_coordinates[r_idx, cys_enc["OXT"]] = ca + [-0.25, 2.38, 0.0]
+        sys_obj.heavy_coordinates[r_idx, cys_enc["CB"]] = ca + [0.52, -0.75, -1.21]
+        sys_obj.heavy_coordinates[r_idx, cys_enc["SG"]] = ca + [2.30, -0.75, -1.21]
+
+    # Case 1: 2 masked CYS (Res 0 reverts, Res 1 accepts with SG moved > 3 A and keeps finite HG)
+    sys1 = _make_guidance_system(["CYS", "CYS"], chain_ids=[0, 1])
+    sys1.loc_types[:] = 0b11
+    sys1.heavy_mask[:] = [True, True]
+    sys1.hydrogen_mask[:] = [True, True]
+    _set_clean_cys(sys1, 0, (0.0, 0.0, 0.0))
+    _set_clean_cys(sys1, 1, (25.0, 0.0, 0.0))
+    # Give Res 0 one bad bond (before_score=3) and Res 1 one bad SG bond (before_score=3)
+    sys1.heavy_coordinates[0, cys_enc["O"]] = [4.0, 1.68, 0.0]
+    sys1.heavy_coordinates[1, sg_slot] = [25.52, -3.50, -1.21]  # ~2.75 A from CB -> bond error
+    update_hydrogen_coordinates(sys1)
+
+    prev_res0_heavy = sys1.heavy_coordinates[0].copy()
+    prev_res0_hg = sys1.hydrogen_coordinates[0, hg_slot].copy()
+    prev_res1_sg = sys1.heavy_coordinates[1, sg_slot].copy()
+    prev_res1_hg = sys1.hydrogen_coordinates[1, hg_slot].copy()
+    assert np.isfinite(prev_res0_hg).all() and np.isfinite(prev_res1_hg).all()
+
+    def _case1_denoise(ds, model, guidance_factory=None):
+        idxs = ds.indexes.tolist()
+        assert idxs == [0, 1]
+        out = np.full((2, 15, 3), np.nan, dtype=np.float32)
+        # Res 0 proposes strictly worse pose (O exploded + SG exploded -> after_score > 3 -> REVERTS)
+        out[0] = sys1.heavy_coordinates[0] - sys1.heavy_coordinates[0, 1]
+        out[0, cys_enc["O"]] = [12.0, 0.0, 0.0]
+        out[0, sg_slot] = [12.0, -5.0, 0.0]
+        # Res 1 proposes clean pose with SG moved > 3 A (after_score=0 -> ACCEPTS)
+        out[1, cys_enc["N"]] = [-1.45, 0.0, 0.0]
+        out[1, cys_enc["CA"]] = [0.0, 0.0, 0.0]
+        out[1, cys_enc["C"]] = [0.52, 1.42, 0.0]
+        out[1, cys_enc["O"]] = [1.72, 1.68, 0.0]
+        out[1, cys_enc["CB"]] = [0.52, -0.75, -1.21]
+        out[1, sg_slot] = [2.30, -0.75, -1.21]
+        return out
+
+    run_refinement(
+        sys1,
+        config=RefinementConfig(guided=False, max_iterations=1, check_peptide_geometry=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=False,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_case1_denoise,
+        logger=logging.getLogger("cgback.test.phase2.multi_cys_k1.case1"),
+    )
+
+    # Res 0 reverted to prior heavy/HG geometry
+    assert np.allclose(sys1.heavy_coordinates[0, :sg_slot + 1], prev_res0_heavy[:sg_slot + 1], atol=1e-5, equal_nan=True)
+    assert np.allclose(sys1.hydrogen_coordinates[0, hg_slot], prev_res0_hg, atol=1e-5)
+
+    # Res 1 accepted new SG (> 1 A away) AND HG is attached to new SG (~1.33 A), not stale prev_res1_hg!
+    new_sg1 = sys1.heavy_coordinates[1, sg_slot]
+    new_hg1 = sys1.hydrogen_coordinates[1, hg_slot]
+    assert float(np.linalg.norm(new_sg1 - prev_res1_sg)) > 1.0
+    assert np.isfinite(new_hg1).all()
+    assert float(np.linalg.norm(new_hg1 - prev_res1_hg)) > 1.0
+    assert float(np.linalg.norm(new_hg1 - new_sg1)) == pytest.approx(1.33, abs=0.02)
+    assert find_bond_length_errors(sys1, residue_indexes=[1]) == []
+
+    # Case 2: 2 masked CYS + outside unmasked CYS partner (Res 2).
+    # Res 0 reverts; Res 1 accepts and breaks its disulfide with Res 2 -> both Res 1 and Res 2 get thiol HG!
+    sys2 = _make_guidance_system(["CYS", "CYS", "CYS"], chain_ids=[0, 1, 2])
+    sys2.loc_types[:] = 0b11
+    sys2.heavy_mask[:] = [True, True, False]
+    sys2.hydrogen_mask[:] = [True, True, True]
+    _set_clean_cys(sys2, 0, (0.0, 0.0, 0.0))
+    _set_clean_cys(sys2, 1, (25.0, 0.0, 0.0))
+    _set_clean_cys(sys2, 2, (31.5, 0.0, 0.0))
+    # Place Res 2 CB/SG so SG[2] forms a 2.03 A disulfide with initial SG[1]=[27.30, -0.75, -1.21]
+    sys2.heavy_coordinates[2, cys_enc["CB"]] = [31.0, -0.75, -1.21]
+    sys2.heavy_coordinates[2, sg_slot] = [29.33, -0.75, -1.21]
+    # Give Res 0 & Res 1 initial O bond errors (before_score=3 each)
+    sys2.heavy_coordinates[0, cys_enc["O"]] = [4.0, 1.68, 0.0]
+    sys2.heavy_coordinates[1, cys_enc["O"]] = [29.0, 1.68, 0.0]
+    update_hydrogen_coordinates(sys2)
+    sys2.hydrogen_mask[2] = False
+    assert np.isfinite(sys2.hydrogen_coordinates[2, cys_h_enc["HA"]]).all()
+    assert np.isnan(sys2.hydrogen_coordinates[1, hg_slot]).all()
+    assert np.isnan(sys2.hydrogen_coordinates[2, hg_slot]).all()
+
+    prev2_res0_heavy = sys2.heavy_coordinates[0].copy()
+    prev2_res0_hg = sys2.hydrogen_coordinates[0, hg_slot].copy()
+    prev2_res1_sg = sys2.heavy_coordinates[1, sg_slot].copy()
+
+    def _case2_denoise(ds, model, guidance_factory=None):
+        idxs = ds.indexes.tolist()
+        assert idxs == [0, 1]
+        out = np.full((2, 15, 3), np.nan, dtype=np.float32)
+        # Res 0 worse -> REVERTS
+        out[0] = sys2.heavy_coordinates[0] - sys2.heavy_coordinates[0, 1]
+        out[0, cys_enc["O"]] = [12.0, 0.0, 0.0]
+        out[0, sg_slot] = [12.0, -5.0, 0.0]
+        # Res 1 fixes O and swings SG downward ([0.52, -2.55, -1.21]), breaking disulfide with Res 2!
+        out[1, cys_enc["N"]] = [-1.45, 0.0, 0.0]
+        out[1, cys_enc["CA"]] = [0.0, 0.0, 0.0]
+        out[1, cys_enc["C"]] = [0.52, 1.42, 0.0]
+        out[1, cys_enc["O"]] = [1.72, 1.68, 0.0]
+        out[1, cys_enc["CB"]] = [0.52, -0.75, -1.21]
+        out[1, sg_slot] = [0.52, -2.55, -1.21]
+        return out
+
+    run_refinement(
+        sys2,
+        config=RefinementConfig(guided=False, max_iterations=1, check_peptide_geometry=False),
+        fix_model=_FakeModel20(),  # type: ignore[arg-type]
+        fix_cutoff=8.0,
+        device=torch.device("cpu"),
+        batch_size=32,
+        max_edges=None,
+        precision="fp32",
+        generator=None,
+        ca_tree=None,
+        skip_add_hydrogen=False,
+        keep_intermediate=False,
+        output_path=None,
+        write_intermediate=None,
+        denoise_fn=_case2_denoise,
+        logger=logging.getLogger("cgback.test.phase2.multi_cys_k1.case2"),
+    )
+
+    # Res 0 reverted cleanly
+    assert np.allclose(sys2.heavy_coordinates[0, :sg_slot + 1], prev2_res0_heavy[:sg_slot + 1], atol=1e-5, equal_nan=True)
+    assert np.allclose(sys2.hydrogen_coordinates[0, hg_slot], prev2_res0_hg, atol=1e-5)
+
+    # Res 1 moved SG > 2 A, broke disulfide, and got HG synced to its new SG
+    sg2_1 = sys2.heavy_coordinates[1, sg_slot]
+    hg2_1 = sys2.hydrogen_coordinates[1, hg_slot]
+    assert float(np.linalg.norm(sg2_1 - prev2_res1_sg)) > 2.0
+    assert np.isfinite(hg2_1).all()
+    assert float(np.linalg.norm(hg2_1 - sg2_1)) == pytest.approx(1.33, abs=0.02)
+
+    # Outside unmasked partner Res 2 also got its thiol HG restored (~1.33 A from SG[2])
+    sg2_2 = sys2.heavy_coordinates[2, sg_slot]
+    hg2_2 = sys2.hydrogen_coordinates[2, hg_slot]
+    assert np.isfinite(hg2_2).all()
+    assert float(np.linalg.norm(hg2_2 - sg2_2)) == pytest.approx(1.33, abs=0.02)
+    assert find_bond_length_errors(sys2, residue_indexes=[1, 2]) == []

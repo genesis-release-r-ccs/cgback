@@ -13,12 +13,16 @@ from cgback.parser import (
 from cgback.penetration import (
     RESIDUE_RING_GROUP,
     bond_inside_ring,
+    build_ring_descs_by_res,
     build_ring_neighbor_list,
+    build_ring_reverse_index,
+    find_dirty_penetrations,
     find_penetration,
     find_penetrations,
     find_residues_with_rings,
     initialize_ring_descriptors,
     update_penetrations,
+    update_residue_aabbs,
     update_ring_descriptors,
 )
 from cgback.system import System
@@ -338,3 +342,133 @@ def test_bug42_pro_shared_vertex_peptide_bond_excluded():
     nl = build_ring_neighbor_list(system, ring_idxs)
     rds = initialize_ring_descriptors(system, ring_idxs)
     assert find_penetrations(system, rds, nl) == []
+
+
+def test_ring_descs_by_res_and_find_dirty_penetrations_equivalence():
+    from cgback.penetration import compute_residue_aabbs
+
+    # 1. Real 1A0S structure with penetration (ring residue vs neighbor residue vs unrelated residue)
+    sys_1a0s = system_from_pdb_path(Path(__file__).parent / "data" / "aa_1a0s_with_penetration.pdb")
+    ring_idxs = find_residues_with_rings(sys_1a0s)
+    nl = build_ring_neighbor_list(sys_1a0s, ring_idxs)
+    rds = initialize_ring_descriptors(sys_1a0s, ring_idxs)
+    by_res = build_ring_descs_by_res(rds)
+    rev_idx = build_ring_reverse_index(len(sys_1a0s), rds, nl)
+    aabbs = compute_residue_aabbs(sys_1a0s)
+
+    assert sum(len(v) for v in by_res.values()) == len(rds)
+    ring_res = rds[6].residue_index
+    # Dirty = ring_res (moving ring) and dirty = [9] (static ring, moving neighbor)
+    for dirty in ([ring_res], [9], [ring_res, 9]):
+        for ret_all in (False, True):
+            got = sorted(
+                find_dirty_penetrations(
+                    sys_1a0s,
+                    rds,
+                    nl,
+                    dirty,
+                    reverse_index=rev_idx,
+                    return_all=ret_all,
+                    residue_aabbs=aabbs,
+                )
+            )
+            full = sorted(
+                find_penetrations(
+                    sys_1a0s,
+                    rds,
+                    nl,
+                    dirty,
+                    reverse_index=rev_idx,
+                    return_all=ret_all,
+                    residue_aabbs=aabbs,
+                )
+            )
+            assert got == full == [(6, 9)]
+
+    # 2. Synthetic multi-ring + intra + peptide + disulfide fixture:
+    #    - Ring 0 (PHE): pierced by clean intra ALA[1] AND dirty disulfide CYS[4]-CYS[5]
+    #    - Ring 1 (PHE): pierced by dirty peptide C[2]-N[3]
+    #    When only dirty=[2, 4] are checked, static Ring 0 must ONLY report dirty disulfide (4/5), NOT clean ALA[1]!
+    sys_syn = _blank_system(["PHE", "ALA", "ALA", "ALA", "CYS", "CYS"], chain_ids=[0, 1, 2, 2, 3, 4])
+    sys_syn.loc_types[:] = [
+        LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"],
+        LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"],
+        LOC_TYPE_ENCODER["NTER"],
+        LOC_TYPE_ENCODER["CTER"],
+        LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"],
+        LOC_TYPE_ENCODER["NTER"] | LOC_TYPE_ENCODER["CTER"],
+    ]
+    ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    o_slot = BACKBONE_ATOM_TYPE_ENCODER["O"]
+    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
+    sg_slot = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+    sys_syn.heavy_coordinates[:, ca] = [
+        [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [7.5, 0.0, 0.0],
+        [2.5, 2.5, 0.0],
+        [4.5, 2.5, 0.0],
+    ]
+    for name, coord in zip(["CG", "CD1", "CE1", "CZ", "CE2", "CD2"], _make_phe_ring_coords(), strict=True):
+        sys_syn.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
+    # Clean neighbor ALA[1] pierces Ring 0
+    sys_syn.heavy_coordinates[1, c_slot] = [0.0, 0.0, -1.0]
+    sys_syn.heavy_coordinates[1, o_slot] = [0.0, 0.0, 1.0]
+    # Dirty peptide C[2]-N[3] pierces Ring 0
+    sys_syn.heavy_coordinates[2, c_slot] = [0.4, 0.0, -1.0]
+    sys_syn.heavy_coordinates[3, n_slot] = [0.4, 0.0, 1.0]
+    # Dirty disulfide SG[4]-SG[5] (length 2.0 A) pierces Ring 0
+    sys_syn.heavy_coordinates[4, sg_slot] = [-0.4, 0.0, -1.0]
+    sys_syn.heavy_coordinates[5, sg_slot] = [-0.4, 0.0, 1.0]
+
+    r_idx_s = find_residues_with_rings(sys_syn)
+    nl_s = build_ring_neighbor_list(sys_syn, r_idx_s)
+    rds_s = initialize_ring_descriptors(sys_syn, r_idx_s)
+    by_res_s = build_ring_descs_by_res(rds_s)
+    rev_s = build_ring_reverse_index(len(sys_syn), rds_s, nl_s)
+    aabbs_s = compute_residue_aabbs(sys_syn)
+
+    dirty_pens = sorted(
+        find_dirty_penetrations(
+            sys_syn,
+            rds_s,
+            nl_s,
+            [2, 4],
+            reverse_index=rev_s,
+            disulfide_bonds=[(4, 5)],
+            return_all=True,
+            residue_aabbs=aabbs_s,
+        )
+    )
+    # Must report peptide (2, 3) and disulfide (4, 5), and MUST NOT report clean ALA[1]!
+    assert (0, 1) not in dirty_pens
+    assert set(dirty_pens) == {(0, 2), (0, 3), (0, 4), (0, 5)}
+
+    # update_ring_descriptors with ring_descs_by_res moves Ring 0 cleanly
+    for name, coord in zip(
+        ["CG", "CD1", "CE1", "CZ", "CE2", "CD2"],
+        _make_phe_ring_coords(center=(0.0, 12.0, 0.0)),
+        strict=True,
+    ):
+        sys_syn.heavy_coordinates[0, HEAVY_ATOM_TYPE_ENCODER["PHE"][name]] = coord
+    update_ring_descriptors(sys_syn, rds_s, residue_indexes=[0], ring_descs_by_res=by_res_s)
+    update_residue_aabbs(sys_syn, aabbs_s[0], aabbs_s[1], [0])
+    assert (
+        find_dirty_penetrations(
+            sys_syn,
+            rds_s,
+            nl_s,
+            [0],
+            reverse_index=rev_s,
+            disulfide_bonds=[(4, 5)],
+            return_all=True,
+            residue_aabbs=aabbs_s,
+        )
+        == []
+    )
+    # Verify ring_descs_by_res update matches full initialize_ring_descriptors
+    rds_fresh = initialize_ring_descriptors(sys_syn, r_idx_s)
+    assert np.allclose(rds_s[0].centroid, rds_fresh[0].centroid)
+    assert np.allclose(rds_s[0].normal_vector, rds_fresh[0].normal_vector)

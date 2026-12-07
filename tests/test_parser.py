@@ -1760,3 +1760,87 @@ def test_bug10_bug24_bug25_bug26_bug29_bug40_bug41_bug43_bug45_re10_re11(tmp_pat
     )
     sys_lyn = system_from_pdb_path(lyn_pdb)
     assert bool(sys_lyn.hydrogen_mask[0]) is False
+
+
+def test_iter_cif_tokens_fast_path_edge_cases_and_buffered_writers(tmp_path):
+    from cgback.parser import _iter_cif_tokens
+
+    # Exercise fast-path (unquoted lines), leading/trailing whitespace, quotes, inline #, comment lines, and ; blocks
+    cif_lines = [
+        "data_edge\n",
+        "   # full-line comment with leading spaces\n",
+        "   _cell.length_a   10.0  # inline comment after unquoted token\n",
+        "_struct.title\n",
+        ";multiline\n",
+        "block;still inside\n",
+        ";\n",
+        "   _atom_site.label_alt_id   'A B'   \"C'D\"   plain   # trailing comment\n",
+        "  ATOM 1 C CA ALA A 1 0.0 0.0 0.0  \n",
+        "\t  ATOM\t2\tC\tCA\tGLY\tA\t2\t3.8\t0.0\t0.0\n",
+    ]
+    tokens = list(_iter_cif_tokens(cif_lines))
+    assert tokens == [
+        ("data_edge", False),
+        ("_cell.length_a", False),
+        ("10.0", False),
+        ("_struct.title", False),
+        ("multiline\nblock;still inside", True),
+        ("_atom_site.label_alt_id", False),
+        ("A B", True),
+        ("C'D", True),
+        ("plain", False),
+        ("ATOM", False),
+        ("1", False),
+        ("C", False),
+        ("CA", False),
+        ("ALA", False),
+        ("A", False),
+        ("1", False),
+        ("0.0", False),
+        ("0.0", False),
+        ("0.0", False),
+        ("ATOM", False),
+        ("2", False),
+        ("C", False),
+        ("CA", False),
+        ("GLY", False),
+        ("A", False),
+        ("2", False),
+        ("3.8", False),
+        ("0.0", False),
+        ("0.0", False),
+    ]
+
+    # Buffered chunk writes (> 4096 lines) for both PDB and mmCIF match unbuffered single-line formatting
+    n_res = 1100  # 1100 * 4 = 4400 ATOM lines (> 4096 flush threshold)
+    ca_coords = np.zeros((n_res, 3), dtype=np.float32)
+    ca_coords[:, 0] = np.arange(n_res, dtype=np.float32) * 3.8
+    sys_big = System.from_ca_coords(ca_coords, ["GLY"] * n_res)
+    for i in range(n_res):
+        x0 = i * 3.8
+        sys_big.heavy_coordinates[i, 0] = [x0 - 1.4, 0.0, 0.0]
+        sys_big.heavy_coordinates[i, 2] = [x0 + 1.4, 0.0, 0.0]
+        sys_big.heavy_coordinates[i, 3] = [x0 + 1.4, 1.2, 0.0]
+    sys_big.heavy_mask[:] = False
+
+    pdb_out = tmp_path / "chunked.pdb"
+    write_pdb_from_system(pdb_out, sys_big)
+    pdb_raw = pdb_out.read_bytes()
+    assert b"\r\n" not in pdb_raw
+    pdb_lines = pdb_raw.decode("utf-8").splitlines()
+    atom_pdb = [ln for ln in pdb_lines if ln.startswith("ATOM  ")]
+    assert len(atom_pdb) == 4400
+    assert pdb_out.read_text(encoding="utf-8") == sys_big.to_pdb_string()
+    rt_pdb = system_from_pdb_path(pdb_out, chain_break_cutoff=0.0)
+    assert len(rt_pdb) == n_res and np.allclose(rt_pdb.heavy_coordinates[:, :4], sys_big.heavy_coordinates[:, :4], atol=1e-3)
+
+    cif_out = tmp_path / "chunked.cif"
+    write_cif_from_system(cif_out, sys_big)
+    cif_raw = cif_out.read_bytes()
+    assert b"\r\n" not in cif_raw
+    cif_lines_out = cif_raw.decode("utf-8").splitlines()
+    atom_cif = [ln for ln in cif_lines_out if ln.startswith("ATOM  ")]
+    assert len(atom_cif) == 4400
+    assert cif_out.read_text(encoding="utf-8") == sys_big.to_cif_string()
+    rt_cif = system_from_cif_path(cif_out, chain_break_cutoff=0.0)
+    assert len(rt_cif) == n_res and np.allclose(rt_cif.heavy_coordinates[:, :4], sys_big.heavy_coordinates[:, :4], atol=1e-4)

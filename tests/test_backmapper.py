@@ -736,3 +736,45 @@ def test_gate2_cg_hetatm_ace_nme_caps_without_before_residue_idx():
     assert np.isfinite(out.hydrogen_coordinates[0, h_map0["H"]]).all()
     assert np.isnan(out.hydrogen_coordinates[0, h_map0["H1"]]).all()
     assert np.isnan(out.heavy_coordinates[-1, BACKBONE_ATOM_TYPE_ENCODER["OXT"]]).all()
+
+
+def test_cross_sample_and_cross_frame_batching_exact_rng_parity(tmp_path):
+    # 1. Cross-sample batching: num_samples=3 with multi-sub-batch batch_size=8 on 19-residue cg_2lcn
+    cg_2lcn = cgback.load(DATA_DIR / "cg_2lcn.pdb")
+    bm_ens = Backmapper(model="S", device="cpu", batch_size=8, seed=42)
+    ens_cif = tmp_path / "ens_b8.cif"
+    bm_ens.backmap_file(DATA_DIR / "cg_2lcn.pdb", ens_cif, num_samples=3, seed=42)
+    ens_models = cgback.load_models(ens_cif)
+    assert len(ens_models) == 3
+
+    for k in range(3):
+        sep = bm_ens.backmap(cg_2lcn, seed=42 + k)
+        assert sep.check_quality().is_clean
+        # CIF stores 4 decimal places (max quantization <= 5e-5 A)
+        assert np.allclose(ens_models[k].heavy_coordinates, sep.heavy_coordinates, atol=1e-4, equal_nan=True)
+        assert np.allclose(ens_models[k].hydrogen_coordinates, sep.hydrogen_coordinates, atol=1e-4, equal_nan=True)
+
+    # 2. Cross-frame batching: temporal_coherence=False with batch_size=8 (multi-batch per frame)
+    #    and batch_size=40 (multiple frames packed together into one batched model.sample call)
+    f0 = cg_2lcn.clone()
+    f1 = cg_2lcn.clone()
+    f1.heavy_coordinates[:, 1, 0] += 0.25
+    f2 = cg_2lcn.clone()
+    f2.heavy_coordinates[:, 1, 1] -= 0.25
+    traj_cif = tmp_path / "traj_3f.cif"
+    cgback.write_models([f0, f1, f2], traj_cif)
+    loaded_frames = cgback.load_models(traj_cif)
+
+    for bsize in (8, 40):
+        bm_traj = Backmapper(model="S", device="cpu", batch_size=bsize, seed=42)
+        out_frames, rep = bm_traj.backmap_trajectory(
+            traj_cif,
+            tmp_path / f"traj_out_b{bsize}.cif",
+            temporal_coherence=False,
+            seed=42,
+        )
+        assert len(out_frames) == 3 and rep.num_frames == 3
+        for pos in range(3):
+            sep_f = bm_traj.backmap(loaded_frames[pos], seed=42 + pos)
+            assert np.allclose(out_frames[pos].heavy_coordinates, sep_f.heavy_coordinates, atol=1e-5, equal_nan=True)
+            assert np.allclose(out_frames[pos].hydrogen_coordinates, sep_f.hydrogen_coordinates, atol=1e-5, equal_nan=True)

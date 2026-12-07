@@ -508,28 +508,62 @@ def test_b9_backmap_trajectory_streams_without_list_and_tot_f_zero(monkeypatch, 
     in_pdb = tmp_path / "two.pdb"
     write_models([base, f2], in_pdb)
 
-    yielded_before_backmap = []
-    processed = []
+    yielded_seq = []
 
-    def tracking_iter(*args, **kwargs):
+    def tracking_iter_seq(*args, **kwargs):
         for item in iter_trajectory_frames(*args, **kwargs):
-            yielded_before_backmap.append(item[0])
+            yielded_seq.append(item[0])
             yield item
 
-    monkeypatch.setattr(bm_mod, "iter_trajectory_frames", tracking_iter)
+    monkeypatch.setattr(bm_mod, "iter_trajectory_frames", tracking_iter_seq)
 
-    bm = Backmapper(model="S", device="cpu", seed=42)
-    frame_callbacks = []
+    # 1. temporal_coherence=True streams strictly 1 frame at a time
+    bm_seq = Backmapper(model="S", device="cpu", seed=42)
+    seq_callbacks = []
 
-    def _on_frame(cur_f: int, tot_f: int, rep: BackmapReport) -> None:
-        frame_callbacks.append((cur_f, tot_f, len(yielded_before_backmap)))
-        processed.append(cur_f)
+    def _on_frame_seq(cur_f: int, tot_f: int, rep: BackmapReport) -> None:
+        seq_callbacks.append((cur_f, tot_f, len(yielded_seq)))
 
-    frames, report = bm.backmap_trajectory(in_pdb, tmp_path / "out.pdb", on_frame=_on_frame)
-    assert len(frames) == 2
-    assert report.num_frames == 2
+    frames_seq, rep_seq = bm_seq.backmap_trajectory(
+        in_pdb, tmp_path / "out_seq.pdb", temporal_coherence=True, on_frame=_on_frame_seq
+    )
+    assert len(frames_seq) == 2
+    assert rep_seq.num_frames == 2
     # Streaming: on frame 1 callback, frame 2 has NOT been pulled from iterator yet!
-    assert frame_callbacks == [(1, 0, 1), (2, 0, 2)]
+    assert seq_callbacks == [(1, 0, 1), (2, 0, 2)]
+
+    # 2. temporal_coherence=False streams in bounded chunks without materializing list()
+    f3 = base.clone()
+    f3.heavy_coordinates[:, 1, 0] += 0.4
+    f4 = base.clone()
+    f4.heavy_coordinates[:, 1, 0] += 0.6
+    four_pdb = tmp_path / "four.pdb"
+    write_models([base, f2, f3, f4], four_pdb)
+
+    yielded_chunked = []
+
+    def tracking_iter_chunked(*args, **kwargs):
+        for item in iter_trajectory_frames(*args, **kwargs):
+            yielded_chunked.append(item[0])
+            yield item
+
+    monkeypatch.setattr(bm_mod, "iter_trajectory_frames", tracking_iter_chunked)
+
+    # ignore_existing=True masks all 3 residues per frame -> batch_size=6 fits 2 frames per chunk
+    bm_chunk = Backmapper(model="S", device="cpu", batch_size=6, ignore_existing=True, seed=42)
+    chunk_callbacks = []
+
+    def _on_frame_chunk(cur_f: int, tot_f: int, rep: BackmapReport) -> None:
+        chunk_callbacks.append((cur_f, tot_f, len(yielded_chunked)))
+
+    frames_chunk, rep_chunk = bm_chunk.backmap_trajectory(
+        four_pdb, tmp_path / "out_chunk.pdb", temporal_coherence=False, on_frame=_on_frame_chunk
+    )
+    assert len(frames_chunk) == 4
+    assert rep_chunk.num_frames == 4
+    # Chunk 1 (frames 1 & 2) flushes when frame 3 triggers the batch_size=6 boundary:
+    # frame 4 has NOT been pulled from the iterator yet during frames 1 & 2 callbacks.
+    assert chunk_callbacks == [(1, 0, 3), (2, 0, 3), (3, 0, 4), (4, 0, 4)]
 
     # CLI trajectory run formats "frame {cur_f}" (not "frame 1/0") when tot_f == 0
     proc = subprocess.run(
@@ -554,6 +588,35 @@ def test_b9_backmap_trajectory_streams_without_list_and_tot_f_zero(monkeypatch, 
     )
     assert proc.returncode == 0, proc.stderr
     assert "frame 1/0" not in proc.stderr
+
+
+def test_phase0_no_triton_and_seed_none_native_rng_no_global_mutation():
+    import importlib.util
+
+    assert importlib.util.find_spec("cgback.egnn_triton") is None
+
+    cg_sys = load(DATA_DIR / "cg_partial.pdb")
+
+    # CPU seed=None must not mutate global CPU RNG state
+    torch.manual_seed(12345)
+    cpu_before = torch.get_rng_state()
+    bm_cpu = Backmapper(model="S", device="cpu", seed=None)
+    out_cpu = bm_cpu.backmap(cg_sys, ignore_existing=True)
+    assert out_cpu.check_quality().is_clean
+    assert torch.equal(torch.get_rng_state(), cpu_before)
+
+    # CUDA seed=None must use native CUDA generator cleanly without CPU/CUDA mismatch or global state mutation
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(12345)
+        cuda_before = torch.cuda.get_rng_state()
+        cpu_before2 = torch.get_rng_state()
+        bm_cuda = Backmapper(model="S", device="cuda", seed=None)
+        gen_cuda = bm_cuda._make_generator(None, device=bm_cuda.device)
+        assert gen_cuda.device.type == "cuda"
+        out_cuda = bm_cuda.backmap(cg_sys, ignore_existing=True)
+        assert out_cuda.check_quality().is_clean
+        assert torch.equal(torch.cuda.get_rng_state(), cuda_before)
+        assert torch.equal(torch.get_rng_state(), cpu_before2)
 
 
 def test_bug02_bug32_bug38_bug47_re03_re08_re11_api_validation(tmp_path):

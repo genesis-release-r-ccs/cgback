@@ -63,9 +63,12 @@ def _install_fake_openmm(
     fail_platforms=(),
     platforms=("CPU", "Reference"),
     system_forces=None,
+    support_set_box=True,
+    support_update_params=True,
 ):
     recorded = {
         "forcefield_args": None,
+        "forcefield_inits": 0,
         "nonbonded_method": None,
         "nonbonded_cutoff": None,
         "particle_masses": {},
@@ -76,6 +79,11 @@ def _install_fake_openmm(
         "platforms_tried": [],
         "topology": None,
         "minimize_calls": [],
+        "context_creations": 0,
+        "set_positions_calls": 0,
+        "set_box_vectors_calls": [],
+        "set_particle_params_calls": [],
+        "update_params_calls": 0,
     }
 
     openmm_mod = types.ModuleType("openmm")
@@ -108,6 +116,15 @@ def _install_fake_openmm(
 
         def addParticle(self, idx, params):
             self.particles.append((idx, list(params)))
+
+        if support_update_params:
+
+            def setParticleParameters(self, idx, particle_idx, params):
+                self.particles[idx] = (particle_idx, list(params))
+                recorded["set_particle_params_calls"].append((idx, particle_idx, list(params)))
+
+            def updateParametersInContext(self, context):
+                recorded["update_params_calls"] += 1
 
     class FakeCustomNonbondedForce:
         NoCutoff = 0
@@ -241,6 +258,7 @@ def _install_fake_openmm(
 
     class FakeForceField:
         def __init__(self, *xmls):
+            recorded["forcefield_inits"] += 1
             recorded["forcefield_args"] = xmls
 
         def createSystem(self, topology, nonbondedMethod=None, nonbondedCutoff=None, constraints=None):
@@ -300,12 +318,21 @@ def _install_fake_openmm(
         def __init__(self, omm_sys, integrator, platform):
             if fail_context or platform.getName() in fail_platforms:
                 raise FakeOpenMMException(f"context failure on {platform.getName()}")
+            recorded["context_creations"] += 1
             recorded["platform_used"] = platform.getName()
             self._positions_nm = None
             self._energy_kj = 125.0
+            self._box_vectors = None
 
         def setPositions(self, qty):
+            recorded["set_positions_calls"] += 1
             self._positions_nm = np.array(qty.value, dtype=np.float64, copy=True)
+
+        if support_set_box:
+
+            def setPeriodicBoxVectors(self, a, b, c):
+                self._box_vectors = (a, b, c)
+                recorded["set_box_vectors_calls"].append((a, b, c))
 
         def getState(self, getPositions=False, getEnergy=False):
             return FakeState(self._positions_nm, self._energy_kj)
@@ -1127,3 +1154,94 @@ def test_bug12_bug14_bug18_bug34_bug35_bug36_re09_minimization_guards(monkeypatc
     with caplog.at_level(logging.INFO, logger="cgback.test.rep_map"):
         rep_obj.report(10, np.zeros((2, 3)), np.ones((2, 3)), UserDict({"system energy": -12.5}))
     assert "-12.500 kJ/mol" in caplog.text
+
+
+def test_forcefield_lru_cache_and_trajectory_context_reuse_with_pbc_and_restraints(monkeypatch, tmp_path):
+    from cgback import BackmapConfig, Backmapper, MinimizationConfig, RefinementConfig, write_models
+    from cgback.minimization import _load_cached_forcefield
+    from cgback.topology import cell_params_to_box_vectors
+
+    # 1. _load_cached_forcefield caches per (ff_cls, ff_files) and isolates FakeForceField classes
+    _load_cached_forcefield.cache_clear()
+    rec1 = _install_fake_openmm(monkeypatch)
+    ff_files = ("amber14/protein.ff14SB.xml", "implicit/gbn2.xml")
+    minimize_energy(_two_cys_system(), device="cpu")
+    minimize_energy(_two_cys_system(), device="cpu")
+    assert rec1["forcefield_inits"] == 1  # second call reused cached FakeForceField!
+
+    rec2 = _install_fake_openmm(monkeypatch)
+    minimize_energy(_two_cys_system(), device="cpu")
+    assert rec2["forcefield_inits"] == 1  # new FakeForceField class is NOT polluted by rec1
+
+    # 2. Trajectory Context reuse across backmap_trajectory:
+    #    - Frame 0 & Frame 1 have identical topology + rotating triclinic PBC box >= 30 A -> 1 Context!
+    #    - Frame 2 shrinks PBC box so clamped cutoff drops -> invalidates key and rebuilds Context (2nd)!
+    recorded = _install_fake_openmm(monkeypatch, support_set_box=True, support_update_params=True)
+    f0 = _two_cys_system()
+    f0.heavy_mask[:] = True
+    f0.hydrogen_mask[:] = True
+    from cgback.hydrogen import update_hydrogen_coordinates
+
+    update_hydrogen_coordinates(f0)
+    f0.hydrogen_mask[:] = False
+    f0.box_vectors = cell_params_to_box_vectors(40.0, 40.0, 40.0, 90.0, 90.0, 120.0)
+
+    theta = np.deg2rad(25.0)
+    rot = np.array(
+        [
+            [np.cos(theta), -np.sin(theta), 0.0],
+            [np.sin(theta), np.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    f1 = f0.clone()
+    f1.heavy_coordinates[:, 1, 0] += 0.2
+    assert f0.box_vectors is not None
+    f1.box_vectors = f0.box_vectors @ rot.T
+
+    f2 = f0.clone()
+    f2.box_vectors = cell_params_to_box_vectors(12.0, 12.0, 12.0, 90.0, 90.0, 90.0)  # clamped cutoff 5.88 A
+
+    traj_pdb = tmp_path / "traj_reuse.pdb"
+    write_models([f0, f1, f2], traj_pdb)
+
+    bm = Backmapper(
+        BackmapConfig(
+            model="S",
+            device="cpu",
+            seed=42,
+            ignore_existing=True,
+            skip_sampling=False,
+            skip_add_hydrogen=False,
+            refinement=RefinementConfig(enabled=False),
+            minimization=MinimizationConfig(
+                enabled=True,
+                device="cpu",
+                ca_restraint=250.0,
+                pbc=True,
+                cutoff=14.0,
+            ),
+        )
+    )
+    frames, rep = bm.backmap_trajectory(traj_pdb, tmp_path / "traj_out.pdb")
+    assert len(frames) == 3 and rep.minimization_ran
+    assert recorded["context_creations"] == 2
+    assert recorded["set_positions_calls"] == 3
+    assert len(recorded["set_box_vectors_calls"]) == 1
+    assert len(recorded["set_particle_params_calls"]) == 2  # 2 CAs updated on frame 1
+    assert recorded["update_params_calls"] == 1
+    # Rotated frame 1 must be unrotated back into its rotated coordinate frame
+    assert np.allclose(frames[1].heavy_coordinates[:, 1], f1.heavy_coordinates[:, 1] + 0.5, atol=1e-4)
+
+    # 3. hasattr fallbacks: missing setPeriodicBoxVectors or setParticleParameters rebuilds cleanly
+    for kwargs in (
+        {"support_set_box": False, "support_update_params": True},
+        {"support_set_box": True, "support_update_params": False},
+    ):
+        rec_fb = _install_fake_openmm(monkeypatch, **kwargs)
+        cache: dict = {}
+        minimize_energy(f0.clone(), pbc=True, cutoff=14.0, ca_restraint=250.0, device="cpu", _session_cache=cache)
+        minimize_energy(f1.clone(), pbc=True, cutoff=14.0, ca_restraint=250.0, device="cpu", _session_cache=cache)
+        assert rec_fb["context_creations"] == 2
+        assert ff_files is not None
