@@ -9,7 +9,7 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -31,9 +31,9 @@ from cgback.config import (
     validate_input_path,
     validate_output_path,
 )
-from cgback.dataloader import GraphDataloaderItem, collate_fn
+from cgback.dataloader import GraphDataloaderItem, collate_fn, collate_protein_batch
 from cgback.dataset import EdgeBudgetBatchSampler, ProteinDataset
-from cgback.diffuser import Diffuser, GuidanceFn, resolve_effective_precision
+from cgback.diffuser import Diffuser, GuidanceFn, _same_device, resolve_effective_precision
 from cgback.exceptions import (
     CGBackError,
     CheckpointLoadError,
@@ -315,13 +315,25 @@ class Backmapper:
         )
 
     @staticmethod
-    def _make_generator(seed: int | None) -> torch.Generator:
-        gen = torch.Generator(device="cpu")
+    def _make_generator(
+        seed: int | None, device: str | torch.device = "cpu"
+    ) -> torch.Generator:
         validated = _validate_seed(seed)
-        if validated is None:
-            gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
-        else:
+        if validated is not None:
+            gen = torch.Generator(device="cpu")
             gen.manual_seed(validated)
+            return gen
+        dev = device if isinstance(device, torch.device) else torch.device(device)
+        if dev.type == "cuda":
+            gen_dev = torch.device(
+                "cuda", dev.index if dev.index is not None else torch.cuda.current_device()
+            )
+            gen = torch.Generator(device=gen_dev)
+        elif dev.type == "mps":
+            gen = torch.Generator(device="mps")
+        else:
+            gen = torch.Generator(device="cpu")
+        gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
         return gen
 
     def _effective_fix_model_name(self, refinement: RefinementConfig | None = None) -> str:
@@ -483,27 +495,81 @@ class Backmapper:
         eff_precision = resolve_effective_precision(
             self.device, precision if precision is not None else self.config.precision
         )
-        dataloader = self._build_dataloader(dataset)
-        total_batches = len(dataloader)
-        cursor = 0
         all_indexes = dataset.indexes.tolist()
 
-        for batch_idx, batch in enumerate(dataloader, start=1):
+        batch_iter: Iterator[GraphDataloaderItem]
+        if type(dataset) is ProteinDataset:
+            if self.config.max_edges is not None:
+                batch_index_lists: list[list[int]] = list(
+                    EdgeBudgetBatchSampler(
+                        dataset.edge_counts(),
+                        max_graphs=self.config.batch_size,
+                        max_edges=self.config.max_edges,
+                    )
+                )
+            else:
+                bs = self.config.batch_size
+                batch_index_lists = [
+                    list(range(start, min(start + bs, n_items)))
+                    for start in range(0, n_items, bs)
+                ]
+            total_batches = len(batch_index_lists)
+            batch_iter = (collate_protein_batch(dataset, idxs) for idxs in batch_index_lists)
+        else:
+            dataloader = self._build_dataloader(dataset)
+            total_batches = len(dataloader)
+            batch_iter = iter(dataloader)
+
+        cursor = 0
+        for batch_idx, batch in enumerate(batch_iter, start=1):
             batch_len = int(batch.num_h.shape[0])
             batch_res_indices = all_indexes[cursor : cursor + batch_len]
 
             if warm_start_noise and start_timestep is not None:
                 # Forward-noise aligned previous-frame coordinates to start_timestep (SDEdit)
-                if generator is not None:
-                    eps = torch.randn(batch.xw.shape, dtype=batch.xw.dtype, generator=generator)
+                if generator is not None and _same_device(generator.device, self.device):
+                    eps = torch.randn(
+                        batch.xw.shape,
+                        dtype=batch.xw.dtype,
+                        device=self.device,
+                        generator=generator,
+                    )
+                elif generator is not None:
+                    eps = torch.randn(
+                        batch.xw.shape,
+                        dtype=batch.xw.dtype,
+                        device=generator.device,
+                        generator=generator,
+                    ).to(self.device)
+                elif self.device.type in ("cuda", "mps"):
+                    gen_dev = (
+                        torch.device(
+                            "cuda",
+                            self.device.index
+                            if self.device.index is not None
+                            else torch.cuda.current_device(),
+                        )
+                        if self.device.type == "cuda"
+                        else torch.device("mps")
+                    )
+                    local_gen = torch.Generator(device=gen_dev)
+                    local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+                    eps = torch.randn(
+                        batch.xw.shape,
+                        dtype=batch.xw.dtype,
+                        device=self.device,
+                        generator=local_gen,
+                    )
                 else:
                     local_gen = torch.Generator(device="cpu")
                     local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
-                    eps = torch.randn(batch.xw.shape, dtype=batch.xw.dtype, generator=local_gen)
+                    eps = torch.randn(
+                        batch.xw.shape, dtype=batch.xw.dtype, generator=local_gen
+                    ).to(self.device)
                 batch.xw = model.scheduler.add_noise_step(
                     batch.xw.to(self.device),
                     start_timestep,
-                    eps.to(self.device),
+                    eps,
                     batch.mask.to(self.device),
                 )
 
@@ -620,7 +686,7 @@ class Backmapper:
 
         # Fresh per-call local generator (zero global RNG mutation, per-call determinism)
         used_seed: int | None = _validate_seed(seed) if seed is not None else self.config.seed
-        gen = self._make_generator(used_seed)
+        gen = self._make_generator(used_seed, device=self.device)
 
         working_system = system if inplace else system.clone()
         timings: dict[str, float] = {

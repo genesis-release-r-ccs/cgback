@@ -25,14 +25,29 @@ class Scheduler(enum.Enum):
     COSINE = "cosine"
 
 
+def _same_device(a: torch.device, b: torch.device) -> bool:
+    if a.type != b.type:
+        return False
+    if a.type == "cpu":
+        return True
+    if a.type == "cuda":
+        a_idx = a.index if a.index is not None else torch.cuda.current_device()
+        b_idx = b.index if b.index is not None else torch.cuda.current_device()
+        return a_idx == b_idx
+    return (a.index or 0) == (b.index or 0)
+
+
 def resolve_effective_precision(device: str | torch.device, precision: str) -> str:
     """Return the effective precision used on ``device`` (falling back to 'fp32' when unsupported)."""
     dev = device if isinstance(device, torch.device) else torch.device(device)
     prec = precision.lower()
     if prec == "fp32":
         return "fp32"
-    if dev.type == "cuda" and prec in ("bf16", "fp16"):
-        return prec
+    if dev.type == "cuda":
+        if prec == "bf16":
+            return "bf16" if torch.cuda.is_bf16_supported() else "fp32"
+        if prec == "fp16":
+            return "fp16"
     if dev.type == "cpu" and prec == "bf16":
         return "bf16"
     return "fp32"
@@ -54,14 +69,34 @@ def _randn_like_with_generator(
     tensor: Tensor, generator: torch.Generator | None
 ) -> Tensor:
     if generator is None:
+        if tensor.device.type in ("cuda", "mps"):
+            gen_dev = (
+                torch.device(
+                    "cuda",
+                    tensor.device.index
+                    if tensor.device.index is not None
+                    else torch.cuda.current_device(),
+                )
+                if tensor.device.type == "cuda"
+                else torch.device("mps")
+            )
+            local_gen = torch.Generator(device=gen_dev)
+            local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+            return torch.randn(
+                tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=local_gen
+            )
         local_gen = torch.Generator(device="cpu")
         local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
-        if tensor.device.type == "cpu":
-            return torch.randn(tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=local_gen)
-        return torch.randn(tensor.shape, dtype=tensor.dtype, generator=local_gen).to(tensor.device)
-    if generator.device == tensor.device:
-        return torch.randn(tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=generator)
-    return torch.randn(tensor.shape, dtype=tensor.dtype, generator=generator).to(tensor.device)
+        return torch.randn(
+            tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=local_gen
+        )
+    if _same_device(generator.device, tensor.device):
+        return torch.randn(
+            tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=generator
+        )
+    return torch.randn(
+        tensor.shape, dtype=tensor.dtype, device=generator.device, generator=generator
+    ).to(tensor.device)
 
 
 class Diffuser(nn.Module):
@@ -166,11 +201,7 @@ class Diffuser(nn.Module):
         del verbose, bar_description  # UI progress is driven via progress_callback
         dev = torch.device(device)
         non_blocking = dev.type == "cuda"
-
-        hu = data.hu.to(device=dev, dtype=self.features_embedding.weight.dtype, non_blocking=non_blocking)
-        xw = data.xw.to(device=dev, non_blocking=non_blocking)
-        e = data.e.to(device=dev, non_blocking=non_blocking)
-        mask = data.mask.to(device=dev, non_blocking=non_blocking)
+        eff_prec = resolve_effective_precision(dev, precision)
 
         n_steps = self.num_timesteps if num_timesteps is None else int(num_timesteps)
         if n_steps < 1:
@@ -180,18 +211,91 @@ class Diffuser(nn.Module):
         if not (1 <= t_start <= n_steps):
             raise ValueError(f"start_timestep must be in [1, {n_steps}], got {t_start}.")
 
+        # Prune final-layer edges on CPU (zero GPU syncs)
+        e_last_cpu: Tensor | None = None
+        if data.e.device.type == "cpu" and data.mask.device.type == "cpu" and data.e.shape[1] > 0:
+            e_last_cpu = data.e[:, data.mask[data.e[0], 0] != 0]
+
+        hu = data.hu.to(device=dev, dtype=self.features_embedding.weight.dtype, non_blocking=non_blocking)
+        xw = data.xw.to(device=dev, non_blocking=non_blocking)
+        e = data.e.to(device=dev, non_blocking=non_blocking)
+        mask = data.mask.to(device=dev, non_blocking=non_blocking)
+        if e_last_cpu is not None:
+            e_last = e_last_cpu.to(device=dev, non_blocking=non_blocking)
+        elif e.shape[1] > 0:
+            e_last = e[:, mask[e[0], 0] != 0]
+        else:
+            e_last = e
+
         # Hoist static node feature projection outside the denoising loop
         hu_proj = F.linear(hu, self.features_embedding.weight[:, :-1], self.features_embedding.bias)
         w_t = self.features_embedding.weight[:, -1]
 
+        # Pre-generate reverse-step noise in one batched transfer to eliminate per-step H2D syncs
+        # while preserving exact per-step RNG draw order when generator is provided.
+        noise_stack: Tensor | None = None
+        num_noise_steps = t_start - 1
+        if num_noise_steps > 0:
+            if generator is None:
+                if dev.type in ("cuda", "mps"):
+                    gen_dev = (
+                        torch.device(
+                            "cuda",
+                            dev.index if dev.index is not None else torch.cuda.current_device(),
+                        )
+                        if dev.type == "cuda"
+                        else torch.device("mps")
+                    )
+                    local_gen = torch.Generator(device=gen_dev)
+                    local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+                    noise_stack = torch.randn(
+                        (num_noise_steps, *xw.shape),
+                        dtype=xw.dtype,
+                        device=dev,
+                        generator=local_gen,
+                    )
+                else:
+                    local_gen = torch.Generator(device="cpu")
+                    local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+                    noise_stack = torch.randn(
+                        (num_noise_steps, *xw.shape), dtype=xw.dtype, generator=local_gen
+                    ).to(dev, non_blocking=non_blocking)
+            elif _same_device(generator.device, dev) and dev.type != "cpu":
+                noise_stack = torch.randn(
+                    (num_noise_steps, *xw.shape),
+                    dtype=xw.dtype,
+                    device=dev,
+                    generator=generator,
+                )
+            elif not _same_device(generator.device, dev):
+                cpu_noises = [
+                    torch.randn(
+                        xw.shape, dtype=xw.dtype, device=generator.device, generator=generator
+                    )
+                    for _ in range(num_noise_steps)
+                ]
+                noise_stack = torch.stack(cpu_noises, dim=0).to(dev, non_blocking=non_blocking)
+
+        guidance_start = int(getattr(guidance_fn, "_start_step", t_start)) if guidance_fn is not None else 0
+        guidance_min = int(getattr(guidance_fn, "_min_step", 1)) if guidance_fn is not None else 1
+
         for step_idx, i in enumerate(range(t_start, 0, -1), start=1):
-            noise = _randn_like_with_generator(xw, generator) if i > 1 else None
+            if i > 1:
+                if noise_stack is not None:
+                    noise = noise_stack[step_idx - 1]
+                else:
+                    noise = _randn_like_with_generator(xw, generator)
+            else:
+                noise = None
             hut_embedding = hu_proj + (i / n_steps) * w_t
-            with _autocast_context(dev, precision):
-                _, noise_inference = self.egnn(hut_embedding, xw, e, target_mask=mask)
+
+            with _autocast_context(dev, eff_prec):
+                _, noise_inference = self.egnn(
+                    hut_embedding, xw, e, target_mask=mask, e_last=e_last
+                )
             noise_inf_f32 = noise_inference.float()
 
-            if guidance_fn is not None:
+            if guidance_fn is not None and guidance_min <= i <= guidance_start:
                 x0_hat = sched.predict_x0_step(xw, i, noise_inf_f32)
                 xw = sched.remove_noise_step(xw, i, noise_inf_f32, noise, mask)
                 xw = guidance_fn(x0_hat, xw, i, mask)

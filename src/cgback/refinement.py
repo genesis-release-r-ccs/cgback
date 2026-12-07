@@ -18,11 +18,13 @@ from torch import Tensor
 from cgback.clash import (
     _build_cap_hetatm_exclusions,
     _hetatm_orig_indices,
+    _per_residue_max_ca_radius,
     build_hetatm_tree,
     find_clashes,
     find_unfixable_ca_clashes,
     find_unfixable_ca_hetatm_pairs,
     update_clashes,
+    update_residue_max_ca_radius,
 )
 from cgback.config import RefinementConfig
 from cgback.dataloader import GraphDataloaderItem
@@ -41,12 +43,15 @@ from cgback.hydrogen import (
     update_hydrogen_coordinates,
 )
 from cgback.penetration import (
+    _compute_peptide_linked_mask,
     build_ring_neighbor_list,
     build_ring_reverse_index,
+    compute_residue_aabbs,
     find_penetrations,
     find_residues_with_rings,
     initialize_ring_descriptors,
     update_penetrations,
+    update_residue_aabbs,
     update_ring_descriptors,
 )
 from cgback.system import System
@@ -297,6 +302,14 @@ def build_guidance_fn(
     obstacle_cutoff: float = 2.0,
     max_step_norm: float = 0.35,
     terminal_caps: TerminalCaps | None = None,
+    disulfide_pairs: set[tuple[int, int]] | None = None,
+    excl_heavy_cap: dict[int, dict[int, set[int]]] | None = None,
+    orig_het_map: NDArray[np.intp] | None = None,
+    min_step: int = 2,
+    fixed_pep_tol: float = 0.12,
+    coupled_pep_tol: float = 0.10,
+    pep_boost: float = 1.0,
+    num_copies: int = 1,
 ) -> GuidanceFn | None:
     """Build a lightweight zero-retrain analytical potential guidance callback for late denoising steps.
 
@@ -311,121 +324,207 @@ def build_guidance_fn(
     num_h_list = batch.num_h.tolist()
     num_u_list = batch.num_u.tolist()
     n_res_sys = len(system)
-    batch_res_set = set(batch_res_indices)
-    ss_set = set(detect_disulfide_bonds(system))
-    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
-    excl_heavy_cap, _ = _build_cap_hetatm_exclusions(system, terminal_caps=caps)
-    orig_het_map = (
-        _hetatm_orig_indices(system, len(hetatm_tree[1]))
-        if hetatm_tree is not None
-        else np.empty(0, dtype=np.intp)
-    )
 
+    # When sampling K identical-topology candidate copies in one batch, build guidance once
+    # for the first copy (M items) and replicate index offsets across the K independent copies.
+    eff_copies = 1
+    if num_copies > 1 and len(batch_res_indices) % num_copies == 0:
+        single_len = len(batch_res_indices) // num_copies
+        if single_len > 0:
+            eff_copies = num_copies
+            single_res_indices: Sequence[int] = batch_res_indices[:single_len]
+            single_num_h = num_h_list[:single_len]
+            single_num_u = num_u_list[:single_len]
+        else:
+            single_res_indices = batch_res_indices
+            single_num_h = num_h_list
+            single_num_u = num_u_list
+    else:
+        single_res_indices = batch_res_indices
+        single_num_h = num_h_list
+        single_num_u = num_u_list
+
+    batch_res_set = set(single_res_indices)
+    ss_set = (
+        disulfide_pairs
+        if disulfide_pairs is not None
+        else set(detect_disulfide_bonds(system))
+    )
+    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
+    if excl_heavy_cap is None:
+        excl_heavy_cap, _ = _build_cap_hetatm_exclusions(system, terminal_caps=caps)
+    if orig_het_map is None:
+        orig_het_map = (
+            _hetatm_orig_indices(system, len(hetatm_tree[1]))
+            if hetatm_tree is not None
+            else np.empty(0, dtype=np.intp)
+        )
+
+    heavy_all = system.heavy_coordinates
+    ca_all = heavy_all[:, _CA_SLOT]
     valid_ca_indices: NDArray[np.intp] | None = None
     if ca_tree is None:
-        ca_all = system.heavy_coordinates[:, _CA_SLOT]
         valid_ca_mask = np.isfinite(ca_all).all(axis=1)
         valid_ca_indices = np.flatnonzero(valid_ca_mask)
         if len(valid_ca_indices) > 0:
             ca_tree = cKDTree(np.ascontiguousarray(ca_all[valid_ca_mask], dtype=np.float32))
 
-    # Precompute obstacle atom clouds, pair exclusion masks & peptide anchors in each graph's local CA frame
-    obs_target_starts: list[int] = []
-    obs_target_ends: list[int] = []
-    obs_clouds: list[Tensor] = []
-    obs_pair_masks: list[Tensor] = []
+    # Batch cKDTree queries once instead of per-residue Python queries
+    single_res_arr = np.asarray(single_res_indices, dtype=np.intp)
+    single_cas = ca_all[single_res_arr]
+    single_ca_fin: NDArray[np.bool_] = np.asarray(np.isfinite(single_cas).all(axis=-1), dtype=bool)
+    fin_positions = np.flatnonzero(single_ca_fin)
+    nbrs_9_by_pos: dict[int, list[int]] = {}
+    nbrs_13_by_pos: dict[int, list[int]] = {}
+    if ca_tree is not None and len(fin_positions) > 0:
+        fin_cas = single_cas[fin_positions]
+        q9 = ca_tree.query_ball_point(fin_cas, r=9.0)
+        for pos, nbrs in zip(fin_positions.tolist(), q9, strict=True):
+            nbrs_9_by_pos[pos] = nbrs
+        if len(single_res_indices) >= 2:
+            q13 = ca_tree.query_ball_point(fin_cas, r=13.0)
+            for pos, nbrs in zip(fin_positions.tolist(), q13, strict=True):
+                nbrs_13_by_pos[pos] = nbrs
+
+    het_nbrs_by_pos: dict[int, list[int]] = {}
+    if hetatm_tree is not None and len(fin_positions) > 0:
+        htree, _ = hetatm_tree
+        qh = htree.query_ball_point(single_cas[fin_positions], r=9.0)
+        for pos, hcands in zip(fin_positions.tolist(), qh, strict=True):
+            if hcands:
+                het_nbrs_by_pos[pos] = hcands
+
+    # Cache valid heavy atom slot arrays per visited fixed neighbor
+    valid_slots_cache: dict[int, NDArray[np.intp]] = {}
+
+    # Flat obstacle arrays storing unique obstacle points + index mapping (8x less copy/H2D)
+    obs_tgt_idx_parts: list[NDArray[np.int64]] = []
+    obs_pt_idx_parts: list[NDArray[np.int64]] = []
+    obs_cloud_parts: list[NDArray[np.float32]] = []
+    obs_cloud_cursor = 0
 
     tether_node_idxs: list[int] = []
     tether_anchor_pts: list[NDArray[np.float32]] = []
 
     # Track spans & world CA centers for intra-batch coupled repulsion + peptide tethering
-    res_spans: dict[int, tuple[int, int, Tensor]] = {}
-    ca_np_list: list[NDArray[np.float32]] = []
+    res_spans_np: dict[int, tuple[int, int, NDArray[np.float32]]] = {}
 
     offset = 0
-    for res_idx, n_h, n_u in zip(batch_res_indices, num_h_list, num_u_list, strict=True):
-        ca_center = system.heavy_coordinates[res_idx, _CA_SLOT]
-        ca_np_list.append(ca_center)
-        res_spans[res_idx] = (
-            offset,
-            offset + n_h,
-            torch.from_numpy(np.ascontiguousarray(ca_center, dtype=np.float32)).to(device),
-        )
-        local_obs: list[NDArray[np.float32]] = []
-        local_masks: list[NDArray[np.float32]] = []
-        target_slots = [0, 2, 3, *range(5, 5 + max(0, n_h - 3))][:n_h]
-        ca_is_finite = bool(np.isfinite(ca_center).all())
+    for pos, (res_idx, n_h, n_u) in enumerate(
+        zip(single_res_indices, single_num_h, single_num_u, strict=True)
+    ):
+        ca_center = single_cas[pos]
+        res_spans_np[res_idx] = (offset, offset + n_h, ca_center)
+        ca_is_finite = bool(single_ca_fin[pos])
+        target_slots = (0, 2, 3, *range(5, 5 + max(0, n_h - 3)))[:n_h]
 
-        # Collect heavy atoms of fixed neighbors + fixed CA of resampled neighbors within 9 A
-        if ca_tree is not None and ca_is_finite and n_h > 0:
-            nbrs = ca_tree.query_ball_point(ca_center, r=9.0)
-            for nb in nbrs:
-                nb_i = int(valid_ca_indices[nb]) if valid_ca_indices is not None else int(nb)
-                if nb_i == res_idx:
-                    continue
-                nb_heavy = system.heavy_coordinates[nb_i]
-                if nb_i in all_resampled_set:
-                    if not np.isfinite(nb_heavy[_CA_SLOT]).all():
+        if ca_is_finite and n_h > 0:
+            local_unmasked_pts: list[NDArray[np.float32]] = []
+            local_masked_pts: list[NDArray[np.float32]] = []
+            local_masked_excl: list[NDArray[np.bool_]] = []
+
+            nbrs = nbrs_9_by_pos.get(pos)
+            if nbrs:
+                res_chain = system.chain_ids[res_idx]
+                res_loc = int(system.loc_types[res_idx])
+                for nb in nbrs:
+                    nb_i = int(valid_ca_indices[nb]) if valid_ca_indices is not None else int(nb)
+                    if nb_i == res_idx:
                         continue
-                    obs_slots = [_CA_SLOT]
-                    obs_pts = nb_heavy[_CA_SLOT : _CA_SLOT + 1] - ca_center
-                else:
-                    valid_slots = np.flatnonzero(np.isfinite(nb_heavy).all(axis=-1))
-                    if len(valid_slots) == 0:
-                        continue
-                    obs_slots = valid_slots.tolist()
-                    obs_pts = nb_heavy[valid_slots] - ca_center
+                    nb_heavy = heavy_all[nb_i]
+                    if nb_i in all_resampled_set:
+                        if not np.isfinite(nb_heavy[_CA_SLOT]).all():
+                            continue
+                        obs_slots_arr: NDArray[np.intp] | None = None
+                        obs_pts = nb_heavy[_CA_SLOT : _CA_SLOT + 1] - ca_center
+                        n_obs = 1
+                    else:
+                        vslots = valid_slots_cache.get(nb_i)
+                        if vslots is None:
+                            vslots = np.flatnonzero(np.isfinite(nb_heavy).all(axis=-1))
+                            valid_slots_cache[nb_i] = vslots
+                        if len(vslots) == 0:
+                            continue
+                        obs_slots_arr = vslots
+                        obs_pts = nb_heavy[vslots] - ca_center
+                        n_obs = len(vslots)
 
-                excl = np.zeros((n_h, len(obs_slots)), dtype=bool)
-                if (
-                    nb_i == res_idx - 1
-                    and system.chain_ids[nb_i] == system.chain_ids[res_idx]
-                    and (int(system.loc_types[nb_i]) & _CTER_FLAG) == 0
-                    and (int(system.loc_types[res_idx]) & _NTER_FLAG) == 0
-                ):
-                    rt_curr = int(system.residue_types[res_idx])
-                    excl |= CROSS_PEPTIDE_HH[rt_curr][np.ix_(obs_slots, target_slots)].T
-                elif (
-                    nb_i == res_idx + 1
-                    and system.chain_ids[res_idx] == system.chain_ids[nb_i]
-                    and (int(system.loc_types[res_idx]) & _CTER_FLAG) == 0
-                    and (int(system.loc_types[nb_i]) & _NTER_FLAG) == 0
-                ):
-                    rt_next = int(system.residue_types[nb_i])
-                    excl |= CROSS_PEPTIDE_HH[rt_next][np.ix_(target_slots, obs_slots)]
+                    is_prev = (
+                        nb_i == res_idx - 1
+                        and system.chain_ids[nb_i] == res_chain
+                        and (int(system.loc_types[nb_i]) & _CTER_FLAG) == 0
+                        and (res_loc & _NTER_FLAG) == 0
+                    )
+                    is_next = (
+                        nb_i == res_idx + 1
+                        and res_chain == system.chain_ids[nb_i]
+                        and (res_loc & _CTER_FLAG) == 0
+                        and (int(system.loc_types[nb_i]) & _NTER_FLAG) == 0
+                    )
+                    ss_pair = (res_idx, nb_i) if res_idx < nb_i else (nb_i, res_idx)
+                    is_ss = bool(ss_set) and (ss_pair in ss_set)
 
-                ss_pair = (res_idx, nb_i) if res_idx < nb_i else (nb_i, res_idx)
-                if ss_pair in ss_set and _SG_SLOT in target_slots and _SG_SLOT in obs_slots:
-                    excl[target_slots.index(_SG_SLOT), obs_slots.index(_SG_SLOT)] = True
+                    if not (is_prev or is_next or is_ss):
+                        local_unmasked_pts.append(obs_pts)
+                    else:
+                        obs_slots_list = (
+                            [_CA_SLOT] if obs_slots_arr is None else obs_slots_arr.tolist()
+                        )
+                        excl = np.zeros((n_h, n_obs), dtype=bool)
+                        if is_prev:
+                            rt_curr = int(system.residue_types[res_idx])
+                            excl |= CROSS_PEPTIDE_HH[rt_curr][np.ix_(obs_slots_list, target_slots)].T
+                        elif is_next:
+                            rt_next = int(system.residue_types[nb_i])
+                            excl |= CROSS_PEPTIDE_HH[rt_next][np.ix_(target_slots, obs_slots_list)]
+                        if is_ss and _SG_SLOT in target_slots and _SG_SLOT in obs_slots_list:
+                            excl[target_slots.index(_SG_SLOT), obs_slots_list.index(_SG_SLOT)] = True
+                        local_masked_pts.append(obs_pts)
+                        local_masked_excl.append(~excl)
 
-                local_obs.append(obs_pts)
-                local_masks.append((~excl).astype(np.float32))
-
-        # Collect nearby HETATM obstacle atoms within 9 A of CA
-        if hetatm_tree is not None and ca_is_finite and n_h > 0:
-            htree, hdata = hetatm_tree
-            hcands = htree.query_ball_point(ca_center, r=9.0)
-            if hcands:
-                hmask = np.ones((n_h, len(hcands)), dtype=np.float32)
+            # Collect nearby HETATM obstacle atoms within 9 A of CA
+            hcands = het_nbrs_by_pos.get(pos)
+            if hcands and hetatm_tree is not None:
+                _, hdata = hetatm_tree
                 res_excl_slots = excl_heavy_cap.get(res_idx)
                 if res_excl_slots:
+                    hmask = np.ones((n_h, len(hcands)), dtype=bool)
                     for col_pos, c_idx in enumerate(hcands):
                         orig_h = int(orig_het_map[c_idx])
                         slots = res_excl_slots.get(orig_h)
                         if slots:
                             for t_pos, t_slot in enumerate(target_slots):
                                 if t_slot in slots:
-                                    hmask[t_pos, col_pos] = 0.0
-                local_obs.append(hdata[hcands] - ca_center)
-                local_masks.append(hmask)
+                                    hmask[t_pos, col_pos] = False
+                    local_masked_pts.append(hdata[hcands] - ca_center)
+                    local_masked_excl.append(hmask)
+                else:
+                    local_unmasked_pts.append(hdata[hcands] - ca_center)
 
-        if local_obs and n_h > 0:
-            cloud_np = np.concatenate(local_obs, axis=0).astype(np.float32, copy=False)
-            mask_np = np.concatenate(local_masks, axis=1).astype(np.float32, copy=False)
-            obs_target_starts.append(offset)
-            obs_target_ends.append(offset + n_h)
-            obs_clouds.append(torch.from_numpy(cloud_np).to(device))
-            obs_pair_masks.append(torch.from_numpy(mask_np).to(device))
+            if local_unmasked_pts:
+                u_cloud = np.concatenate(local_unmasked_pts, axis=0).astype(np.float32, copy=False)
+                n_u_obs = len(u_cloud)
+                obs_cloud_parts.append(u_cloud)
+                obs_tgt_idx_parts.append(
+                    np.repeat(np.arange(offset, offset + n_h, dtype=np.int64), n_u_obs)
+                )
+                obs_pt_idx_parts.append(
+                    np.tile(
+                        np.arange(obs_cloud_cursor, obs_cloud_cursor + n_u_obs, dtype=np.int64),
+                        n_h,
+                    )
+                )
+                obs_cloud_cursor += n_u_obs
+
+            if local_masked_pts:
+                m_cloud = np.concatenate(local_masked_pts, axis=0).astype(np.float32, copy=False)
+                m_mask = np.concatenate(local_masked_excl, axis=1)
+                t_rel, o_col = np.nonzero(m_mask)
+                if len(t_rel) > 0:
+                    obs_cloud_parts.append(m_cloud)
+                    obs_tgt_idx_parts.append((t_rel + offset).astype(np.int64, copy=False))
+                    obs_pt_idx_parts.append((o_col + obs_cloud_cursor).astype(np.int64, copy=False))
+                    obs_cloud_cursor += len(m_cloud)
 
         # Fixed (or cross-batch) peptide-bond anchors: N is local node 0, C is local node 1
         if (
@@ -436,12 +535,12 @@ def build_guidance_fn(
             and (int(system.loc_types[res_idx - 1]) & _CTER_FLAG) == 0
             and (int(system.loc_types[res_idx]) & _NTER_FLAG) == 0
         ):
-            ca_prev = system.heavy_coordinates[res_idx - 1, _CA_SLOT]
-            c_prev = system.heavy_coordinates[res_idx - 1, _C_SLOT]
+            ca_prev = ca_all[res_idx - 1]
+            c_prev = heavy_all[res_idx - 1, _C_SLOT]
             if (
                 np.isfinite(ca_prev).all()
                 and np.isfinite(c_prev).all()
-                and float(np.linalg.norm(ca_center - ca_prev)) <= 5.0
+                and float(np.sum((ca_center - ca_prev) ** 2)) <= 25.0
             ):
                 tether_node_idxs.append(offset)  # N atom
                 tether_anchor_pts.append((c_prev - ca_center).astype(np.float32))
@@ -454,12 +553,12 @@ def build_guidance_fn(
             and (int(system.loc_types[res_idx]) & _CTER_FLAG) == 0
             and (int(system.loc_types[res_idx + 1]) & _NTER_FLAG) == 0
         ):
-            ca_next = system.heavy_coordinates[res_idx + 1, _CA_SLOT]
-            n_next = system.heavy_coordinates[res_idx + 1, _N_SLOT]
+            ca_next = ca_all[res_idx + 1]
+            n_next = heavy_all[res_idx + 1, _N_SLOT]
             if (
                 np.isfinite(ca_next).all()
                 and np.isfinite(n_next).all()
-                and float(np.linalg.norm(ca_next - ca_center)) <= 5.0
+                and float(np.sum((ca_next - ca_center) ** 2)) <= 25.0
             ):
                 tether_node_idxs.append(offset + 1)  # C atom
                 tether_anchor_pts.append((n_next - ca_center).astype(np.float32))
@@ -473,7 +572,7 @@ def build_guidance_fn(
         ):
             ace_rec = system.hetatm_records[caps.ace_c_idx[res_idx]]
             ace_c = np.array([ace_rec.x, ace_rec.y, ace_rec.z], dtype=np.float32)
-            if np.isfinite(ace_c).all() and float(np.linalg.norm(ace_c - ca_center)) <= 5.0:
+            if np.isfinite(ace_c).all() and float(np.sum((ace_c - ca_center) ** 2)) <= 25.0:
                 tether_node_idxs.append(offset)  # N atom
                 tether_anchor_pts.append((ace_c - ca_center).astype(np.float32))
 
@@ -485,29 +584,38 @@ def build_guidance_fn(
         ):
             nme_rec = system.hetatm_records[caps.nme_n_idx[res_idx]]
             nme_n = np.array([nme_rec.x, nme_rec.y, nme_rec.z], dtype=np.float32)
-            if np.isfinite(nme_n).all() and float(np.linalg.norm(nme_n - ca_center)) <= 5.0:
+            if np.isfinite(nme_n).all() and float(np.sum((nme_n - ca_center) ** 2)) <= 25.0:
                 tether_node_idxs.append(offset + 1)  # C atom
                 tether_anchor_pts.append((nme_n - ca_center).astype(np.float32))
 
         offset += n_h + n_u
 
-    # Build coupled intra-batch pairs (within 13 A CA) for mutual repulsion + peptide tether
-    coupled_pairs: list[tuple[int, int, Tensor, int, int, Tensor, Tensor | None]] = []
-    coupled_peptides: list[tuple[int, Tensor, int, Tensor]] = []
-    if len(batch_res_indices) >= 2 and ca_tree is not None:
+    single_node_stride = offset
+
+    # Build vectorized coupled intra-batch pairs (within 13 A CA) for mutual repulsion + peptide tether
+    cp_n1_parts: list[NDArray[np.int64]] = []
+    cp_n2_parts: list[NDArray[np.int64]] = []
+    cp_dca_parts: list[NDArray[np.float32]] = []
+    cpep_c_idxs: list[int] = []
+    cpep_n_idxs: list[int] = []
+    cpep_dca_list: list[NDArray[np.float32]] = []
+
+    if len(single_res_indices) >= 2 and nbrs_13_by_pos:
         seen_pairs: set[tuple[int, int]] = set()
-        for r1, ca1 in zip(batch_res_indices, ca_np_list, strict=True):
-            if not np.isfinite(ca1).all():
+        for pos, r1 in enumerate(single_res_indices):
+            nbrs13 = nbrs_13_by_pos.get(pos)
+            if not nbrs13:
                 continue
-            for nb in ca_tree.query_ball_point(ca1, r=13.0):
+            ca1 = single_cas[pos]
+            for nb in nbrs13:
                 r2 = int(valid_ca_indices[nb]) if valid_ca_indices is not None else int(nb)
                 if r2 <= r1 or r2 not in batch_res_set:
                     continue
                 if (r1, r2) in seen_pairs:
                     continue
                 seen_pairs.add((r1, r2))
-                lo1, hi1, ca1_t = res_spans[r1]
-                lo2, hi2, ca2_t = res_spans[r2]
+                lo1, hi1, ca1_np = res_spans_np[r1]
+                lo2, hi2, ca2_np = res_spans_np[r2]
                 is_linked = (
                     r2 == r1 + 1
                     and system.chain_ids[r1] == system.chain_ids[r2]
@@ -518,72 +626,152 @@ def build_guidance_fn(
                 is_disulfide = (r1, r2) in ss_set
                 n1 = hi1 - lo1
                 n2 = hi2 - lo2
-                coupled_mask_t: Tensor | None = None
-                if (is_linked or is_disulfide) and n1 > 0 and n2 > 0:
-                    cmask = np.ones((n1, n2), dtype=np.float32)
-                    if is_linked:
-                        # Local target layout: 0=N, 1=C, 2=O, 3+=sidechain (PRO CD is local idx 5)
-                        if n1 > 1 and n2 > 0:
-                            cmask[1, 0] = 0.0  # C[r1] - N[r2] (1-2)
-                        if n1 > 2 and n2 > 0:
-                            cmask[2, 0] = 0.0  # O[r1] - N[r2] (1-3)
-                        if next_is_pro and n1 > 1 and n2 > 5:
-                            cmask[1, 5] = 0.0  # C[r1] - CD[PRO r2] (1-3)
-                    if is_disulfide and n1 > _SG_LOC and n2 > _SG_LOC:
-                        cmask[_SG_LOC, _SG_LOC] = 0.0  # SG[r1] - SG[r2]
-                    coupled_mask_t = torch.from_numpy(cmask).to(device)
-                coupled_pairs.append((lo1, hi1, ca1_t, lo2, hi2, ca2_t, coupled_mask_t))
+                if n1 > 0 and n2 > 0:
+                    if not is_linked and not is_disulfide:
+                        cp_n1_parts.append(np.repeat(np.arange(lo1, hi1, dtype=np.int64), n2))
+                        cp_n2_parts.append(np.tile(np.arange(lo2, hi2, dtype=np.int64), n1))
+                        dca12 = (ca1_np - ca2_np).astype(np.float32)
+                        cp_dca_parts.append(np.broadcast_to(dca12, (n1 * n2, 3)).copy())
+                    else:
+                        cmask = np.ones((n1, n2), dtype=bool)
+                        if is_linked:
+                            if n1 > 1 and n2 > 0:
+                                cmask[1, 0] = False  # C[r1] - N[r2] (1-2)
+                            if n1 > 2 and n2 > 0:
+                                cmask[2, 0] = False  # O[r1] - N[r2] (1-3)
+                            if next_is_pro and n1 > 1 and n2 > 5:
+                                cmask[1, 5] = False  # C[r1] - CD[PRO r2] (1-3)
+                        if is_disulfide and n1 > _SG_LOC and n2 > _SG_LOC:
+                            cmask[_SG_LOC, _SG_LOC] = False  # SG[r1] - SG[r2]
+                        i_rel, j_rel = np.nonzero(cmask)
+                        if len(i_rel) > 0:
+                            cp_n1_parts.append((lo1 + i_rel).astype(np.int64, copy=False))
+                            cp_n2_parts.append((lo2 + j_rel).astype(np.int64, copy=False))
+                            dca12 = (ca1_np - ca2_np).astype(np.float32)
+                            cp_dca_parts.append(np.broadcast_to(dca12, (len(i_rel), 3)).copy())
                 if is_linked:
-                    ca2 = system.heavy_coordinates[r2, _CA_SLOT]
-                    if np.isfinite(ca2).all() and float(np.linalg.norm(ca2 - ca1)) <= 5.0:
-                        # C[r1] is local node lo1 + 1; N[r2] is local node lo2 + 0
-                        coupled_peptides.append((lo1 + 1, ca1_t, lo2, ca2_t))
+                    ca2 = ca_all[r2]
+                    if np.isfinite(ca2).all() and float(np.sum((ca2 - ca1) ** 2)) <= 25.0:
+                        cpep_c_idxs.append(lo1 + 1)
+                        cpep_n_idxs.append(lo2)
+                        cpep_dca_list.append((ca2 - ca1).astype(np.float32))
 
-    if not obs_clouds and not tether_node_idxs and not coupled_pairs:
+    if not obs_tgt_idx_parts and not tether_node_idxs and not cp_n1_parts and not cpep_c_idxs:
         return None
 
+    non_blocking = device.type == "cuda"
+    copy_offsets = (
+        torch.arange(eff_copies, dtype=torch.int64, device=device) * single_node_stride
+        if eff_copies > 1
+        else None
+    )
+
+    def _tile_node_idx(t: Tensor) -> Tensor:
+        if copy_offsets is None:
+            return t
+        return (t.unsqueeze(0) + copy_offsets.unsqueeze(1)).reshape(-1)
+
+    obs_tgt_t = (
+        _tile_node_idx(
+            torch.from_numpy(np.concatenate(obs_tgt_idx_parts, axis=0)).to(
+                device, non_blocking=non_blocking
+            )
+        )
+        if obs_tgt_idx_parts
+        else None
+    )
+    obs_pt_idx_t = (
+        torch.from_numpy(np.concatenate(obs_pt_idx_parts, axis=0))
+        .to(device, non_blocking=non_blocking)
+        .repeat(eff_copies)
+        if obs_pt_idx_parts
+        else None
+    )
+    obs_cloud_t = (
+        torch.from_numpy(np.concatenate(obs_cloud_parts, axis=0)).to(
+            device, non_blocking=non_blocking
+        )
+        if obs_cloud_parts
+        else None
+    )
+    cp_n1_t = (
+        _tile_node_idx(
+            torch.from_numpy(np.concatenate(cp_n1_parts, axis=0)).to(
+                device, non_blocking=non_blocking
+            )
+        )
+        if cp_n1_parts
+        else None
+    )
+    cp_n2_t = (
+        _tile_node_idx(
+            torch.from_numpy(np.concatenate(cp_n2_parts, axis=0)).to(
+                device, non_blocking=non_blocking
+            )
+        )
+        if cp_n2_parts
+        else None
+    )
+    cp_dca_t = (
+        torch.from_numpy(np.concatenate(cp_dca_parts, axis=0))
+        .to(device, non_blocking=non_blocking)
+        .repeat(eff_copies, 1)
+        if cp_dca_parts
+        else None
+    )
     tether_idx_t = (
-        torch.tensor(tether_node_idxs, dtype=torch.int64, device=device)
+        _tile_node_idx(torch.tensor(tether_node_idxs, dtype=torch.int64, device=device))
         if tether_node_idxs
         else None
     )
     tether_pts_t = (
-        torch.from_numpy(np.stack(tether_anchor_pts, axis=0)).to(device)
+        torch.from_numpy(np.stack(tether_anchor_pts, axis=0))
+        .to(device, non_blocking=non_blocking)
+        .repeat(eff_copies, 1)
         if tether_anchor_pts
+        else None
+    )
+    cpep_c_t = (
+        _tile_node_idx(torch.tensor(cpep_c_idxs, dtype=torch.int64, device=device))
+        if cpep_c_idxs
+        else None
+    )
+    cpep_n_t = (
+        _tile_node_idx(torch.tensor(cpep_n_idxs, dtype=torch.int64, device=device))
+        if cpep_n_idxs
+        else None
+    )
+    cpep_dca_t = (
+        torch.from_numpy(np.stack(cpep_dca_list, axis=0))
+        .to(device, non_blocking=non_blocking)
+        .repeat(eff_copies, 1)
+        if cpep_dca_list
         else None
     )
 
     def _guidance(x0_hat: Tensor, xw_next: Tensor, step: int, mask: Tensor) -> Tensor:
-        if step > start_step or step <= 1:
+        if step > start_step or step < min_step:
             return xw_next
 
         step_scale = strength * (step / float(start_step))
         delta = torch.zeros_like(xw_next)
 
         # 1. Repulsion from fixed neighboring heavy atoms, fixed CAs & HETATM obstacles
-        for lo, hi, cloud, pmask in zip(
-            obs_target_starts, obs_target_ends, obs_clouds, obs_pair_masks, strict=True
-        ):
-            pts = x0_hat[lo:hi]
-            diff = pts[:, None, :] - cloud[None, :, :]
-            dist = torch.sqrt(torch.sum(diff * diff, dim=-1) + 1e-8)
-            overlap = (obstacle_cutoff - dist).clamp(min=0.0) * pmask
-            direction = diff / dist.unsqueeze(-1)
-            delta[lo:hi] += step_scale * torch.sum(overlap.unsqueeze(-1) * direction, dim=1)
-
-        # 2. Coupled mutual repulsion between simultaneously resampled neighbors
-        for lo1, hi1, ca1_t, lo2, hi2, ca2_t, coupled_mask_t in coupled_pairs:
-            p1 = x0_hat[lo1:hi1] + ca1_t
-            p2 = x0_hat[lo2:hi2] + ca2_t
-            diff = p1[:, None, :] - p2[None, :, :]  # (n1, n2, 3)
+        if obs_tgt_t is not None and obs_cloud_t is not None and obs_pt_idx_t is not None:
+            diff = x0_hat[obs_tgt_t] - obs_cloud_t[obs_pt_idx_t]
             dist = torch.sqrt(torch.sum(diff * diff, dim=-1) + 1e-8)
             overlap = (obstacle_cutoff - dist).clamp(min=0.0)
-            if coupled_mask_t is not None:
-                overlap = overlap * coupled_mask_t
-            direction = diff / dist.unsqueeze(-1)
-            force = (0.5 * step_scale) * overlap.unsqueeze(-1) * direction
-            delta[lo1:hi1] += torch.sum(force, dim=1)
-            delta[lo2:hi2] -= torch.sum(force, dim=0)
+            force = (step_scale * overlap / dist).unsqueeze(-1) * diff
+            delta.index_add_(0, obs_tgt_t, force)
+
+        # 2. Coupled mutual repulsion between simultaneously resampled neighbors
+        if cp_n1_t is not None and cp_n2_t is not None and cp_dca_t is not None:
+            diff = x0_hat[cp_n1_t] - x0_hat[cp_n2_t] + cp_dca_t
+            dist = torch.sqrt(torch.sum(diff * diff, dim=-1) + 1e-8)
+            overlap = (obstacle_cutoff - dist).clamp(min=0.0)
+            force = ((0.5 * step_scale) * overlap / dist).unsqueeze(-1) * diff
+            delta.index_add_(0, cp_n1_t, force)
+            delta.index_add_(0, cp_n2_t, -force)
 
         # 3. Fixed peptide-bond tethers
         if tether_idx_t is not None and tether_pts_t is not None:
@@ -591,27 +779,26 @@ def build_guidance_fn(
             diff = tether_pts_t - pts
             dist = torch.sqrt(torch.sum(diff * diff, dim=-1, keepdim=True) + 1e-8)
             err = dist - 1.33
-            active = (err.abs() > 0.12).to(pts.dtype)
+            active = (err.abs() > fixed_pep_tol).to(pts.dtype)
             pull = active * err * (diff / dist)
-            delta.index_add_(0, tether_idx_t, (0.5 * step_scale) * pull)
+            delta.index_add_(0, tether_idx_t, (0.5 * step_scale * pep_boost) * pull)
 
         # 4. Coupled peptide-bond tethers between adjacent resampled residues
-        for c_node, ca1_t, n_node, ca2_t in coupled_peptides:
-            p_c = x0_hat[c_node] + ca1_t
-            p_n = x0_hat[n_node] + ca2_t
-            diff = p_n - p_c
-            dist = torch.sqrt(torch.sum(diff * diff) + 1e-8)
+        if cpep_c_t is not None and cpep_n_t is not None and cpep_dca_t is not None:
+            diff = x0_hat[cpep_n_t] - x0_hat[cpep_c_t] + cpep_dca_t
+            dist = torch.sqrt(torch.sum(diff * diff, dim=-1, keepdim=True) + 1e-8)
             err = dist - 1.33
-            active = (err.abs() > 0.10).to(delta.dtype)
-            u = diff / dist
-            nudge = (0.5 * step_scale * active * err) * u
-            delta[c_node] += nudge
-            delta[n_node] -= nudge
+            active = (err.abs() > coupled_pep_tol).to(delta.dtype)
+            nudge = ((0.5 * step_scale * pep_boost) * active * err / dist) * diff
+            delta.index_add_(0, cpep_c_t, nudge)
+            delta.index_add_(0, cpep_n_t, -nudge)
 
         norms = torch.sqrt(torch.sum(delta * delta, dim=-1, keepdim=True) + 1e-12)
         clamp_ratio = (max_step_norm / norms).clamp(max=1.0)
         return xw_next + (delta * clamp_ratio) * mask
 
+    _guidance._start_step = start_step  # type: ignore[attr-defined]
+    _guidance._min_step = min_step  # type: ignore[attr-defined]
     return _guidance
 
 
@@ -764,6 +951,18 @@ def run_refinement(
     ring_descriptors = initialize_ring_descriptors(system, ring_residue_idxs)
     ring_reverse_index = build_ring_reverse_index(num_residues, ring_descriptors, ring_neighbor_list)
 
+    # Cached incremental geometry structures (updated only for dirty_indexes each iteration)
+    peptide_linked = _compute_peptide_linked_mask(system)
+    residue_aabbs = compute_residue_aabbs(system)
+    res_max_r = _per_residue_max_ca_radius(system) if check_clashes else None
+    has_any_cys = bool(np.any(system.residue_types == _CYS_TYPE))
+    excl_heavy_cap, _ = _build_cap_hetatm_exclusions(system, terminal_caps=caps)
+    orig_het_map = (
+        _hetatm_orig_indices(system, len(hetatm_tree[1]))
+        if hetatm_tree is not None
+        else np.empty(0, dtype=np.intp)
+    )
+
     fix_mask = np.zeros(num_residues, dtype=bool)
     iterations = 0
     converged = True
@@ -775,7 +974,7 @@ def run_refinement(
     if keep_intermediate and output_path is not None and write_intermediate is not None:
         write_intermediate(system, _iter_suffix(0))
 
-    disulfides = detect_disulfide_bonds(system)
+    disulfides = detect_disulfide_bonds(system) if has_any_cys else []
     ss_set = set(disulfides)
     prev_ss_set = set(ss_set)
     penetrations: list[tuple[int, int]] = []
@@ -831,6 +1030,8 @@ def run_refinement(
                 ring_neighbor_list,
                 disulfide_bonds=disulfides,
                 return_all=True,
+                residue_aabbs=residue_aabbs,
+                peptide_linked=peptide_linked,
             )
             incorrect_chiral_centers, num_chiral_bad = find_incorrect_chiral_centers(system)
             if check_clashes:
@@ -852,36 +1053,41 @@ def run_refinement(
                 ]
             bond_errors = find_bond_length_errors(system)
         else:
-            disulfides = detect_disulfide_bonds(system)
-            ss_set = set(disulfides)
-            if ss_set != prev_ss_set:
-                changed_ss = sorted({r for pair in (ss_set ^ prev_ss_set) for r in pair})
-                dirty_indexes = sorted(set(dirty_indexes) | set(changed_ss))
-                if hydrogens_active:
-                    ss_residues = {r for pair in ss_set for r in pair}
-                    for cys_idx in changed_ss:
-                        if int(system.residue_types[cys_idx]) != _CYS_TYPE:
-                            continue
-                        if not np.isfinite(system.hydrogen_coordinates[cys_idx]).any():
-                            continue
-                        has_hg = bool(
-                            np.isfinite(system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT]).all()
-                        )
-                        should_have_hg = cys_idx not in ss_residues
-                        if system.protonation_states is not None:
-                            tag = str(system.protonation_states[cys_idx] or "").strip().upper()
-                            if tag in ("CYX", "CYM"):
-                                should_have_hg = False
-                        if has_hg and not should_have_hg:
-                            system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = np.nan
-                        elif (not has_hg) and should_have_hg:
-                            ca_c = system.heavy_coordinates[cys_idx, _CA_SLOT]
-                            cb_c = system.heavy_coordinates[cys_idx, _CB_SLOT]
-                            sg_c = system.heavy_coordinates[cys_idx, _SG_SLOT]
-                            system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = (
-                                sg_c + _D_SH * calculate_u12(ca_c, cb_c)
+            if has_any_cys and any(int(system.residue_types[d]) == _CYS_TYPE for d in dirty_indexes):
+                disulfides = detect_disulfide_bonds(system)
+                ss_set = set(disulfides)
+                if ss_set != prev_ss_set:
+                    changed_ss = sorted({r for pair in (ss_set ^ prev_ss_set) for r in pair})
+                    dirty_indexes = sorted(set(dirty_indexes) | set(changed_ss))
+                    if hydrogens_active:
+                        ss_residues = {r for pair in ss_set for r in pair}
+                        for cys_idx in changed_ss:
+                            if int(system.residue_types[cys_idx]) != _CYS_TYPE:
+                                continue
+                            if not np.isfinite(system.hydrogen_coordinates[cys_idx]).any():
+                                continue
+                            has_hg = bool(
+                                np.isfinite(system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT]).all()
                             )
-                prev_ss_set = set(ss_set)
+                            should_have_hg = cys_idx not in ss_residues
+                            if system.protonation_states is not None:
+                                tag = str(system.protonation_states[cys_idx] or "").strip().upper()
+                                if tag in ("CYX", "CYM"):
+                                    should_have_hg = False
+                            if has_hg and not should_have_hg:
+                                system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = np.nan
+                            elif (not has_hg) and should_have_hg:
+                                ca_c = system.heavy_coordinates[cys_idx, _CA_SLOT]
+                                cb_c = system.heavy_coordinates[cys_idx, _CB_SLOT]
+                                sg_c = system.heavy_coordinates[cys_idx, _SG_SLOT]
+                                system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = (
+                                    sg_c + _D_SH * calculate_u12(ca_c, cb_c)
+                                )
+                    prev_ss_set = set(ss_set)
+
+            update_residue_aabbs(system, residue_aabbs[0], residue_aabbs[1], dirty_indexes)
+            if res_max_r is not None:
+                update_residue_max_ca_radius(system, res_max_r, dirty_indexes)
 
             penetrations = update_penetrations(
                 system,
@@ -892,6 +1098,8 @@ def run_refinement(
                 reverse_index=ring_reverse_index,
                 disulfide_bonds=disulfides,
                 return_all=True,
+                residue_aabbs=residue_aabbs,
+                peptide_linked=peptide_linked,
             )
             dirty_chiral_set = set(masked_bad_indexes)
             kept_chiral = [
@@ -917,6 +1125,8 @@ def run_refinement(
                     disulfide_pairs=ss_set,
                     excluded_hetatm_pairs=unfixable_het_pairs,
                     terminal_caps=caps,
+                    res_max_r=res_max_r,
+                    residue_aabbs=residue_aabbs,
                 )
                 clashes = [c for c in raw_clashes if c not in unfixable_ca_ca]
 
@@ -1164,11 +1374,42 @@ def run_refinement(
 
         logger.info(f"Regenerating {len(masked_bad_indexes)} residues")
 
+        # Parallel multi-candidate (Best-of-K) batched refinement with greedy per-residue
+        # freezing and single-residue coordinate-descent recombination across K pre-sampled poses.
+        m_bad = len(masked_bad_indexes)
+        num_candidates = 1
+        max_masked_stagnant = max(
+            (stagnant_counts.get(idx, 0) for idx in masked_bad_indexes), default=0
+        )
+        if (
+            m_bad > 0
+            and not unmasked_bad_indexes
+            and (
+                (device.type != "cpu" and iterations >= 1 and m_bad <= 128)
+                or (device.type == "cpu" and max_masked_stagnant >= 12 and m_bad <= 16)
+            )
+        ):
+            target_batch = 160 if device.type != "cpu" else 16
+            k_cand = min(8, max(2, target_batch // m_bad))
+            if max_edges is not None:
+                # Keep all K copies inside a single edge-budget batch
+                max_k = max(1, max_edges // max(1, m_bad * 500))
+                k_cand = min(k_cand, max_k)
+            elif batch_size > 0:
+                max_k = max(1, batch_size // max(1, m_bad))
+                k_cand = min(k_cand, max_k)
+            if k_cand >= 2:
+                num_candidates = k_cand
+
+        dataset_indexes = (
+            masked_bad_indexes * num_candidates if num_candidates > 1 else masked_bad_indexes
+        )
+
         try:
             new_dataset = ProteinDataset(
                 system,
                 fix_cutoff,
-                indexes=masked_bad_indexes,
+                indexes=dataset_indexes,
                 noise=True,
                 tree=ca_tree,
                 generator=generator,
@@ -1181,12 +1422,38 @@ def run_refinement(
         guidance_factory = None
         if config.guided and config.guidance_strength > 0.0:
             guidance_start_step = max(1, fix_model.num_timesteps // 2)
+            # Gentle adaptive peptide tightening only after stagnation_threshold iterations
+            # (leaving iterations 0..19 completely unchanged).
+            if iterations >= stagnation_threshold:
+                over = iterations - stagnation_threshold
+                eff_strength = config.guidance_strength * min(2.0, 1.2 + 0.15 * over)
+                eff_min_step = 2
+                eff_fixed_pep_tol = 0.06
+                eff_coupled_pep_tol = 0.06
+                eff_pep_boost = 1.4
+                eff_max_step = 0.40
+            else:
+                eff_strength = config.guidance_strength
+                eff_min_step = 2
+                eff_fixed_pep_tol = 0.12
+                eff_coupled_pep_tol = 0.10
+                eff_pep_boost = 1.0
+                eff_max_step = 0.35
 
             def _make_guidance(
                 batch_res: Sequence[int],
                 batch_item: GraphDataloaderItem,
                 _rset: set[int] = resampled_set,
                 _start_step: int = guidance_start_step,
+                _strength: float = eff_strength,
+                _min_step: int = eff_min_step,
+                _f_tol: float = eff_fixed_pep_tol,
+                _c_tol: float = eff_coupled_pep_tol,
+                _p_boost: float = eff_pep_boost,
+                _max_step: float = eff_max_step,
+                _ss: set[tuple[int, int]] = ss_set,
+                _ncopies: int = num_candidates,
+                _exp_len: int = m_bad * num_candidates,
             ) -> GuidanceFn | None:
                 return build_guidance_fn(
                     system,
@@ -1196,9 +1463,18 @@ def run_refinement(
                     ca_tree=ca_tree,
                     hetatm_tree=hetatm_tree,
                     device=device,
-                    strength=config.guidance_strength,
+                    strength=_strength,
                     start_step=_start_step,
+                    max_step_norm=_max_step,
                     terminal_caps=caps,
+                    disulfide_pairs=_ss,
+                    excl_heavy_cap=excl_heavy_cap,
+                    orig_het_map=orig_het_map,
+                    min_step=_min_step,
+                    fixed_pep_tol=_f_tol,
+                    coupled_pep_tol=_c_tol,
+                    pep_boost=_p_boost,
+                    num_copies=_ncopies if len(batch_res) == _exp_len else 1,
                 )
 
             guidance_factory = _make_guidance
@@ -1208,8 +1484,301 @@ def run_refinement(
             model=fix_model,
             guidance_factory=guidance_factory,
         )
-        new_coordinates += system.heavy_coordinates[masked_bad_indexes, 1:2, :]
-        system.heavy_coordinates[masked_bad_indexes] = new_coordinates
+
+        if num_candidates == 1:
+            new_coordinates += system.heavy_coordinates[masked_bad_indexes, 1:2, :]
+            system.heavy_coordinates[masked_bad_indexes] = new_coordinates
+        else:
+            # Phase 1: Lockstep greedy freezing across K candidates.
+            # Any residue in active_res that achieves 0 local artifacts (including via followers)
+            # is immediately frozen so subsequent candidates only test still-conflicting residues.
+            ca_offsets = system.heavy_coordinates[masked_bad_indexes, 1:2, :]
+            cand_coords = (
+                new_coordinates.reshape(num_candidates, m_bad, 15, 3) + ca_offsets[None, :, :, :]
+            )
+            local_pos_map = {r: pos for pos, r in enumerate(masked_bad_indexes)}
+            ss_res_set = {r for pair in ss_set for r in pair}
+            cys_indices = (
+                np.flatnonzero(system.residue_types == _CYS_TYPE)
+                if (
+                    has_any_cys
+                    and hydrogens_active
+                    and any(int(system.residue_types[r]) == _CYS_TYPE for r in masked_bad_indexes)
+                )
+                else None
+            )
+            base_cys_hg = (
+                system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
+                if cys_indices is not None and len(cys_indices) > 0
+                else None
+            )
+            dirty_cys_partners: set[int] = set()
+
+            def _sync_cys_hg_for_partners(
+                partner_idxs: Sequence[int], ss_res: set[int]
+            ) -> None:
+                for cys_idx in partner_idxs:
+                    if int(system.residue_types[cys_idx]) != _CYS_TYPE:
+                        continue
+                    if not np.isfinite(system.hydrogen_coordinates[cys_idx]).any():
+                        continue
+                    has_hg = bool(
+                        np.isfinite(system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT]).all()
+                    )
+                    should_have_hg = cys_idx not in ss_res
+                    if system.protonation_states is not None:
+                        tag = str(system.protonation_states[cys_idx] or "").strip().upper()
+                        if tag in ("CYX", "CYM"):
+                            should_have_hg = False
+                    if has_hg and not should_have_hg:
+                        system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = np.nan
+                    elif (not has_hg) and should_have_hg:
+                        ca_c = system.heavy_coordinates[cys_idx, _CA_SLOT]
+                        cb_c = system.heavy_coordinates[cys_idx, _CB_SLOT]
+                        sg_c = system.heavy_coordinates[cys_idx, _SG_SLOT]
+                        system.hydrogen_coordinates[cys_idx, _CYS_HG_SLOT] = (
+                            sg_c + _D_SH * calculate_u12(ca_c, cb_c)
+                        )
+
+            def _eval_subset_scores(
+                eval_res: list[int],
+                *,
+                _ss_bonds: list[tuple[int, int]] = disulfides,
+                _ss_set: set[tuple[int, int]] = ss_set,
+                _ss_res_set: set[int] = ss_res_set,
+                _unattached_caps: set[int] = unattached_caps,
+                _dirty_cys_partners: set[int] = dirty_cys_partners,
+            ) -> dict[int, int]:
+                eval_set = set(eval_res)
+                if has_any_cys and any(int(system.residue_types[r]) == _CYS_TYPE for r in eval_res):
+                    eval_disulfides = detect_disulfide_bonds(system)
+                    eval_ss_set = set(eval_disulfides)
+                    eval_ss_res_set = {r for pair in eval_ss_set for r in pair}
+                else:
+                    eval_disulfides = _ss_bonds
+                    eval_ss_set = _ss_set
+                    eval_ss_res_set = _ss_res_set
+
+                place_oxt_atoms(system, residue_indexes=eval_res, terminal_caps=caps)
+                if hydrogens_active:
+                    upd_h = update_hydrogen_coordinates(
+                        system,
+                        residue_indexes=eval_res,
+                        disulfide_residues=eval_ss_res_set,
+                        place_oxt=False,
+                        terminal_caps=caps,
+                    )
+                    extra_ss: set[int] = set()
+                    if eval_ss_set != _ss_set:
+                        changed_ss = {r for pair in (eval_ss_set ^ _ss_set) for r in pair}
+                        partner_ss = sorted(changed_ss - eval_set)
+                        if partner_ss:
+                            _sync_cys_hg_for_partners(partner_ss, eval_ss_res_set)
+                            extra_ss.update(partner_ss)
+                    eval_dirty = sorted(eval_set | set(upd_h) | extra_ss | _dirty_cys_partners)
+                    _dirty_cys_partners.clear()
+                    _dirty_cys_partners.update(extra_ss)
+                else:
+                    eval_dirty = sorted(eval_set)
+
+                # Attribute any unmasked follower residue back to its preceding active residue
+                owner_map: dict[int, int] = {r: r for r in eval_res}
+                for r in eval_dirty:
+                    if r not in owner_map and (r - 1) in eval_set:
+                        owner_map[r] = r - 1
+
+                update_ring_descriptors(system, ring_descriptors, residue_indexes=eval_res)
+                update_residue_aabbs(system, residue_aabbs[0], residue_aabbs[1], eval_dirty)
+                if res_max_r is not None:
+                    update_residue_max_ca_radius(system, res_max_r, eval_dirty)
+
+                scores: dict[int, int] = dict.fromkeys(eval_res, 0)
+
+                for r, _ in find_bond_length_errors(system, residue_indexes=eval_res):
+                    if r in scores:
+                        scores[r] += 3
+                ch_errs, _ = find_incorrect_chiral_centers(system, residue_indexes=eval_res)
+                for r, _ in ch_errs:
+                    if r in scores:
+                        scores[r] += 3
+
+                if check_peptide:
+                    for p_i, n_i, _ in _find_refinement_peptide_errors(
+                        system, residue_indexes=eval_dirty
+                    ):
+                        if (p_i, n_i) in unfixable_peptide_bonds:
+                            continue
+                        o0 = owner_map.get(p_i)
+                        o1 = owner_map.get(n_i)
+                        if o0 is not None:
+                            scores[o0] += 3
+                        if o1 is not None and o1 != o0:
+                            scores[o1] += 3
+
+                if check_clashes:
+                    cand_clashes = find_clashes(
+                        system,
+                        None,
+                        check_hetatm=check_hetatm,
+                        residue_indexes=eval_dirty,
+                        hetatm_tree=hetatm_tree,
+                        ca_tree=ca_tree,
+                        disulfide_pairs=eval_ss_set,
+                        excluded_hetatm_pairs=unfixable_het_pairs,
+                        terminal_caps=caps,
+                        res_max_r=res_max_r,
+                        residue_aabbs=residue_aabbs,
+                    )
+                    for i0, i1 in cand_clashes:
+                        if (i0, i1) in unfixable_ca_ca:
+                            continue
+                        o0 = owner_map.get(i0)
+                        o1 = owner_map.get(i1) if i1 >= 0 else None
+                        if o0 is not None:
+                            scores[o0] += 1
+                        if o1 is not None and o1 != o0:
+                            scores[o1] += 1
+
+                cand_pens = update_penetrations(
+                    system,
+                    ring_descriptors,
+                    ring_neighbor_list,
+                    [],
+                    eval_dirty,
+                    reverse_index=ring_reverse_index,
+                    disulfide_bonds=eval_disulfides,
+                    return_all=True,
+                    residue_aabbs=residue_aabbs,
+                    peptide_linked=peptide_linked,
+                )
+                for p0, p1 in cand_pens:
+                    r0 = ring_descriptors[p0].residue_index
+                    o0 = owner_map.get(r0)
+                    o1 = owner_map.get(p1) if p1 >= 0 else None
+                    if o0 is not None:
+                        scores[o0] += 3
+                    if o1 is not None and o1 != o0:
+                        scores[o1] += 3
+
+                if _unattached_caps:
+                    for r in eval_res:
+                        if r in _unattached_caps:
+                            if r in caps.ace_c_idx and system.hetatm_records:
+                                rec = system.hetatm_records[caps.ace_c_idx[r]]
+                                n_pt = system.heavy_coordinates[r, _N_SLOT]
+                                if not np.isfinite(n_pt).all() or float(
+                                    np.linalg.norm(
+                                        n_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
+                                    )
+                                ) > 1.8:
+                                    scores[r] += 2
+                            if r in caps.nme_n_idx and system.hetatm_records:
+                                rec = system.hetatm_records[caps.nme_n_idx[r]]
+                                c_pt = system.heavy_coordinates[r, _C_SLOT]
+                                if not np.isfinite(c_pt).all() or float(
+                                    np.linalg.norm(
+                                        c_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
+                                    )
+                                ) > 1.8:
+                                    scores[r] += 2
+
+                return scores
+
+            active_res = list(masked_bad_indexes)
+            best_total_active = 10**9
+            best_active_coords: NDArray[np.float32] | None = None
+            best_active_snapshot_res: list[int] = []
+            best_active_cys_hg: NDArray[np.float32] | None = None
+
+            for k in range(num_candidates):
+                if not active_res:
+                    break
+                if cys_indices is not None and base_cys_hg is not None:
+                    system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = base_cys_hg
+                eval_local = [local_pos_map[r] for r in active_res]
+                system.heavy_coordinates[active_res] = cand_coords[k, eval_local]
+                scores = _eval_subset_scores(active_res)
+
+                still_bad = [r for r in active_res if scores[r] > 0]
+                if len(still_bad) < len(active_res):
+                    # Progress made: newly clean residues are now frozen in system!
+                    active_res = still_bad
+                    best_total_active = sum(scores[r] for r in active_res)
+                    best_active_snapshot_res = list(active_res)
+                    best_active_coords = (
+                        system.heavy_coordinates[active_res].copy() if active_res else None
+                    )
+                    if cys_indices is not None and len(cys_indices) > 0:
+                        base_cys_hg = system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
+                        best_active_cys_hg = base_cys_hg.copy()
+                else:
+                    tot_sc = sum(scores.values())
+                    if tot_sc < best_total_active:
+                        best_total_active = tot_sc
+                        best_active_snapshot_res = list(active_res)
+                        best_active_coords = system.heavy_coordinates[active_res].copy()
+                        if cys_indices is not None and len(cys_indices) > 0:
+                            best_active_cys_hg = (
+                                system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
+                            )
+
+            # Restore best snapshot for any remaining active residues before coordinate descent
+            if active_res and best_active_coords is not None and best_active_snapshot_res == active_res:
+                if cys_indices is not None and best_active_cys_hg is not None:
+                    system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = best_active_cys_hg
+                system.heavy_coordinates[active_res] = best_active_coords
+                _eval_subset_scores(active_res)
+
+            # Phase 2: Single-residue coordinate-descent recombination across the K pre-sampled
+            # poses for any small remaining conflicting cluster (searches K^|cluster| combinations
+            # with zero extra model calls).
+            if active_res and len(active_res) <= 24:
+                for _sweep in range(2):
+                    if not active_res:
+                        break
+                    improved_any = False
+                    for r in list(active_res):
+                        lpos = local_pos_map[r]
+                        cur_pose = system.heavy_coordinates[r].copy()
+                        cur_cys_hg = (
+                            system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
+                            if cys_indices is not None and len(cys_indices) > 0
+                            else None
+                        )
+                        cur_sc = _eval_subset_scores([r])[r]
+                        if cur_sc == 0:
+                            active_res.remove(r)
+                            continue
+                        best_r_sc = cur_sc
+                        best_r_pose = cur_pose
+                        best_r_cys_hg = (
+                            system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
+                            if cys_indices is not None and len(cys_indices) > 0
+                            else None
+                        )
+                        for k in range(num_candidates):
+                            if cys_indices is not None and cur_cys_hg is not None:
+                                system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = cur_cys_hg
+                            system.heavy_coordinates[r] = cand_coords[k, lpos]
+                            sc_k = _eval_subset_scores([r])[r]
+                            if sc_k < best_r_sc:
+                                best_r_sc = sc_k
+                                best_r_pose = cand_coords[k, lpos]
+                                if cys_indices is not None and len(cys_indices) > 0:
+                                    best_r_cys_hg = (
+                                        system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
+                                    )
+                                improved_any = True
+                                if best_r_sc == 0:
+                                    break
+                        if cys_indices is not None and best_r_cys_hg is not None:
+                            system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = best_r_cys_hg
+                        system.heavy_coordinates[r] = best_r_pose
+                        _eval_subset_scores([r])
+                        if best_r_sc == 0:
+                            active_res.remove(r)
+                    if not improved_any:
+                        break
 
         # Always keep C-terminal OXT up to date even when hydrogens are inactive
         place_oxt_atoms(system, residue_indexes=masked_bad_indexes, terminal_caps=caps)

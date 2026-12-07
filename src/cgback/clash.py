@@ -21,6 +21,7 @@ from cgback.topology import (
     INTRA_BONDED_YY,
     LOC_TYPE_ENCODER,
     RESIDUE_TYPE_DECODER,
+    RESIDUE_TYPE_ENCODER,
     TerminalCaps,
     detect_disulfide_bonds,
     detect_terminal_caps,
@@ -55,6 +56,7 @@ _O_SLOT = BACKBONE_ATOM_TYPE_ENCODER["O"]
 _PRO_CD_SLOT = HEAVY_ATOM_TYPE_ENCODER["PRO"]["CD"]
 _AMIDE_H_SLOT = 3
 _SG_SLOT = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
+_CYS_TYPE = RESIDUE_TYPE_ENCODER["CYS"]
 _CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
 _NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
 
@@ -567,7 +569,7 @@ def _find_clashes_atom_kdtree(
     atom_is_h = np.zeros(n_h + n_y, dtype=bool)
     atom_is_h[n_h:] = True
 
-    tree = cKDTree(all_pts)
+    tree = cKDTree(all_pts, compact_nodes=False, balanced_tree=False)
     pairs = tree.query_pairs(r=_MAX_CUTOFF + 1e-6, output_type="ndarray")
     if len(pairs) == 0:
         return []
@@ -608,54 +610,128 @@ def _find_clashes_atom_kdtree(
     chain_ids = system.chain_ids
     loc_types = system.loc_types
 
-    clashes: set[tuple[int, int]] = set()
-    for ri_v, rj_v, si_v, sj_v, hi_v, hj_v in zip(
-        ra.tolist(), rb.tolist(), sa.tolist(), sb.tolist(), ha.tolist(), hb.tolist(), strict=True
-    ):
-        pair = (ri_v, rj_v)
-        if pair in clashes:
-            continue
-        if ri_v == rj_v:
-            rt = int(res_types[ri_v])
-            if not hi_v and not hj_v:
-                if INTRA_BONDED_HH[rt, si_v, sj_v]:
-                    continue
-            elif not hi_v and hj_v:
-                if INTRA_BONDED_HY[rt, si_v, sj_v]:
-                    continue
-            elif hi_v and not hj_v:
-                if INTRA_BONDED_HY[rt, sj_v, si_v]:
-                    continue
-            else:
-                if INTRA_BONDED_YY[rt, si_v, sj_v]:
-                    continue
+    # Vectorized 1-2/1-3 intra-residue & cross-peptide exclusion filtering
+    same = ra == rb
+    excluded = np.zeros(len(ra), dtype=bool)
+    if np.any(same):
+        s_idx = np.flatnonzero(same)
+        rt_s = res_types[ra[s_idx]]
+        sa_s = sa[s_idx]
+        sb_s = sb[s_idx]
+        ha_s = ha[s_idx]
+        hb_s = hb[s_idx]
+        ex_s = np.zeros(len(s_idx), dtype=bool)
+        hh = (~ha_s) & (~hb_s)
+        if np.any(hh):
+            ex_s[hh] = INTRA_BONDED_HH[rt_s[hh], sa_s[hh], sb_s[hh]]
+        hy = (~ha_s) & hb_s
+        if np.any(hy):
+            ex_s[hy] = INTRA_BONDED_HY[rt_s[hy], sa_s[hy], sb_s[hy]]
+        yh = ha_s & (~hb_s)
+        if np.any(yh):
+            ex_s[yh] = INTRA_BONDED_HY[rt_s[yh], sb_s[yh], sa_s[yh]]
+        yy = ha_s & hb_s
+        if np.any(yy):
+            ex_s[yy] = INTRA_BONDED_YY[rt_s[yy], sa_s[yy], sb_s[yy]]
+        excluded[s_idx] = ex_s
+
+    adj = (
+        (~same)
+        & (rb == ra + 1)
+        & (chain_ids[ra] == chain_ids[rb])
+        & ((loc_types[ra] & _CTER_FLAG) == 0)
+        & ((loc_types[rb] & _NTER_FLAG) == 0)
+    )
+    if np.any(adj):
+        a_idx = np.flatnonzero(adj)
+        rt_n = res_types[rb[a_idx]]
+        sa_a = sa[a_idx]
+        sb_a = sb[a_idx]
+        ha_a = ha[a_idx]
+        hb_a = hb[a_idx]
+        ex_a = np.zeros(len(a_idx), dtype=bool)
+        hh = (~ha_a) & (~hb_a)
+        if np.any(hh):
+            ex_a[hh] = CROSS_PEPTIDE_HH[rt_n[hh], sa_a[hh], sb_a[hh]]
+        hy = (~ha_a) & hb_a
+        if np.any(hy):
+            ex_a[hy] = CROSS_PEPTIDE_HY[rt_n[hy], sa_a[hy], sb_a[hy]]
+        excluded[a_idx] = ex_a
+
+    keep = ~excluded
+    if not np.any(keep):
+        return []
+
+    ra_k = ra[keep]
+    rb_k = rb[keep]
+    if disulfide_pairs:
+        sa_k = sa[keep]
+        sb_k = sb[keep]
+        ha_k = ha[keep]
+        hb_k = hb[keep]
+        clashes: set[tuple[int, int]] = set()
+        for ri_v, rj_v, si_v, sj_v, hi_v, hj_v in zip(
+            ra_k.tolist(), rb_k.tolist(), sa_k.tolist(), sb_k.tolist(), ha_k.tolist(), hb_k.tolist(), strict=True
+        ):
+            pair = (ri_v, rj_v)
+            if pair in clashes:
+                continue
+            if (
+                not hi_v
+                and not hj_v
+                and si_v == _SG_SLOT
+                and sj_v == _SG_SLOT
+                and pair in disulfide_pairs
+            ):
+                continue
             clashes.add(pair)
-            continue
+        return sorted(clashes)
 
-        if (
-            rj_v == ri_v + 1
-            and chain_ids[ri_v] == chain_ids[rj_v]
-            and (int(loc_types[ri_v]) & _CTER_FLAG) == 0
-            and (int(loc_types[rj_v]) & _NTER_FLAG) == 0
-        ):
-            rt_next = int(res_types[rj_v])
-            if not hi_v and not hj_v and CROSS_PEPTIDE_HH[rt_next, si_v, sj_v]:
-                continue
-            if not hi_v and hj_v and CROSS_PEPTIDE_HY[rt_next, si_v, sj_v]:
-                continue
+    return sorted(set(zip(ra_k.tolist(), rb_k.tolist(), strict=True)))
 
-        if (
-            not hi_v
-            and not hj_v
-            and si_v == _SG_SLOT
-            and sj_v == _SG_SLOT
-            and pair in disulfide_pairs
-        ):
-            continue
 
-        clashes.add(pair)
+def _pairwise_sqdist_3d(a: NDArray[np.float32], b: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Compute (P, A, B) squared Euclidean distances without allocating (P, A, B, 3) temporaries."""
+    dx = a[:, :, None, 0] - b[:, None, :, 0]
+    d2 = dx * dx
+    dy = a[:, :, None, 1] - b[:, None, :, 1]
+    d2 += dy * dy
+    dz = a[:, :, None, 2] - b[:, None, :, 2]
+    d2 += dz * dz
+    return d2
 
-    return sorted(clashes)
+
+def _find_intra_clashes_batch(
+    system: System,
+    residue_indexes: Sequence[int] | NDArray[np.intp],
+) -> list[tuple[int, int]]:
+    """Vectorized intra-residue clash check matching scalar ``find_intra_clash``."""
+    idxs = np.asarray(residue_indexes, dtype=np.intp)
+    if len(idxs) == 0:
+        return []
+    rt = system.residue_types[idxs]
+    r = system.heavy_coordinates[idxs]
+    dr = _pairwise_sqdist_3d(r, r)
+    dr[INTRA_BONDED_HH[rt]] = np.nan
+    bad = np.any(dr <= _HH_SQ, axis=(1, 2))
+
+    rem = ~bad
+    if np.any(rem):
+        sub = np.flatnonzero(rem)
+        h_sub = system.hydrogen_coordinates[idxs[sub]]
+        drh = _pairwise_sqdist_3d(r[sub], h_sub)
+        drh[INTRA_BONDED_HY[rt[sub]]] = np.nan
+        bad[sub] = np.any(drh <= _HY_SQ, axis=(1, 2))
+
+    rem = ~bad
+    if np.any(rem):
+        sub = np.flatnonzero(rem)
+        h_sub = system.hydrogen_coordinates[idxs[sub]]
+        dh = _pairwise_sqdist_3d(h_sub, h_sub)
+        dh[INTRA_BONDED_YY[rt[sub]]] = np.nan
+        bad[sub] = np.any(dh <= _YY_SQ, axis=(1, 2))
+
+    return [(int(x), int(x)) for x in idxs[bad].tolist()]
 
 
 def _find_clashes_batch(
@@ -680,31 +756,35 @@ def _find_clashes_batch(
 
     ri = system.heavy_coordinates[i]
     rj = system.heavy_coordinates[j]
-    hi = system.hydrogen_coordinates[i]
-    hj = system.hydrogen_coordinates[j]
 
-    dr = np.sum((ri[:, :, None, :] - rj[:, None, :, :]) ** 2, axis=-1)
+    dr = _pairwise_sqdist_3d(ri, rj)
     if np.any(linked):
         linked_idx = np.flatnonzero(linked)
         dr[linked_idx] = np.where(
             CROSS_PEPTIDE_HH[residue_types_j[linked_idx]], np.nan, dr[linked_idx]
         )
     if disulfide_pairs:
-        for k, (ia, ib) in enumerate(zip(i.tolist(), j.tolist(), strict=True)):
-            if (ia, ib) in disulfide_pairs:
+        cys_pair_idx = np.flatnonzero(
+            (system.residue_types[i] == _CYS_TYPE) & (residue_types_j == _CYS_TYPE)
+        )
+        for k in cys_pair_idx.tolist():
+            if (int(i[k]), int(j[k])) in disulfide_pairs:
                 dr[k, _SG_SLOT, _SG_SLOT] = np.nan
     has_clash = np.any(dr <= _HH_SQ, axis=(1, 2))
 
     remaining = ~has_clash
     if np.any(remaining):
         idx = np.flatnonzero(remaining)
-        dh = np.sum((hi[idx, :, None, :] - hj[idx, None, :, :]) ** 2, axis=-1)
+        hi = system.hydrogen_coordinates[i[idx]]
+        hj = system.hydrogen_coordinates[j[idx]]
+        dh = _pairwise_sqdist_3d(hi, hj)
         has_clash[idx] = np.any(dh <= _YY_SQ, axis=(1, 2))
 
     remaining = ~has_clash
     if np.any(remaining):
         idx = np.flatnonzero(remaining)
-        drh = np.sum((ri[idx, :, None, :] - hj[idx, None, :, :]) ** 2, axis=-1)
+        hj_rem = system.hydrogen_coordinates[j[idx]]
+        drh = _pairwise_sqdist_3d(ri[idx], hj_rem)
         sub_linked = linked[idx]
         if np.any(sub_linked):
             sl = np.flatnonzero(sub_linked)
@@ -716,22 +796,49 @@ def _find_clashes_batch(
     remaining = ~has_clash
     if np.any(remaining):
         idx = np.flatnonzero(remaining)
-        dhr = np.sum((hi[idx, :, None, :] - rj[idx, None, :, :]) ** 2, axis=-1)
+        hi_rem = system.hydrogen_coordinates[i[idx]]
+        dhr = _pairwise_sqdist_3d(hi_rem, rj[idx])
         has_clash[idx] = np.any(dhr <= _HY_SQ, axis=(1, 2))
 
     return [(int(a), int(b)) for a, b in zip(i[has_clash].tolist(), j[has_clash].tolist(), strict=True)]
 
 
-def _per_residue_max_ca_radius(system: System) -> NDArray[np.float64]:
-    ca_all = system.heavy_coordinates[:, _CA_SLOT].astype(np.float64)
+def _per_residue_max_ca_radius(system: System) -> NDArray[np.float32]:
+    ca_all = system.heavy_coordinates[:, _CA_SLOT]
     ca_exp = ca_all[:, None, :]
-    h_diff = system.heavy_coordinates.astype(np.float64) - ca_exp
+    h_diff = system.heavy_coordinates - ca_exp
     h_d2 = np.sum(h_diff * h_diff, axis=-1)
     h_d2 = np.where(np.isfinite(h_d2), h_d2, 0.0)
-    y_diff = system.hydrogen_coordinates.astype(np.float64) - ca_exp
+    y_diff = system.hydrogen_coordinates - ca_exp
     y_d2 = np.sum(y_diff * y_diff, axis=-1)
     y_d2 = np.where(np.isfinite(y_d2), y_d2, 0.0)
-    return np.sqrt(np.maximum(np.max(h_d2, axis=1), np.max(y_d2, axis=1)))
+    return np.sqrt(np.maximum(np.max(h_d2, axis=1), np.max(y_d2, axis=1))).astype(
+        np.float32, copy=False
+    )
+
+
+def update_residue_max_ca_radius(
+    system: System,
+    res_max_r: NDArray[np.float32],
+    residue_indexes: Sequence[int] | NDArray,
+) -> None:
+    """Incrementally refresh per-residue max CA-to-atom radii for ``residue_indexes`` in place."""
+    n = len(system)
+    if n == 0:
+        return
+    idxs = np.asarray(
+        [int(i) for i in residue_indexes if 0 <= int(i) < n], dtype=np.intp
+    )
+    if len(idxs) == 0:
+        return
+    ca_exp = system.heavy_coordinates[idxs, _CA_SLOT : _CA_SLOT + 1, :]
+    h_diff = system.heavy_coordinates[idxs] - ca_exp
+    h_d2 = np.sum(h_diff * h_diff, axis=-1)
+    h_d2 = np.where(np.isfinite(h_d2), h_d2, 0.0)
+    y_diff = system.hydrogen_coordinates[idxs] - ca_exp
+    y_d2 = np.sum(y_diff * y_diff, axis=-1)
+    y_d2 = np.where(np.isfinite(y_d2), y_d2, 0.0)
+    res_max_r[idxs] = np.sqrt(np.maximum(np.max(h_d2, axis=1), np.max(y_d2, axis=1)))
 
 
 def find_clashes(
@@ -746,6 +853,8 @@ def find_clashes(
     check_intra: bool = True,
     excluded_hetatm_pairs: AbstractSet[tuple[int, int]] | None = None,
     terminal_caps: TerminalCaps | None = None,
+    res_max_r: NDArray[np.float32] | None = None,
+    residue_aabbs: tuple[NDArray[np.float32], NDArray[np.float32]] | None = None,
 ) -> list[tuple[int, int]]:
     num_residues = len(system)
     if num_residues == 0:
@@ -773,8 +882,7 @@ def find_clashes(
         else:
             clashes.extend(p for p in atom_clashes if p[0] != p[1])
     elif dirty_list is None and neighbor_list is not None:
-        # Caller provided explicit neighbor_list: still use atom-level cKDTree when full scan
-        # matches 20A coverage, or vectorized batch over exact neighbor_list
+        # Caller provided explicit neighbor_list: vectorized batch over exact neighbor_list
         if len(neighbor_list) > 0:
             for start in range(0, len(neighbor_list), _CLASH_BATCH_SIZE):
                 pairs = neighbor_list[start : start + _CLASH_BATCH_SIZE]
@@ -787,88 +895,157 @@ def find_clashes(
         clashes.sort()
     else:
         assert dirty_list is not None
-        # Incremental O(deg * |dirty|) check using ca_tree (no full neighbor_list scan!)
-        pairs_set: set[tuple[int, int]] = set()
-        if ca_tree is not None:
-            ca_all = system.heavy_coordinates[:, _CA_SLOT]
-            valid_dirty = [idx for idx in dirty_list if np.isfinite(ca_all[idx]).all()]
-            if valid_dirty:
-                res_max_r = _per_residue_max_ca_radius(system)
-                dirty_max_r = float(np.max(res_max_r[valid_dirty]))
-                global_max_r = float(np.max(res_max_r))
-                query_r = max(20.0, dirty_max_r + global_max_r + _MAX_CUTOFF + 1e-5)
-                nbr_lists = ca_tree.query_ball_point(ca_all[valid_dirty], r=query_r)
-                for d_idx, nbrs in zip(valid_dirty, nbr_lists, strict=True):
-                    for n_idx in nbrs:
-                        ni = int(n_idx)
-                        if ni == d_idx:
-                            continue
-                        a, b = (d_idx, ni) if d_idx < ni else (ni, d_idx)
-                        pairs_set.add((a, b))
-        elif neighbor_list is not None and len(neighbor_list) > 0:
-            dirty_mask = np.zeros(num_residues, dtype=bool)
-            dirty_mask[dirty_list] = True
-            pair_mask = dirty_mask[neighbor_list[:, 0]] | dirty_mask[neighbor_list[:, 1]]
-            sub_pairs = neighbor_list[pair_mask]
-            for a, b in sub_pairs.tolist():
-                pairs_set.add((a, b) if a < b else (b, a))
+        # Ultra-fast exact AABB overlap culling when per-residue AABBs are provided
+        if (
+            residue_aabbs is not None
+            and neighbor_list is None
+            and len(dirty_list) * num_residues <= 2_000_000
+        ):
+            res_min, res_max = residue_aabbs
+            d_arr = np.asarray(dirty_list, dtype=np.int32)
+            pad = np.float32(_MAX_CUTOFF + 1e-3)
+            d_lo = res_min[d_arr] - pad
+            d_hi = res_max[d_arr] + pad
+            ov = (
+                (d_lo[:, None, 0] <= res_max[None, :, 0])
+                & (d_hi[:, None, 0] >= res_min[None, :, 0])
+                & (d_lo[:, None, 1] <= res_max[None, :, 1])
+                & (d_hi[:, None, 1] >= res_min[None, :, 1])
+                & (d_lo[:, None, 2] <= res_max[None, :, 2])
+                & (d_hi[:, None, 2] >= res_min[None, :, 2])
+            )
+            di_pos, j_idx = np.nonzero(ov)
+            if len(di_pos) > 0:
+                i_idx = d_arr[di_pos]
+                dirty_mask_arr = np.zeros(num_residues, dtype=bool)
+                dirty_mask_arr[d_arr] = True
+                keep_pair = (i_idx != j_idx) & ((~dirty_mask_arr[j_idx]) | (i_idx < j_idx))
+                if np.any(keep_pair):
+                    ia = i_idx[keep_pair]
+                    jb = j_idx[keep_pair]
+                    p0 = np.minimum(ia, jb).astype(np.int32, copy=False)
+                    p1 = np.maximum(ia, jb).astype(np.int32, copy=False)
+                    pairs_arr = np.stack((p0, p1), axis=1)
+                    for start in range(0, len(pairs_arr), _CLASH_BATCH_SIZE):
+                        clashes.extend(
+                            _find_clashes_batch(
+                                system, pairs_arr[start : start + _CLASH_BATCH_SIZE], ss_set
+                            )
+                        )
+
+            if check_intra:
+                clashes.extend(_find_intra_clashes_batch(system, dirty_list))
         else:
-            # Build local CA tree on the fly, and include any CA=NaN residues that still carry finite atoms
+            # Incremental O(deg * |dirty|) check using ca_tree + per-pair bounding-sphere culling
+            pairs_set: set[tuple[int, int]] = set()
+            nan_ca_pairs_set: set[tuple[int, int]] = set()
             ca_all = system.heavy_coordinates[:, _CA_SLOT]
-            valid_mask: NDArray[np.bool_] = np.asarray(np.isfinite(ca_all).all(axis=1), dtype=bool)
-            valid_indices = np.flatnonzero(valid_mask)
-            if len(valid_indices) >= 2:
-                local_tree = cKDTree(ca_all[valid_mask])
-                valid_dirty = [idx for idx in dirty_list if valid_mask[idx]]
+            radii: NDArray[np.float32] | None = None
+
+            if ca_tree is not None:
+                valid_dirty = [idx for idx in dirty_list if np.isfinite(ca_all[idx]).all()]
                 if valid_dirty:
-                    res_max_r = _per_residue_max_ca_radius(system)
-                    dirty_max_r = float(np.max(res_max_r[valid_dirty]))
-                    global_max_r = float(np.max(res_max_r[valid_indices]))
-                    query_r = max(20.0, dirty_max_r + global_max_r + _MAX_CUTOFF + 1e-5)
-                    nbr_lists = local_tree.query_ball_point(ca_all[valid_dirty], r=query_r)
+                    radii = res_max_r if res_max_r is not None else _per_residue_max_ca_radius(system)
+                    dirty_max_r = float(np.max(radii[valid_dirty]))
+                    global_max_r = float(np.max(radii))
+                    query_r = dirty_max_r + global_max_r + _MAX_CUTOFF + 1e-3
+                    nbr_lists = ca_tree.query_ball_point(ca_all[valid_dirty], r=query_r)
                     for d_idx, nbrs in zip(valid_dirty, nbr_lists, strict=True):
-                        for raw_n in nbrs:
-                            ni = int(valid_indices[raw_n])
+                        for n_idx in nbrs:
+                            ni = int(n_idx)
                             if ni == d_idx:
                                 continue
                             a, b = (d_idx, ni) if d_idx < ni else (ni, d_idx)
                             pairs_set.add((a, b))
-
-            heavy = system.heavy_coordinates
-            hydro = system.hydrogen_coordinates
-            has_finite_atoms: NDArray[np.bool_] = np.asarray(
-                np.isfinite(heavy).all(axis=-1).any(axis=-1)
-                | np.isfinite(hydro).all(axis=-1).any(axis=-1),
-                dtype=bool,
-            )
-            nan_ca_finite = [k for k in np.flatnonzero(~valid_mask).tolist() if has_finite_atoms[k]]
-            if nan_ca_finite:
-                all_finite_residues = np.flatnonzero(has_finite_atoms).tolist()
-                for d_idx in dirty_list:
-                    if not valid_mask[d_idx]:
-                        if has_finite_atoms[d_idx]:
-                            for k in all_finite_residues:
-                                if k != d_idx:
-                                    a, b = (d_idx, k) if d_idx < k else (k, d_idx)
-                                    pairs_set.add((a, b))
-                    else:
-                        for k in nan_ca_finite:
-                            if k != d_idx:
-                                a, b = (d_idx, k) if d_idx < k else (k, d_idx)
+            elif neighbor_list is not None and len(neighbor_list) > 0:
+                dirty_mask = np.zeros(num_residues, dtype=bool)
+                dirty_mask[dirty_list] = True
+                pair_mask = dirty_mask[neighbor_list[:, 0]] | dirty_mask[neighbor_list[:, 1]]
+                sub_pairs = neighbor_list[pair_mask]
+                for a, b in sub_pairs.tolist():
+                    pairs_set.add((a, b) if a < b else (b, a))
+            else:
+                # Build local CA tree on the fly, and include any CA=NaN residues that still carry finite atoms
+                valid_mask: NDArray[np.bool_] = np.asarray(np.isfinite(ca_all).all(axis=1), dtype=bool)
+                valid_indices = np.flatnonzero(valid_mask)
+                if len(valid_indices) >= 2:
+                    local_tree = cKDTree(ca_all[valid_mask])
+                    valid_dirty = [idx for idx in dirty_list if valid_mask[idx]]
+                    if valid_dirty:
+                        radii = res_max_r if res_max_r is not None else _per_residue_max_ca_radius(system)
+                        dirty_max_r = float(np.max(radii[valid_dirty]))
+                        global_max_r = float(np.max(radii[valid_indices]))
+                        query_r = dirty_max_r + global_max_r + _MAX_CUTOFF + 1e-3
+                        nbr_lists = local_tree.query_ball_point(ca_all[valid_dirty], r=query_r)
+                        for d_idx, nbrs in zip(valid_dirty, nbr_lists, strict=True):
+                            for raw_n in nbrs:
+                                ni = int(valid_indices[raw_n])
+                                if ni == d_idx:
+                                    continue
+                                a, b = (d_idx, ni) if d_idx < ni else (ni, d_idx)
                                 pairs_set.add((a, b))
 
-        if pairs_set:
-            pairs_arr = np.asarray(sorted(pairs_set), dtype=np.int32)
-            for start in range(0, len(pairs_arr), _CLASH_BATCH_SIZE):
-                clashes.extend(
-                    _find_clashes_batch(system, pairs_arr[start : start + _CLASH_BATCH_SIZE], ss_set)
+                heavy = system.heavy_coordinates
+                hydro = system.hydrogen_coordinates
+                has_finite_atoms: NDArray[np.bool_] = np.asarray(
+                    np.isfinite(heavy).all(axis=-1).any(axis=-1)
+                    | np.isfinite(hydro).all(axis=-1).any(axis=-1),
+                    dtype=bool,
                 )
+                nan_ca_finite = [k for k in np.flatnonzero(~valid_mask).tolist() if has_finite_atoms[k]]
+                if nan_ca_finite:
+                    all_finite_residues = np.flatnonzero(has_finite_atoms).tolist()
+                    for d_idx in dirty_list:
+                        if not valid_mask[d_idx]:
+                            if has_finite_atoms[d_idx]:
+                                for k in all_finite_residues:
+                                    if k != d_idx:
+                                        a, b = (d_idx, k) if d_idx < k else (k, d_idx)
+                                        nan_ca_pairs_set.add((a, b))
+                        else:
+                            for k in nan_ca_finite:
+                                if k != d_idx:
+                                    a, b = (d_idx, k) if d_idx < k else (k, d_idx)
+                                    nan_ca_pairs_set.add((a, b))
 
-        if check_intra:
-            for d_idx in dirty_list:
-                ic = find_intra_clash(system, d_idx)
-                if ic is not None:
-                    clashes.append(ic)
+            if pairs_set:
+                pairs_arr = np.asarray(sorted(pairs_set), dtype=np.int32)
+                if residue_aabbs is not None:
+                    res_min, res_max = residue_aabbs
+                    p0 = pairs_arr[:, 0]
+                    p1 = pairs_arr[:, 1]
+                    pad = np.float32(_MAX_CUTOFF + 1e-3)
+                    ov_p = (
+                        (res_min[p0, 0] <= res_max[p1, 0] + pad)
+                        & (res_max[p0, 0] + pad >= res_min[p1, 0])
+                        & (res_min[p0, 1] <= res_max[p1, 1] + pad)
+                        & (res_max[p0, 1] + pad >= res_min[p1, 1])
+                        & (res_min[p0, 2] <= res_max[p1, 2] + pad)
+                        & (res_max[p0, 2] + pad >= res_min[p1, 2])
+                    )
+                    pairs_arr = pairs_arr[ov_p]
+                elif radii is not None:
+                    p0 = pairs_arr[:, 0]
+                    p1 = pairs_arr[:, 1]
+                    ca_diff = ca_all[p0] - ca_all[p1]
+                    ca_d2 = np.sum(ca_diff * ca_diff, axis=-1)
+                    max_d = radii[p0] + radii[p1] + np.float32(_MAX_CUTOFF + 1e-3)
+                    pairs_arr = pairs_arr[ca_d2 <= max_d * max_d]
+                if len(pairs_arr) > 0:
+                    for start in range(0, len(pairs_arr), _CLASH_BATCH_SIZE):
+                        clashes.extend(
+                            _find_clashes_batch(system, pairs_arr[start : start + _CLASH_BATCH_SIZE], ss_set)
+                        )
+
+            if nan_ca_pairs_set:
+                nan_pairs_arr = np.asarray(sorted(nan_ca_pairs_set), dtype=np.int32)
+                for start in range(0, len(nan_pairs_arr), _CLASH_BATCH_SIZE):
+                    clashes.extend(
+                        _find_clashes_batch(system, nan_pairs_arr[start : start + _CLASH_BATCH_SIZE], ss_set)
+                    )
+
+            if check_intra:
+                clashes.extend(_find_intra_clashes_batch(system, dirty_list))
 
     if check_hetatm:
         for res_idx in find_hetatm_clashes(
@@ -896,6 +1073,8 @@ def update_clashes(
     check_intra: bool = True,
     excluded_hetatm_pairs: AbstractSet[tuple[int, int]] | None = None,
     terminal_caps: TerminalCaps | None = None,
+    res_max_r: NDArray[np.float32] | None = None,
+    residue_aabbs: tuple[NDArray[np.float32], NDArray[np.float32]] | None = None,
 ) -> list[tuple[int, int]]:
     num_residues = len(system)
     dirty_set = {int(i) for i in dirty_indexes if 0 <= int(i) < num_residues}
@@ -918,5 +1097,7 @@ def update_clashes(
         check_intra=check_intra,
         excluded_hetatm_pairs=excluded_hetatm_pairs,
         terminal_caps=terminal_caps,
+        res_max_r=res_max_r,
+        residue_aabbs=residue_aabbs,
     )
     return sorted(set(kept + rechecked), key=lambda p: (p[1] < 0, p[0], p[1]))

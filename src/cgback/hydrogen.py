@@ -60,6 +60,29 @@ PEPTIDE_CN_MAX = 1.55
 PEPTIDE_CIS_OMEGA_DEG = 90.0
 
 
+def _build_bond_tables() -> tuple[
+    tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.bool_], NDArray[np.bool_], tuple[str, ...]],
+    ...,
+]:
+    tables = []
+    for r_type, res_name in enumerate(RESIDUE_TYPE_DECODER):
+        bonds = RESIDUE_HEAVY_HEAVY_BOND_INDEXES[res_name]
+        atom_names = HEAVY_ATOM_TYPE_DECODER[r_type]
+        elems = HEAVY_ATOM_ELEMENTS[r_type]
+        a1 = np.asarray([b[0] for b in bonds], dtype=np.intp)
+        a2 = np.asarray([b[1] for b in bonds], dtype=np.intp)
+        is_oxt = (a1 == _OXT_SLOT) | (a2 == _OXT_SLOT)
+        is_sulfur = np.asarray(
+            [elems[b[0]] == "S" or elems[b[1]] == "S" for b in bonds], dtype=bool
+        )
+        labels = tuple(f"{atom_names[b[0]]}-{atom_names[b[1]]}" for b in bonds)
+        tables.append((a1, a2, is_oxt, is_sulfur, labels))
+    return tuple(tables)
+
+
+_BOND_TABLES_BY_TYPE = _build_bond_tables()
+
+
 def _orthogonal_unit(u: NDArray) -> NDArray:
     axis = (
         np.array([1.0, 0.0, 0.0], dtype=u.dtype)
@@ -84,33 +107,51 @@ def _safe_normalize(vec: NDArray, fallback: NDArray | None = None) -> NDArray:
     return (vec / norm).astype(vec.dtype, copy=False)
 
 
+def _cross3(a: NDArray[np.float32], b: NDArray[np.float32]) -> NDArray[np.float32]:
+    out = np.empty_like(a)
+    out[:, 0] = a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1]
+    out[:, 1] = a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2]
+    out[:, 2] = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+    return out
+
+
 def _batch_orthogonal_unit(u: NDArray[np.float32]) -> NDArray[np.float32]:
-    axis = np.zeros_like(u)
+    # Choose (1,0,0) when |u_x| < 0.9 else (0,1,0) and compute u x axis directly
     use_x = np.abs(u[:, 0]) < 0.9
-    axis[use_x, 0] = 1.0
-    axis[~use_x, 1] = 1.0
-    perp = np.cross(u, axis)
-    norms = np.linalg.norm(perp, axis=-1, keepdims=True)
+    perp = np.empty_like(u)
+    perp[:, 0] = np.where(use_x, 0.0, -u[:, 2])
+    perp[:, 1] = np.where(use_x, u[:, 2], 0.0)
+    perp[:, 2] = np.where(use_x, -u[:, 1], u[:, 0])
+    norms = np.sqrt(perp[:, 0] * perp[:, 0] + perp[:, 1] * perp[:, 1] + perp[:, 2] * perp[:, 2])
+    ok = norms > _NORM_EPS
+    if ok.all():
+        return (perp / norms[:, None]).astype(u.dtype, copy=False)
     out = np.empty_like(u)
-    ok = norms[:, 0] > _NORM_EPS
-    out[ok] = perp[ok] / norms[ok]
+    out[ok] = perp[ok] / norms[ok, None]
     out[~ok] = np.array([0.0, 0.0, 1.0], dtype=u.dtype)
     return out
 
 
 def _batch_safe_normalize(
-    vec: NDArray[np.float32], fallback: NDArray[np.float32] | None = None
+    vec: NDArray[np.float32],
+    fallback: NDArray[np.float32] | None = None,
+    *,
+    fallback_ortho: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float32]:
-    finite: NDArray[np.bool_] = np.asarray(np.isfinite(vec).all(axis=-1), dtype=bool)
-    norms = np.linalg.norm(np.where(finite[:, None], vec, 0.0), axis=-1, keepdims=True)
+    norm_sq = vec[:, 0] * vec[:, 0] + vec[:, 1] * vec[:, 1] + vec[:, 2] * vec[:, 2]
+    ok = np.isfinite(norm_sq) & (norm_sq > (_NORM_EPS * _NORM_EPS))
+    if ok.all():
+        return (vec / np.sqrt(norm_sq)[:, None]).astype(vec.dtype, copy=False)
+    finite = np.isfinite(norm_sq)
     out = np.full_like(vec, np.nan)
-    ok = finite & (norms[:, 0] > _NORM_EPS)
+    if ok.any():
+        out[ok] = vec[ok] / np.sqrt(norm_sq[ok])[:, None]
     deg = finite & ~ok
-    if np.any(ok):
-        out[ok] = vec[ok] / norms[ok]
-    if np.any(deg):
+    if deg.any():
         if fallback is not None:
             out[deg] = fallback[deg]
+        elif fallback_ortho is not None:
+            out[deg] = _batch_orthogonal_unit(fallback_ortho[deg])
         else:
             out[deg] = np.array([1.0, 0.0, 0.0], dtype=vec.dtype)
     return out
@@ -131,16 +172,19 @@ def _batch_cx3h1(
     u42 = _batch_safe_normalize(r2 - r4)
     u43 = _batch_safe_normalize(r3 - r4)
     a1 = -(u41 + u42 + u43)
-    finite = np.isfinite(a1).all(axis=-1)
-    norms = np.linalg.norm(np.where(finite[:, None], a1, 0.0), axis=-1, keepdims=True)
+    norm_sq = a1[:, 0] * a1[:, 0] + a1[:, 1] * a1[:, 1] + a1[:, 2] * a1[:, 2]
+    ok = np.isfinite(norm_sq) & (norm_sq > (_NORM_EPS * _NORM_EPS))
+    if ok.all():
+        u1 = a1 / np.sqrt(norm_sq)[:, None]
+        return (r4 + d * u1).astype(np.float32, copy=False)
+    finite = np.isfinite(norm_sq)
     u1 = np.full_like(a1, np.nan)
-    ok = finite & (norms[:, 0] > _NORM_EPS)
+    if ok.any():
+        u1[ok] = a1[ok] / np.sqrt(norm_sq[ok])[:, None]
     deg = finite & ~ok
-    if np.any(ok):
-        u1[ok] = a1[ok] / norms[ok]
-    if np.any(deg):
-        plane_n = np.cross(u42[deg] - u41[deg], u43[deg] - u41[deg])
-        u1[deg] = _batch_safe_normalize(plane_n, fallback=_batch_orthogonal_unit(u41[deg]))
+    if deg.any():
+        plane_n = _cross3(u42[deg] - u41[deg], u43[deg] - u41[deg])
+        u1[deg] = _batch_safe_normalize(plane_n, fallback_ortho=u41[deg])
     return (r4 + d * u1).astype(np.float32, copy=False)
 
 
@@ -152,18 +196,28 @@ def _batch_cx2h2(
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     u12 = _batch_safe_normalize(r2 - r1)
     u13 = _batch_safe_normalize(r3 - r1)
-    finite = np.isfinite(u12).all(axis=-1) & np.isfinite(u13).all(axis=-1)
+    finite = np.isfinite(u12[:, 0]) & np.isfinite(u13[:, 0])
+    if finite.all():
+        u1 = _batch_safe_normalize(-(u12 + u13), fallback_ortho=u12)
+        u2 = _batch_safe_normalize(_cross3(u12, u13), fallback_ortho=u1)
+        d_c = np.float32(d * COS5475)
+        d_s = np.float32(d * SIN5475)
+        u1_s = d_c * u1
+        u2_s = d_s * u2
+        return (r1 + u1_s + u2_s).astype(np.float32, copy=False), (r1 + u1_s - u2_s).astype(
+            np.float32, copy=False
+        )
     h1 = np.full_like(r1, np.nan)
     h2 = np.full_like(r1, np.nan)
-    if not np.any(finite):
+    if not finite.any():
         return h1, h2
 
     u12_f = u12[finite]
     u13_f = u13[finite]
     r1_f = r1[finite]
 
-    u1 = _batch_safe_normalize(-(u12_f + u13_f), fallback=_batch_orthogonal_unit(u12_f))
-    u2 = _batch_safe_normalize(np.cross(u12_f, u13_f), fallback=_batch_orthogonal_unit(u1))
+    u1 = _batch_safe_normalize(-(u12_f + u13_f), fallback_ortho=u12_f)
+    u2 = _batch_safe_normalize(_cross3(u12_f, u13_f), fallback_ortho=u1)
 
     h1[finite] = r1_f + d * (COS5475 * u1 + SIN5475 * u2)
     h2[finite] = r1_f + d * (COS5475 * u1 - SIN5475 * u2)
@@ -178,13 +232,16 @@ def _batch_cx2h1(
 ) -> NDArray[np.float32]:
     u12 = _batch_safe_normalize(r2 - r1)
     u13 = _batch_safe_normalize(r3 - r1)
-    finite = np.isfinite(u12).all(axis=-1) & np.isfinite(u13).all(axis=-1)
+    finite = np.isfinite(u12[:, 0]) & np.isfinite(u13[:, 0])
+    if finite.all():
+        u1 = _batch_safe_normalize(-(u12 + u13), fallback_ortho=u12)
+        return (r1 + np.float32(d) * u1).astype(np.float32, copy=False)
     out = np.full_like(r1, np.nan)
-    if not np.any(finite):
+    if not finite.any():
         return out
     u12_f = u12[finite]
     u13_f = u13[finite]
-    u1 = _batch_safe_normalize(-(u12_f + u13_f), fallback=_batch_orthogonal_unit(u12_f))
+    u1 = _batch_safe_normalize(-(u12_f + u13_f), fallback_ortho=u12_f)
     out[finite] = r1[finite] + d * u1
     return out
 
@@ -1011,37 +1068,52 @@ def find_bond_length_errors(
     if num_residues == 0:
         return []
 
+    target_arr: NDArray[np.intp]
     if residue_indexes is None:
-        target = list(range(num_residues))
+        target_arr = np.arange(num_residues, dtype=np.intp)
     else:
-        target = sorted({int(i) for i in residue_indexes if 0 <= int(i) < num_residues})
-        if not target:
+        target_list = sorted({int(i) for i in residue_indexes if 0 <= int(i) < num_residues})
+        if not target_list:
             return []
+        target_arr = np.asarray(target_list, dtype=np.intp)
 
     errors: list[tuple[int, str]] = []
-    for idx in target:
-        r_type = int(system.residue_types[idx])
-        res_name = RESIDUE_TYPE_DECODER[r_type]
-        atom_names = HEAVY_ATOM_TYPE_DECODER[r_type]
-        elems = HEAVY_ATOM_ELEMENTS[r_type]
-        coords = system.heavy_coordinates[idx]
-        is_cter = (int(system.loc_types[idx]) & _CTER_FLAG) != 0
-        oxt_finite = bool(np.isfinite(coords[_OXT_SLOT]).all())
+    heavy = system.heavy_coordinates
+    res_types_t = system.residue_types[target_arr]
+    loc_types_t = system.loc_types[target_arr]
 
-        for a1, a2 in RESIDUE_HEAVY_HEAVY_BOND_INDEXES[res_name]:
-            if (a1 == _OXT_SLOT or a2 == _OXT_SLOT) and not (is_cter and oxt_finite):
-                continue
-            p1 = coords[a1]
-            p2 = coords[a2]
-            n1 = atom_names[a1]
-            n2 = atom_names[a2]
-            if not (np.isfinite(p1).all() and np.isfinite(p2).all()):
-                errors.append((idx, f"{n1}-{n2}:nan"))
-                continue
-            dist = float(np.linalg.norm(p2.astype(np.float64) - p1.astype(np.float64)))
-            hi_bound = max_sulfur_length if (elems[a1] == "S" or elems[a2] == "S") else max_length
-            if not np.isfinite(dist) or dist < min_length or dist > hi_bound:
-                errors.append((idx, f"{n1}-{n2}:{dist:.2f}"))
+    for r_type in np.unique(res_types_t).tolist():
+        mask_r = res_types_t == r_type
+        sub_idxs = target_arr[mask_r]
+        a1, a2, is_oxt, is_sulfur, labels = _BOND_TABLES_BY_TYPE[r_type]
+        coords = heavy[sub_idxs]
+        is_cter = (loc_types_t[mask_r] & _CTER_FLAG) != 0
+        oxt_finite = np.isfinite(coords[:, _OXT_SLOT]).all(axis=-1)
+        has_oxt = is_cter & oxt_finite
+
+        # Active bond mask (K, B): skip OXT bonds unless C-terminal with finite OXT
+        active = (~is_oxt[None, :]) | has_oxt[:, None]
+
+        p1 = coords[:, a1, :]
+        p2 = coords[:, a2, :]
+        both_fin = np.isfinite(p1).all(axis=-1) & np.isfinite(p2).all(axis=-1)
+
+        nan_bad = active & (~both_fin)
+        if np.any(nan_bad):
+            rows, cols = np.nonzero(nan_bad)
+            for k, b in zip(rows.tolist(), cols.tolist(), strict=True):
+                errors.append((int(sub_idxs[k]), f"{labels[b]}:nan"))
+
+        check_len = active & both_fin
+        if np.any(check_len):
+            diff = p2.astype(np.float64) - p1.astype(np.float64)
+            dist = np.sqrt(np.sum(diff * diff, axis=-1))
+            hi_bounds = np.where(is_sulfur, max_sulfur_length, max_length)[None, :]
+            len_bad = check_len & ((~np.isfinite(dist)) | (dist < min_length) | (dist > hi_bounds))
+            if np.any(len_bad):
+                rows, cols = np.nonzero(len_bad)
+                for k, b in zip(rows.tolist(), cols.tolist(), strict=True):
+                    errors.append((int(sub_idxs[k]), f"{labels[b]}:{float(dist[k, b]):.2f}"))
 
     errors.sort(key=lambda item: (item[0], item[1]))
     return errors
@@ -1061,15 +1133,19 @@ def find_unfixable_peptide_bonds(
         & ((system.loc_types[:-1] & _CTER_FLAG) == 0)
         & ((system.loc_types[1:] & _NTER_FLAG) == 0)
     )
-    unfixable: set[tuple[int, int]] = set()
-    for i in np.flatnonzero(linked).tolist():
-        ca0 = system.heavy_coordinates[i, _CA_SLOT]
-        ca1 = system.heavy_coordinates[i + 1, _CA_SLOT]
-        if np.isfinite(ca0).all() and np.isfinite(ca1).all():
-            dist = float(np.linalg.norm(ca1.astype(np.float64) - ca0.astype(np.float64)))
-            if dist > max_ca_ca:
-                unfixable.add((int(i), int(i + 1)))
-    return unfixable
+    idxs = np.flatnonzero(linked)
+    if len(idxs) == 0:
+        return set()
+    ca0 = system.heavy_coordinates[idxs, _CA_SLOT]
+    ca1 = system.heavy_coordinates[idxs + 1, _CA_SLOT]
+    fin = np.isfinite(ca0).all(axis=-1) & np.isfinite(ca1).all(axis=-1)
+    if not np.any(fin):
+        return set()
+    f_idxs = idxs[fin]
+    diff = ca1[fin].astype(np.float64) - ca0[fin].astype(np.float64)
+    dists = np.sqrt(np.sum(diff * diff, axis=-1))
+    bad = f_idxs[dists > max_ca_ca]
+    return {(int(i), int(i + 1)) for i in bad.tolist()}
 
 
 __all__ = [

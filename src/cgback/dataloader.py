@@ -2,13 +2,30 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 from torch import Tensor
 
-from cgback.dataset import GraphDatasetItem
+from cgback.dataset import (
+    _CA_ATOM_IDX,
+    _CONNECTIVITY_OFFSET,
+    _CTER_FLAG,
+    _NTER_FLAG,
+    _NUM_NODE_FEATURES,
+    _RESIDUE_H_TEMPLATE_NP,
+    _RESIDUE_NUM_TARGET_ATOMS,
+    _RESIDUE_OFFSET,
+    _RESIDUE_TARGET_SLOT_INDICES,
+    _RESIDUE_TYPE_TO_DATASET_IDX_ARR,
+    Connectivity,
+    GraphDatasetItem,
+    ProteinDataset,
+    _complete_graph_edges_np,
+)
 
 
 @dataclass
@@ -74,3 +91,167 @@ def collate_fn(batch: list[GraphDatasetItem]) -> GraphDataloaderItem:
     num_u = torch.tensor(num_u_list, dtype=torch.int32)
 
     return GraphDataloaderItem(hu, xw, e, num_h, num_u, mask)
+
+
+def collate_protein_batch(
+    dataset: ProteinDataset, item_indices: Sequence[int]
+) -> GraphDataloaderItem:
+    """Vectorized batch construction directly from a ProteinDataset.
+
+    Produces a GraphDataloaderItem bit-for-bit identical to
+    ``collate_fn([dataset[i] for i in item_indices])`` while eliminating
+    per-residue PyTorch tensor allocations and DataLoader Python overhead.
+    """
+    n_items = len(item_indices)
+    if n_items == 0:
+        return collate_fn([])
+
+    indexes = dataset.indexes
+    res_types = dataset.residue_types
+    chain_ids = dataset.chain_ids
+    loc_types = dataset.loc_types
+    ca_coords = dataset.ca_coords
+    neighbor_lists = dataset.neighbor_lists
+    init_coords = dataset.init_coords
+    use_noise = dataset.noise
+    gen = dataset.generator
+    heavy_coords = dataset.system.heavy_coordinates
+
+    res_idx_list: list[int] = []
+    r_type_list: list[int] = []
+    num_h_list: list[int] = []
+    num_u_list: list[int] = []
+    ctx_nbrs_flat: list[int] = []
+    ctx_owners_flat: list[int] = []
+
+    total_nodes = 0
+    total_h = 0
+    total_edges = 0
+
+    for item_idx in item_indices:
+        idx = int(indexes[item_idx])
+        r_type = int(res_types[idx])
+        n_h = _RESIDUE_NUM_TARGET_ATOMS[r_type]
+        nbrs = neighbor_lists[item_idx]
+        other = [jdx for jdx in nbrs if jdx != idx]
+        n_u = 1 + len(other)
+        n_nodes = n_h + n_u
+
+        res_idx_list.append(idx)
+        r_type_list.append(r_type)
+        num_h_list.append(n_h)
+        num_u_list.append(n_u)
+
+        ctx_nbrs_flat.append(idx)
+        ctx_nbrs_flat.extend(other)
+        ctx_owners_flat.extend([idx] * n_u)
+
+        total_nodes += n_nodes
+        total_h += n_h
+        total_edges += n_nodes * (n_nodes - 1)
+
+    hu_np = np.zeros((total_nodes, _NUM_NODE_FEATURES), dtype=np.float32)
+    xw_np = np.empty((total_nodes, 3), dtype=np.float32)
+    e_np = np.empty((2, total_edges), dtype=np.int64)
+    mask_np = np.zeros((total_nodes, 1), dtype=np.int64)
+
+    total_u = total_nodes - total_h
+    ctx_rows = np.empty(total_u, dtype=np.intp)
+
+    # Pre-draw bulk random noise when no CPU generator is provided (single os.urandom seed)
+    use_cpu_gen = gen is not None and gen.device.type == "cpu"
+    bulk_noise_np = None
+    if init_coords is None and use_noise and not use_cpu_gen and total_h > 0:
+        local_gen = torch.Generator(device="cpu")
+        local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+        bulk_noise_np = torch.randn((total_h, 3), dtype=torch.float32, generator=local_gen).numpy()
+
+    node_off = 0
+    edge_off = 0
+    ctx_off = 0
+    h_off = 0
+
+    for pos, (item_idx, idx, r_type, n_h, n_u) in enumerate(
+        zip(item_indices, res_idx_list, r_type_list, num_h_list, num_u_list, strict=True)
+    ):
+        del pos
+        n_nodes = n_h + n_u
+        n_edges = n_nodes * (n_nodes - 1)
+
+        if n_h > 0:
+            hu_np[node_off : node_off + n_h] = _RESIDUE_H_TEMPLATE_NP[r_type]
+            mask_np[node_off : node_off + n_h, 0] = 1
+            if init_coords is not None:
+                slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
+                xw_np[node_off : node_off + n_h] = init_coords[item_idx, slots, :]
+            elif use_noise:
+                if use_cpu_gen:
+                    assert gen is not None
+                    xw_np[node_off : node_off + n_h] = torch.randn(
+                        (n_h, 3), dtype=torch.float32, generator=gen
+                    ).numpy()
+                else:
+                    assert bulk_noise_np is not None
+                    xw_np[node_off : node_off + n_h] = bulk_noise_np[h_off : h_off + n_h]
+            else:
+                slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
+                xw_np[node_off : node_off + n_h] = heavy_coords[idx, slots, :] - ca_coords[idx]
+            h_off += n_h
+
+        ctx_rows[ctx_off : ctx_off + n_u] = np.arange(node_off + n_h, node_off + n_nodes, dtype=np.intp)
+        ctx_off += n_u
+
+        if n_edges > 0:
+            tpl = _complete_graph_edges_np(n_nodes)
+            np.add(tpl, node_off, out=e_np[:, edge_off : edge_off + n_edges])
+            edge_off += n_edges
+
+        node_off += n_nodes
+
+    if total_u > 0:
+        ctx_nbrs = np.asarray(ctx_nbrs_flat, dtype=np.intp)
+        ctx_owners = np.asarray(ctx_owners_flat, dtype=np.intp)
+
+        hu_np[ctx_rows, _CA_ATOM_IDX] = 1.0
+        hu_np[ctx_rows, _RESIDUE_OFFSET + _RESIDUE_TYPE_TO_DATASET_IDX_ARR[res_types[ctx_nbrs]]] = 1.0
+
+        is_central = ctx_nbrs == ctx_owners
+        same_chain = chain_ids[ctx_nbrs] == chain_ids[ctx_owners]
+        loc_o = loc_types[ctx_owners]
+        loc_n = loc_types[ctx_nbrs]
+        is_n_term = (
+            (ctx_owners == ctx_nbrs + 1)
+            & same_chain
+            & ((loc_n & _CTER_FLAG) == 0)
+            & ((loc_o & _NTER_FLAG) == 0)
+        )
+        is_c_term = (
+            (ctx_owners == ctx_nbrs - 1)
+            & same_chain
+            & ((loc_o & _CTER_FLAG) == 0)
+            & ((loc_n & _NTER_FLAG) == 0)
+        )
+        conn = np.where(
+            is_central,
+            Connectivity.CENTRAL.value,
+            np.where(
+                is_n_term,
+                Connectivity.N_TERMINAL.value,
+                np.where(
+                    is_c_term,
+                    Connectivity.C_TERMINAL.value,
+                    Connectivity.DISCONNECTED.value,
+                ),
+            ),
+        )
+        hu_np[ctx_rows, _CONNECTIVITY_OFFSET + conn] = 1.0
+        xw_np[ctx_rows] = ca_coords[ctx_nbrs] - ca_coords[ctx_owners]
+
+    return GraphDataloaderItem(
+        hu=torch.from_numpy(hu_np),
+        xw=torch.from_numpy(xw_np),
+        e=torch.from_numpy(e_np),
+        num_h=torch.tensor(num_h_list, dtype=torch.int32),
+        num_u=torch.tensor(num_u_list, dtype=torch.int32),
+        mask=torch.from_numpy(mask_np),
+    )

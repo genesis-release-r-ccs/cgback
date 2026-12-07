@@ -68,6 +68,9 @@ _RESIDUE_TYPE_TO_ONE_LETTER: tuple[str, ...] = tuple(
 _RESIDUE_TYPE_TO_DATASET_IDX: tuple[int, ...] = tuple(
     RESIDUE_ENCODER[res1] for res1 in _RESIDUE_TYPE_TO_ONE_LETTER
 )
+_RESIDUE_TYPE_TO_DATASET_IDX_ARR: NDArray[np.intp] = np.asarray(
+    _RESIDUE_TYPE_TO_DATASET_IDX, dtype=np.intp
+)
 
 _RESIDUE_TARGET_SLOT_INDICES: tuple[NDArray[np.intp], ...] = tuple(
     np.array(
@@ -97,6 +100,9 @@ def _build_residue_h_template(r_type: int) -> Tensor:
 _RESIDUE_H_TEMPLATE: tuple[Tensor, ...] = tuple(
     _build_residue_h_template(r_type) for r_type in range(len(RESIDUE_TYPE_DECODER))
 )
+_RESIDUE_H_TEMPLATE_NP: tuple[NDArray[np.float32], ...] = tuple(
+    t.numpy() for t in _RESIDUE_H_TEMPLATE
+)
 
 
 @lru_cache(maxsize=256)
@@ -107,6 +113,11 @@ def _complete_graph_edges(num_nodes: int) -> Tensor:
     gi, gj = torch.meshgrid(nodes, nodes, indexing="ij")
     mask = gi != gj
     return torch.stack((gi[mask], gj[mask]), dim=0).contiguous()
+
+
+@lru_cache(maxsize=256)
+def _complete_graph_edges_np(num_nodes: int) -> NDArray[np.int64]:
+    return _complete_graph_edges(num_nodes).numpy()
 
 
 @dataclass
@@ -402,7 +413,7 @@ class ProteinDataset(torch.utils.data.Dataset):
                 np.ascontiguousarray(self.init_coords[item_idx, slots, :], dtype=np.float32)
             )
         elif self.noise:
-            if self.generator is not None:
+            if self.generator is not None and self.generator.device.type == "cpu":
                 x = torch.randn((num_h, 3), dtype=torch.float32, generator=self.generator)
             else:
                 local_gen = torch.Generator(device="cpu")

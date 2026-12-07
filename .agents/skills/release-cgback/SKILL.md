@@ -30,15 +30,42 @@ uv export -o pylock.toml
 
 Check `git diff pyproject.toml uv.lock pylock.toml` and `uv lock --check` to confirm only intended version/dependency changes appear.
 
-## 3. Run Local Verification
+## 3. Run Local Verification (Standardized Pre-Release Gate)
 
-```bash
-uvx ruff check src/ tests/
-uv run mypy src/cgback
-uv run pytest
-uv run cgback --version
-uv run cgback tests/data/cg_2lcn.pdb -o /tmp/cgback_release_check.pdb -m S -d cpu -v
-```
+Run the full local pre-release verification gate before merging or publishing:
+
+1. **Lint (`ruff`)**:
+   ```bash
+   uv run ruff check src/ tests/
+   # (or: uvx ruff check src/ tests/)
+   ```
+2. **Static type check (`mypy`)**:
+   ```bash
+   uv run mypy src/cgback
+   ```
+3. **Full test suite (`pytest`)**:
+   ```bash
+   uv run pytest
+   ```
+4. **CLI smoke checks**:
+   ```bash
+   uv run cgback --version
+   uv run cgback tests/data/cg_2lcn.pdb -o /tmp/cgback_release_check.pdb -m S -d cpu -v
+   ```
+5. **OpenMM CPU energy minimization smoke test** (requires `--extra openmm`):
+   ```bash
+   uv run cgback tests/data/cg_2lcn.pdb -o /tmp/cgback_release_omm.pdb -m S -d cpu -e --energy-minimization-device cpu --report /tmp/cgback_release_omm.json -q
+   uv run python -c "
+   import json, math, cgback
+   rep = json.loads(open('/tmp/cgback_release_omm.json', encoding='utf-8').read())
+   assert rep['minimization_ran'] is True
+   assert rep['minimization_final_energy_kj'] is not None and math.isfinite(rep['minimization_final_energy_kj'])
+   assert rep['minimization_final_energy_kj'] <= rep['minimization_initial_energy_kj']
+   assert cgback.load('/tmp/cgback_release_omm.pdb').check_quality().is_clean
+   "
+   rm -f /tmp/cgback_release_check.pdb /tmp/cgback_release_omm.pdb /tmp/cgback_release_omm.json
+   ```
+6. **Build, inspect wheel/sdist, and run clean-venv wheel smoke test** (see Section 5 below).
 
 ## 4. Merge `work` into `main` (Keeping `work`) and Verify Cross-Platform CI
 
@@ -71,7 +98,7 @@ rm -rf dist/ build/
 uv build
 ```
 
-Verify `METADATA` inside the wheel (`Version`, `Author-email`, no `rich` dependency, public `genesis-release-r-ccs` README media URLs), confirm only the three slimmed `S`/`M`/`L` `.pt` checkpoints are shipped, and confirm `.agents/`, `AGENTS.md`, and `assets/` are excluded from both wheel and sdist:
+Verify `METADATA` inside the wheel (`Version`, `Author-email`, `Project-URL: Repository, https://github.com/genesis-release-r-ccs/cgback`, no `rich` dependency, public `genesis-release-r-ccs` README media URLs), confirm only the three slimmed `S`/`M`/`L` `.pt` checkpoints and `cgback/py.typed` are shipped, and confirm `.agents/`, `AGENTS.md`, `tests/`, and `assets/` are excluded from wheel and sdist as configured:
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-002-hidden-128.pt`
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-003-hidden-128.pt`
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-004-hidden-128.pt`
