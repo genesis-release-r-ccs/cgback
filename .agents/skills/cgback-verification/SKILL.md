@@ -26,7 +26,7 @@ pip install -e . --group dev
 Run `ruff`, `mypy`, and match edited modules to their focused test suites first:
 
 ```bash
-uvx ruff check src/ tests/
+uv run ruff check src/ tests/
 uv run mypy src/cgback
 ```
 
@@ -55,6 +55,8 @@ Run the entire CPU test suite (unit, API, golden, physical-invariant, and E2E te
 ```bash
 uv run pytest
 ```
+
+> **Concurrency note**: Do not run multiple full-thread `pytest` or PyTorch CPU benchmark processes concurrently on the same machine—OpenMP thread oversubscription can cause severe spin-wait stalls. Run CPU test suites sequentially (or cap thread counts per concurrent worker).
 
 ### Golden-File Tolerance Notes
 

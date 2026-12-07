@@ -3,7 +3,7 @@ name: release-cgback
 description: >-
   Prepare, verify, and publish a CGBack package release, including version bumps,
   concise changelog updates, README verification, lockfile regeneration,
-  work-to-main fast-forward merges, GitHub Actions CI monitoring via gh,
+  local pre-release verification gates, work-to-main fast-forward merges,
   wheel/sdist builds and offline wheel smoke tests, TestPyPI/PyPI publishing,
   and release tagging. Use this skill when bumping CGBack's version or preparing
   a release.
@@ -67,29 +67,19 @@ Run the full local pre-release verification gate before merging or publishing:
    ```
 6. **Build, inspect wheel/sdist, and run clean-venv wheel smoke test** (see Section 5 below).
 
-## 4. Merge `work` into `main` (Keeping `work`) and Verify Cross-Platform CI
+## 4. Merge `work` into `main` (Keeping `work`) and Mirror to Public `sugitalab`
 
-Develop on `work`, fast-forward `main` without deleting `work`, push both branches, and switch back to `work`:
+Only push when explicitly requested by the user, and **never touch branch `v2.0`** (maintained by another team). Develop on `work`, fast-forward `main` without deleting `work`, switch back to `work`, and push `main`/`work` plus the public `sugitalab` mirror so updated `README.md` / `assets/` URLs resolve with HTTP 200 before publishing:
 
 ```bash
 git checkout main
 git merge --ff-only work
 git checkout work
 git push origin main work
-```
-
-Wait for `.github/workflows/ci.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest`, and `openmm-integration`) to pass before publishing to PyPI. If multiple GitHub remotes are configured, pass `-R <owner>/<repo>` to `gh` (or set a default with `gh repo set-default`). When using read-only CI tokens, prefer `--json` over bare `gh run view <id>` to avoid extra check-run annotation queries:
-
-```bash
-gh run list --branch main --limit 5 --json databaseId,status,conclusion,headSha,url
-gh run view <RUN_ID> --json jobs,status,conclusion
-```
-
-Once CI is green on `main`, mirror `main` to the public `sugitalab` remote so any updated `README.md` / `assets/` URLs resolve with HTTP 200 before publishing:
-
-```bash
 git push sugitalab main
 ```
+
+Automated CI is disabled on private `origin` (`bondrewd/cgback`) and `.github/workflows/ci.yml` uses manual `workflow_dispatch:` only; rely on the Section 3 local verification gate before publishing (or optionally trigger a manual `workflow_dispatch` run on public `genesis-release-r-ccs/cgback` if desired).
 
 ## 5. Build, Inspect, and Smoke-Test Distribution Artifacts
 

@@ -13,6 +13,11 @@ description: "Constraints for diffusion models, EGNN layers, noise schedulers, g
   - Setting `model.num_timesteps` recreates `self.scheduler` and moves it to the model's current device.
   - `collate_fn` casts `num_h` and `num_u` to `torch.int32` (never `uint8`) and offsets edge indices `e` safely; streaming denoising keeps `O(batch)` graph memory and supports `EdgeBudgetBatchSampler` (`--max-edges`).
   - Under `torch.autocast` (`bf16`/`fp16`), cast scattered message tensors to match the destination accumulator dtype before `index_add_` (e.g. `msg.to(h.dtype)` / `msg.to(x.dtype)` in `egnn.py`).
+- **Keep inference 100% pure-PyTorch and hardware-agnostic**:
+  - Do **not** add Triton, custom CUDA/C++/AVX-512 kernels, private oneDNN/Triton internal APIs, or host-calibrated chunk/SRAM/CUDA-Graph tables.
+  - Guard CUDA `bf16` with `torch.cuda.is_bf16_supported()` in `diffuser.py`; keep pinned async H2D/D2H gated strictly on `device.type == "cuda"`.
+  - In `egnn.py`, keep hoisted/fused `w_all` + Layer-0 static projections, universal byte-budgeted MLP tiling (`4096` for 4-byte / `8192` for 2-byte dtypes) decoupled from the `65,536`-edge geometry block, and `--compile` compiling only the pure-tensor tiled edge chunk with writable cache-dir fallback.
+  - In cross-sample (`--num-samples`) and cross-frame (`backmap_trajectory(temporal_coherence=False)`) batching, preserve exact per-frame/per-sample `Generator(base_seed + k)` draw-order parity, and use native on-device RNG when `seed=None`.
 - **Preserve determinism and library/CLI boundaries**:
   - Use a local `torch.Generator` (seeded via `os.urandom` when `seed=None`, including explicit `generator=...` on `DataLoader`) + `torch.random.fork_rng` on model init so `Backmapper` never mutates global Python/NumPy/PyTorch RNGs.
   - Validate 64-bit seeds, output/report paths, device indices, and incompatible CLI/config combinations upfront; require an explicit file path for `--report FILE` (no optional bare auto-naming) and warn when `--precision fp16` falls back on CPU/MPS.
