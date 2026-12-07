@@ -1142,6 +1142,15 @@ def _iter_cif_tokens(lines: Iterable[str]) -> Iterator[tuple[str, bool]]:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        if (
+            not stripped.startswith(";")
+            and "'" not in stripped
+            and '"' not in stripped
+            and "#" not in stripped
+        ):
+            for tok in stripped.split():
+                yield (tok, False)
+            continue
         i = 0
         n = len(stripped)
         while i < n:
@@ -1772,6 +1781,14 @@ def _write_pdb_body(
     write_cryst1: bool = True,
     write_end: bool = True,
 ) -> None:
+    buf: list[str] = []
+
+    def _emit(line: str) -> None:
+        buf.append(line)
+        if len(buf) >= 4096:
+            pdb.write("".join(buf))
+            buf.clear()
+
     chain_names_gen = chain_id_generator()
     if write_cryst1:
         cryst1_line = system.cryst1
@@ -1780,7 +1797,7 @@ def _write_pdb_body(
             if params is not None:
                 cryst1_line = format_cryst1_from_cell(*params)
         if cryst1_line is not None:
-            pdb.write(f"{cryst1_line.rstrip()}\n")
+            _emit(f"{cryst1_line.rstrip()}\n")
 
     atom_id = 0
     residue_id = 0
@@ -1821,7 +1838,7 @@ def _write_pdb_body(
             _LOGGER.warning(
                 f"Truncating residue name {raw_res_stripped!r} to {res_name_3!r} for 3-character PDB format."
             )
-        pdb.write(
+        _emit(
             f"{rec_tag}{serial_fmt} {atom_field}{alt_char}{res_name_3:<3} "
             f"{chain_char}{res_num_fmt:>4}{ins_char}   "
             f"{_format_pdb_coord(rec.x)}{_format_pdb_coord(rec.y)}{_format_pdb_coord(rec.z)}"
@@ -1836,16 +1853,16 @@ def _write_pdb_body(
         ter_emitted = just_wrote_ter
         for rec in bucket:
             if rec.ter_before and atom_id > 0 and not just_wrote_ter:
-                pdb.write("TER\n")
+                _emit("TER\n")
                 just_wrote_ter = True
                 ter_emitted = True
             _emit_passthrough_rec(rec)
             if rec.ter_after:
-                pdb.write("TER\n")
+                _emit("TER\n")
                 just_wrote_ter = True
                 ter_emitted = True
         if chain_changed and not ter_emitted and not just_wrote_ter and atom_id > 0:
-            pdb.write("TER\n")
+            _emit("TER\n")
             just_wrote_ter = True
 
     for idx in range(n_res):
@@ -1863,7 +1880,7 @@ def _write_pdb_body(
         if bucket:
             _emit_atom_bucket(bucket, chain_changed=chain_changed)
         elif chain_changed and not just_wrote_ter and atom_id > 0:
-            pdb.write("TER\n")
+            _emit("TER\n")
             just_wrote_ter = True
 
         residue_type = int(system.residue_types[idx])
@@ -1917,7 +1934,7 @@ def _write_pdb_body(
                 else ca_bfac
             )
             serial_fmt = _format_pdb_serial(atom_id)
-            pdb.write(
+            _emit(
                 f"ATOM  {serial_fmt} {atom_field} {residue_name:<3} "
                 f"{chain_char}{res_num_fmt:>4}{ins_char}   "
                 f"{_format_pdb_coord(x)}{_format_pdb_coord(y)}{_format_pdb_coord(z)}"
@@ -1941,7 +1958,7 @@ def _write_pdb_body(
                 else ca_bfac
             )
             serial_fmt = _format_pdb_serial(atom_id)
-            pdb.write(
+            _emit(
                 f"ATOM  {serial_fmt} {atom_field} {residue_name:<3} "
                 f"{chain_char}{res_num_fmt:>4}{ins_char}   "
                 f"{_format_pdb_coord(x)}{_format_pdb_coord(y)}{_format_pdb_coord(z)}"
@@ -1956,14 +1973,18 @@ def _write_pdb_body(
     if trailing_atom_bucket:
         _emit_atom_bucket(trailing_atom_bucket, chain_changed=False)
     elif n_res > 0 and not just_wrote_ter:
-        pdb.write("TER\n")
+        _emit("TER\n")
         just_wrote_ter = True
 
     for rec in trailing_hetatms:
         _emit_passthrough_rec(rec)
 
     if write_end:
-        pdb.write("END\n")
+        _emit("END\n")
+
+    if buf:
+        pdb.write("".join(buf))
+        buf.clear()
 
 
 def system_to_pdb_string(system: System) -> str:
@@ -2059,6 +2080,14 @@ def _write_cif_model_rows(
     model_num: int,
     atom_id_start: int = 0,
 ) -> int:
+    buf: list[str] = []
+
+    def _emit(line: str) -> None:
+        buf.append(line)
+        if len(buf) >= 4096:
+            cif.write("".join(buf))
+            buf.clear()
+
     chain_names_gen = chain_id_generator()
     label_chain_gen = chain_id_generator()
     atom_id = atom_id_start
@@ -2147,7 +2176,7 @@ def _write_cif_model_rows(
         ins_c = _format_cif_field(rec.ins_code.strip())
         charge_c = _format_cif_field(rec.charge.strip())
         group_tag = "ATOM  " if rec.record_type == "ATOM" else "HETATM"
-        cif.write(
+        _emit(
             f"{group_tag} {(atom_id + 1):>5} {elem:<3} {atom_name_c:<4} {alt_c} "
             f"{res_name_c:<4} {label_asym:<1} ?     . {ins_c} "
             f"{rec.x:10.4f} {rec.y:10.4f} {rec.z:10.4f} "
@@ -2267,7 +2296,7 @@ def _write_cif_model_rows(
                 and np.isfinite(system.heavy_b_factors[idx, atom_type])
                 else ca_bfac
             )
-            cif.write(
+            _emit(
                 f"ATOM  {(atom_id + 1):>5} {atom_name[0]:<3} {atom_name:<4} . "
                 f"{residue_name:<4} {current_label_chain:<1} ? {label_seq:>5} {ins_c} "
                 f"{x:10.4f} {y:10.4f} {z:10.4f} {occ:5.2f} {bfac:5.2f}  ?  ?  ?  ?  ?  .  "
@@ -2288,7 +2317,7 @@ def _write_cif_model_rows(
                 and np.isfinite(system.hydrogen_b_factors[idx, atom_type])
                 else ca_bfac
             )
-            cif.write(
+            _emit(
                 f"ATOM  {(atom_id + 1):>5} H   {atom_name:<4} . "
                 f"{residue_name:<4} {current_label_chain:<1} ? {label_seq:>5} {ins_c} "
                 f"{x:10.4f} {y:10.4f} {z:10.4f}  1.00 {bfac:5.2f}  ?  ?  ?  ?  ?  .  "
@@ -2313,6 +2342,10 @@ def _write_cif_model_rows(
             het_label_chain = _alloc_label_chain(chain_val.strip())
             het_label_chain_map[het_key] = het_label_chain
         _emit_cif_hetatm(rec, het_label_chain)
+
+    if buf:
+        cif.write("".join(buf))
+        buf.clear()
 
     return atom_id
 

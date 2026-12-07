@@ -96,7 +96,7 @@ def _randn_like_with_generator(
         )
     return torch.randn(
         tensor.shape, dtype=tensor.dtype, device=generator.device, generator=generator
-    ).to(tensor.device)
+    ).to(tensor.device, non_blocking=tensor.device.type == "cuda")
 
 
 class Diffuser(nn.Module):
@@ -192,6 +192,7 @@ class Diffuser(nn.Module):
         scheduler: BaseScheduler | None = None,
         start_timestep: int | None = None,
         generator: torch.Generator | None = None,
+        step_noise: Tensor | None = None,
         precision: str = "fp32",
         guidance_fn: GuidanceFn | None = None,
         progress_callback: ProgressCallback | None = None,
@@ -231,12 +232,49 @@ class Diffuser(nn.Module):
         hu_proj = F.linear(hu, self.features_embedding.weight[:, :-1], self.features_embedding.bias)
         w_t = self.features_embedding.weight[:, -1]
 
+        # Hoist Layer-0 static projection when CompleteLocalFrameEGNN tiled inference is active
+        l0_proj_static: Tensor | None = None
+        l0_proj_t: Tensor | None = None
+        if (
+            isinstance(self.egnn, CompleteLocalFrameEGNN)
+            and self.egnn._can_use_tiled_inference()
+            and hu.shape[0] > 0
+        ):
+            with _autocast_context(dev, eff_prec):
+                compute_dtype = (
+                    torch.get_autocast_dtype(hu.device.type)
+                    if torch.is_autocast_enabled(hu.device.type)
+                    else hu_proj.dtype
+                )
+                packed = self.egnn._get_tiled_weights(hu.device, compute_dtype)
+                eq_w0, inv_w0 = packed[0]
+                hu_proj_c = (
+                    hu_proj if hu_proj.dtype == compute_dtype else hu_proj.to(compute_dtype)
+                )
+                w_t_c = w_t if w_t.dtype == compute_dtype else w_t.to(compute_dtype)
+                dim_h = hu_proj.shape[1]
+                l0_proj_static = F.linear(hu_proj_c, eq_w0.w_all)
+                if eq_w0.b0 is not None:
+                    l0_proj_static[:, :dim_h].add_(eq_w0.b0)
+                if inv_w0 is not None and inv_w0.b0 is not None:
+                    l0_proj_static[:, 2 * dim_h : 3 * dim_h].add_(inv_w0.b0)
+                l0_proj_t = F.linear(w_t_c, eq_w0.w_all)
+
         # Pre-generate reverse-step noise in one batched transfer to eliminate per-step H2D syncs
         # while preserving exact per-step RNG draw order when generator is provided.
         noise_stack: Tensor | None = None
         num_noise_steps = t_start - 1
         if num_noise_steps > 0:
-            if generator is None:
+            if step_noise is not None:
+                expected_shape = (num_noise_steps, xw.shape[0], 3)
+                if step_noise.ndim != 3 or tuple(step_noise.shape) != expected_shape:
+                    raise ValueError(
+                        f"step_noise must have shape {expected_shape}, got {tuple(step_noise.shape)}."
+                    )
+                noise_stack = step_noise.to(
+                    device=dev, dtype=xw.dtype, non_blocking=non_blocking
+                )
+            elif generator is None:
                 if dev.type in ("cuda", "mps"):
                     gen_dev = (
                         torch.device(
@@ -288,11 +326,21 @@ class Diffuser(nn.Module):
             else:
                 noise = None
             hut_embedding = hu_proj + (i / n_steps) * w_t
+            l0_proj = (
+                l0_proj_static + (i / n_steps) * l0_proj_t
+                if l0_proj_static is not None and l0_proj_t is not None
+                else None
+            )
 
             with _autocast_context(dev, eff_prec):
-                _, noise_inference = self.egnn(
-                    hut_embedding, xw, e, target_mask=mask, e_last=e_last
-                )
+                if l0_proj is not None:
+                    _, noise_inference = self.egnn(
+                        hut_embedding, xw, e, target_mask=mask, e_last=e_last, l0_proj=l0_proj
+                    )
+                else:
+                    _, noise_inference = self.egnn(
+                        hut_embedding, xw, e, target_mask=mask, e_last=e_last
+                    )
             noise_inf_f32 = noise_inference.float()
 
             if guidance_fn is not None and guidance_min <= i <= guidance_start:

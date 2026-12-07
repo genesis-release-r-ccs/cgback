@@ -7,17 +7,20 @@ import gc
 import importlib.resources as resources
 import importlib.util
 import logging
+import os
 import pickle
 import sys
+import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import torch
-from torch import nn
 
 from cgback.config import MODEL_CONFIGS, CustomModelConfig
 from cgback.diffuser import Diffuser
+from cgback.egnn import _tiled_edge_chunk_fn
 from cgback.exceptions import (
     CheckpointNotFoundError,
     DeviceError,
@@ -124,40 +127,75 @@ def _is_compile_backend_error(exc: BaseException) -> bool:
     return False
 
 
-class _SafeCompiledModule(nn.Module):
-    """Wrap a torch.compile'd module with safe eager fallback on compiler-backend failures."""
+def _is_dir_writable(path: Path) -> bool:
+    if path.exists():
+        return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
 
-    def __init__(self, eager_mod: nn.Module, compiled_mod: Any, logger: logging.Logger) -> None:
-        super().__init__()
-        self._eager_mod = eager_mod
-        self._compiled_mod: Any = compiled_mod
+
+def _ensure_writable_compile_caches() -> None:
+    """Set writable TORCHINDUCTOR_CACHE_DIR / TRITON_CACHE_DIR when unset and home is non-writable."""
+    home = Path.home()
+    tmp_root = Path(tempfile.gettempdir())
+    uid_suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+
+    if not os.environ.get("TORCHINDUCTOR_CACHE_DIR"):
+        default_inductor = home / ".cache" / "torch" / "inductor"
+        if not _is_dir_writable(default_inductor):
+            fallback = tmp_root / f"cgback-torchinductor-cache{uid_suffix}"
+            try:
+                fallback.mkdir(parents=True, exist_ok=True)
+                os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(fallback)
+            except OSError:
+                pass
+
+    if not os.environ.get("TRITON_CACHE_DIR"):
+        default_triton = home / ".triton" / "cache"
+        if not _is_dir_writable(default_triton):
+            fallback = tmp_root / f"cgback-triton-cache{uid_suffix}"
+            try:
+                fallback.mkdir(parents=True, exist_ok=True)
+                os.environ["TRITON_CACHE_DIR"] = str(fallback)
+            except OSError:
+                pass
+
+
+class _SafeCompiledChunkFn:
+    """Wrap a torch.compile'd tiled chunk callable with safe eager fallback on backend failures."""
+
+    def __init__(
+        self,
+        eager_fn: Callable[..., None],
+        compiled_fn: Callable[..., None],
+        logger: logging.Logger,
+    ) -> None:
+        self._eager_fn = eager_fn
+        self._compiled_fn: Callable[..., None] | None = compiled_fn
         self._logger = logger
         self._lock = threading.Lock()
         self._warned = False
 
-    def __getattr__(self, name: str) -> Any:
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            return getattr(self._eager_mod, name)
-
-    def forward(self, *args: Any, **kwargs: Any) -> Any:
-        compiled = self._compiled_mod
+    def __call__(self, *args: Any, **kwargs: Any) -> None:
+        compiled = self._compiled_fn
         if compiled is None:
-            return self._eager_mod(*args, **kwargs)
+            self._eager_fn(*args, **kwargs)
+            return
         try:
-            return compiled(*args, **kwargs)
+            compiled(*args, **kwargs)
         except Exception as exc:
             if not _is_compile_backend_error(exc):
                 raise
             with self._lock:
-                self._compiled_mod = None
+                self._compiled_fn = None
                 if not self._warned:
                     self._warned = True
                     self._logger.warning(
                         f"torch.compile execution failed ({exc}); falling back to eager mode."
                     )
-            return self._eager_mod(*args, **kwargs)
+            self._eager_fn(*args, **kwargs)
 
 
 def load_diffuser_model(
@@ -231,9 +269,12 @@ def load_diffuser_model(
 
     if compile_model and hasattr(torch, "compile"):
         try:
-            compiled_egnn = torch.compile(model.egnn, dynamic=True)
-            model.egnn = _SafeCompiledModule(model.egnn, compiled_egnn, log)  # type: ignore[assignment]
-            log.info("Compiled CompleteLocalFrameEGNN with torch.compile")
+            _ensure_writable_compile_caches()
+            compiled_chunk = torch.compile(_tiled_edge_chunk_fn, dynamic=True)
+            model.egnn._set_compiled_chunk(
+                _SafeCompiledChunkFn(_tiled_edge_chunk_fn, compiled_chunk, log)
+            )
+            log.info("Compiled CompleteLocalFrameEGNN tiled edge chunk with torch.compile")
         except Exception as exc:
             log.warning(f"torch.compile failed ({exc}); falling back to eager mode.")
 

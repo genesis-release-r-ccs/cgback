@@ -44,9 +44,11 @@ from cgback.hydrogen import (
 )
 from cgback.penetration import (
     _compute_peptide_linked_mask,
+    build_ring_descs_by_res,
     build_ring_neighbor_list,
     build_ring_reverse_index,
     compute_residue_aabbs,
+    find_dirty_penetrations,
     find_penetrations,
     find_residues_with_rings,
     initialize_ring_descriptors,
@@ -834,6 +836,77 @@ def _find_refinement_peptide_errors(
     return out
 
 
+def _partition_independent_components(
+    system: System,
+    res_indices: Sequence[int],
+    ss_set: set[tuple[int, int]],
+    cutoff: float = 16.0,
+) -> list[list[int]]:
+    """Partition ``res_indices`` into independent connected components for coordinate descent."""
+    res = [int(r) for r in res_indices]
+    m = len(res)
+    if m <= 1:
+        return [res] if m == 1 else []
+
+    parent = list(range(m))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    pos_of = {r: i for i, r in enumerate(res)}
+    chain_ids = system.chain_ids
+
+    # Group adjacent same-chain residues |ra - rb| <= 1
+    for i, r in enumerate(res):
+        nxt = pos_of.get(r + 1)
+        if nxt is not None and chain_ids[r] == chain_ids[r + 1]:
+            _union(i, nxt)
+
+    # Group disulfide-linked pairs
+    for a, b in ss_set:
+        ia = pos_of.get(a)
+        ib = pos_of.get(b)
+        if ia is not None and ib is not None:
+            _union(ia, ib)
+
+    # Group CA=NaN residues and CA-CA <= cutoff pairs
+    ca = system.heavy_coordinates[np.asarray(res, dtype=np.intp), _CA_SLOT]
+    fin_mask: NDArray[np.bool_] = np.asarray(np.isfinite(ca).all(axis=-1), dtype=bool)
+    nan_pos = np.flatnonzero(~fin_mask)
+    if len(nan_pos) > 1:
+        first_nan = int(nan_pos[0])
+        for p in nan_pos[1:].tolist():
+            _union(first_nan, int(p))
+
+    fin_pos = np.flatnonzero(fin_mask)
+    if len(fin_pos) >= 2:
+        fin_ca = ca[fin_pos]
+        if m > 32:
+            tree = cKDTree(fin_ca)
+            for a_i, b_i in tree.query_pairs(r=cutoff):
+                _union(int(fin_pos[a_i]), int(fin_pos[b_i]))
+        else:
+            diff = fin_ca[:, None, :] - fin_ca[None, :, :]
+            d2 = np.sum(diff * diff, axis=-1)
+            c2 = float(cutoff * cutoff)
+            rows, cols = np.nonzero(np.triu(d2 <= c2, k=1))
+            for a_i, b_i in zip(rows.tolist(), cols.tolist(), strict=True):
+                _union(int(fin_pos[a_i]), int(fin_pos[b_i]))
+
+    groups: dict[int, list[int]] = {}
+    for i, r in enumerate(res):
+        groups.setdefault(_find(i), []).append(r)
+    return list(groups.values())
+
+
 def run_refinement(
     system: System,
     *,
@@ -949,6 +1022,7 @@ def run_refinement(
 
     ring_neighbor_list = build_ring_neighbor_list(system, ring_residue_idxs, ca_tree=ca_tree)
     ring_descriptors = initialize_ring_descriptors(system, ring_residue_idxs)
+    ring_descs_by_res = build_ring_descs_by_res(ring_descriptors)
     ring_reverse_index = build_ring_reverse_index(num_residues, ring_descriptors, ring_neighbor_list)
 
     # Cached incremental geometry structures (updated only for dirty_indexes each iteration)
@@ -1513,6 +1587,9 @@ def run_refinement(
                 else None
             )
             dirty_cys_partners: set[int] = set()
+            phase_disulfides: list[tuple[int, int]] = list(disulfides)
+            phase_ss_set: set[tuple[int, int]] = set(ss_set)
+            phase_ss_res_set: set[int] = set(ss_res_set)
 
             def _sync_cys_hg_for_partners(
                 partner_idxs: Sequence[int], ss_res: set[int]
@@ -1540,24 +1617,28 @@ def run_refinement(
                             sg_c + _D_SH * calculate_u12(ca_c, cb_c)
                         )
 
-            def _eval_subset_scores(
+            def _sync_pose_state(
                 eval_res: list[int],
-                *,
-                _ss_bonds: list[tuple[int, int]] = disulfides,
-                _ss_set: set[tuple[int, int]] = ss_set,
-                _ss_res_set: set[int] = ss_res_set,
-                _unattached_caps: set[int] = unattached_caps,
-                _dirty_cys_partners: set[int] = dirty_cys_partners,
-            ) -> dict[int, int]:
+                ref_ss_set: set[tuple[int, int]],
+                ref_disulfides: list[tuple[int, int]],
+                ref_ss_res_set: set[int],
+                tracked_cys_partners: set[int],
+            ) -> tuple[
+                list[int],
+                dict[int, int],
+                list[tuple[int, int]],
+                set[tuple[int, int]],
+                set[int],
+            ]:
                 eval_set = set(eval_res)
                 if has_any_cys and any(int(system.residue_types[r]) == _CYS_TYPE for r in eval_res):
                     eval_disulfides = detect_disulfide_bonds(system)
                     eval_ss_set = set(eval_disulfides)
                     eval_ss_res_set = {r for pair in eval_ss_set for r in pair}
                 else:
-                    eval_disulfides = _ss_bonds
-                    eval_ss_set = _ss_set
-                    eval_ss_res_set = _ss_res_set
+                    eval_disulfides = ref_disulfides
+                    eval_ss_set = ref_ss_set
+                    eval_ss_res_set = ref_ss_res_set
 
                 place_oxt_atoms(system, residue_indexes=eval_res, terminal_caps=caps)
                 if hydrogens_active:
@@ -1569,15 +1650,15 @@ def run_refinement(
                         terminal_caps=caps,
                     )
                     extra_ss: set[int] = set()
-                    if eval_ss_set != _ss_set:
-                        changed_ss = {r for pair in (eval_ss_set ^ _ss_set) for r in pair}
+                    if eval_ss_set != ref_ss_set:
+                        changed_ss = {r for pair in (eval_ss_set ^ ref_ss_set) for r in pair}
                         partner_ss = sorted(changed_ss - eval_set)
                         if partner_ss:
                             _sync_cys_hg_for_partners(partner_ss, eval_ss_res_set)
                             extra_ss.update(partner_ss)
-                    eval_dirty = sorted(eval_set | set(upd_h) | extra_ss | _dirty_cys_partners)
-                    _dirty_cys_partners.clear()
-                    _dirty_cys_partners.update(extra_ss)
+                    eval_dirty = sorted(eval_set | set(upd_h) | extra_ss | tracked_cys_partners)
+                    tracked_cys_partners.clear()
+                    tracked_cys_partners.update(extra_ss)
                 else:
                     eval_dirty = sorted(eval_set)
 
@@ -1587,10 +1668,68 @@ def run_refinement(
                     if r not in owner_map and (r - 1) in eval_set:
                         owner_map[r] = r - 1
 
-                update_ring_descriptors(system, ring_descriptors, residue_indexes=eval_res)
+                update_ring_descriptors(
+                    system,
+                    ring_descriptors,
+                    residue_indexes=eval_res,
+                    ring_descs_by_res=ring_descs_by_res,
+                )
                 update_residue_aabbs(system, residue_aabbs[0], residue_aabbs[1], eval_dirty)
                 if res_max_r is not None:
                     update_residue_max_ca_radius(system, res_max_r, eval_dirty)
+
+                return eval_dirty, owner_map, eval_disulfides, eval_ss_set, eval_ss_res_set
+
+            def _score_cap_tether(r: int, active_unattached_caps: set[int]) -> int:
+                if r not in active_unattached_caps:
+                    return 0
+                pen = 0
+                if r in caps.ace_c_idx and system.hetatm_records:
+                    rec = system.hetatm_records[caps.ace_c_idx[r]]
+                    n_pt = system.heavy_coordinates[r, _N_SLOT]
+                    if not np.isfinite(n_pt).all() or float(
+                        np.linalg.norm(
+                            n_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
+                        )
+                    ) > 1.8:
+                        pen += 2
+                if r in caps.nme_n_idx and system.hetatm_records:
+                    rec = system.hetatm_records[caps.nme_n_idx[r]]
+                    c_pt = system.heavy_coordinates[r, _C_SLOT]
+                    if not np.isfinite(c_pt).all() or float(
+                        np.linalg.norm(
+                            c_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
+                        )
+                    ) > 1.8:
+                        pen += 2
+                return pen
+
+            def _eval_subset_scores(
+                eval_res: list[int],
+                ref_disulfides: list[tuple[int, int]],
+                ref_ss_set: set[tuple[int, int]],
+                ref_ss_res_set: set[int],
+                tracked_cys_partners: set[int],
+                active_unattached_caps: set[int],
+            ) -> tuple[
+                dict[int, int],
+                list[tuple[int, int]],
+                set[tuple[int, int]],
+                set[int],
+            ]:
+                (
+                    eval_dirty,
+                    owner_map,
+                    eval_disulfides,
+                    eval_ss_set,
+                    eval_ss_res_set,
+                ) = _sync_pose_state(
+                    eval_res,
+                    ref_ss_set,
+                    ref_disulfides,
+                    ref_ss_res_set,
+                    tracked_cys_partners,
+                )
 
                 scores: dict[int, int] = dict.fromkeys(eval_res, 0)
 
@@ -1602,18 +1741,22 @@ def run_refinement(
                     if r in scores:
                         scores[r] += 3
 
+                if active_unattached_caps:
+                    for r in eval_res:
+                        if r in active_unattached_caps:
+                            scores[r] += _score_cap_tether(r, active_unattached_caps)
+
                 if check_peptide:
+                    eval_set = set(eval_res)
                     for p_i, n_i, _ in _find_refinement_peptide_errors(
-                        system, residue_indexes=eval_dirty
+                        system, residue_indexes=eval_res
                     ):
                         if (p_i, n_i) in unfixable_peptide_bonds:
                             continue
-                        o0 = owner_map.get(p_i)
-                        o1 = owner_map.get(n_i)
-                        if o0 is not None:
-                            scores[o0] += 3
-                        if o1 is not None and o1 != o0:
-                            scores[o1] += 3
+                        if p_i in eval_set:
+                            scores[p_i] += 3
+                        if n_i in eval_set and n_i != p_i:
+                            scores[n_i] += 3
 
                 if check_clashes:
                     cand_clashes = find_clashes(
@@ -1639,11 +1782,10 @@ def run_refinement(
                         if o1 is not None and o1 != o0:
                             scores[o1] += 1
 
-                cand_pens = update_penetrations(
+                cand_pens = find_dirty_penetrations(
                     system,
                     ring_descriptors,
                     ring_neighbor_list,
-                    [],
                     eval_dirty,
                     reverse_index=ring_reverse_index,
                     disulfide_bonds=eval_disulfides,
@@ -1660,54 +1802,137 @@ def run_refinement(
                     if o1 is not None and o1 != o0:
                         scores[o1] += 3
 
-                if _unattached_caps:
-                    for r in eval_res:
-                        if r in _unattached_caps:
-                            if r in caps.ace_c_idx and system.hetatm_records:
-                                rec = system.hetatm_records[caps.ace_c_idx[r]]
-                                n_pt = system.heavy_coordinates[r, _N_SLOT]
-                                if not np.isfinite(n_pt).all() or float(
-                                    np.linalg.norm(
-                                        n_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
-                                    )
-                                ) > 1.8:
-                                    scores[r] += 2
-                            if r in caps.nme_n_idx and system.hetatm_records:
-                                rec = system.hetatm_records[caps.nme_n_idx[r]]
-                                c_pt = system.heavy_coordinates[r, _C_SLOT]
-                                if not np.isfinite(c_pt).all() or float(
-                                    np.linalg.norm(
-                                        c_pt - np.array([rec.x, rec.y, rec.z], dtype=np.float32)
-                                    )
-                                ) > 1.8:
-                                    scores[r] += 2
+                return scores, eval_disulfides, eval_ss_set, eval_ss_res_set
 
-                return scores
+            def _score_unary_single(
+                r: int, cutoff_sc: int, active_unattached_caps: set[int]
+            ) -> int:
+                sc = 3 * len(find_bond_length_errors(system, residue_indexes=[r]))
+                if sc >= cutoff_sc:
+                    return sc
+                _, n_ch = find_incorrect_chiral_centers(system, residue_indexes=[r])
+                sc += 3 * n_ch
+                if sc >= cutoff_sc:
+                    return sc
+                if active_unattached_caps and r in active_unattached_caps:
+                    sc += _score_cap_tether(r, active_unattached_caps)
+                    if sc >= cutoff_sc:
+                        return sc
+                if check_peptide:
+                    for p_i, n_i, _ in _find_refinement_peptide_errors(
+                        system, residue_indexes=[r]
+                    ):
+                        if (p_i, n_i) not in unfixable_peptide_bonds:
+                            sc += 3
+                return sc
+
+            def _follower_dirty_for(r: int) -> list[int]:
+                if (
+                    hydrogens_active
+                    and r + 1 < num_residues
+                    and system.chain_ids[r] == system.chain_ids[r + 1]
+                    and (int(system.loc_types[r + 1]) & _NTER_FLAG) == 0
+                    and RESIDUE_TYPE_DECODER[int(system.residue_types[r + 1])] != "PRO"
+                    and (
+                        bool(system.heavy_mask[r + 1])
+                        or bool(system.hydrogen_mask[r + 1])
+                        or bool(np.isfinite(system.hydrogen_coordinates[r + 1]).any())
+                    )
+                ):
+                    return [r, r + 1]
+                return [r]
+
+            def _eval_already_synced_single(
+                r: int,
+                cur_disulfides: list[tuple[int, int]],
+                cur_ss_set: set[tuple[int, int]],
+                active_unattached_caps: set[int],
+            ) -> int:
+                sc = _score_unary_single(r, 10**9, active_unattached_caps)
+                eval_dirty = _follower_dirty_for(r)
+                owner_set = set(eval_dirty)
+                if check_clashes:
+                    cand_clashes = find_clashes(
+                        system,
+                        None,
+                        check_hetatm=check_hetatm,
+                        residue_indexes=eval_dirty,
+                        hetatm_tree=hetatm_tree,
+                        ca_tree=ca_tree,
+                        disulfide_pairs=cur_ss_set,
+                        excluded_hetatm_pairs=unfixable_het_pairs,
+                        terminal_caps=caps,
+                        res_max_r=res_max_r,
+                        residue_aabbs=residue_aabbs,
+                    )
+                    for i0, i1 in cand_clashes:
+                        if (i0, i1) in unfixable_ca_ca:
+                            continue
+                        if i0 in owner_set or (i1 >= 0 and i1 in owner_set):
+                            sc += 1
+                cand_pens = find_dirty_penetrations(
+                    system,
+                    ring_descriptors,
+                    ring_neighbor_list,
+                    eval_dirty,
+                    reverse_index=ring_reverse_index,
+                    disulfide_bonds=cur_disulfides,
+                    return_all=True,
+                    residue_aabbs=residue_aabbs,
+                    peptide_linked=peptide_linked,
+                )
+                for p0, p1 in cand_pens:
+                    r0 = ring_descriptors[p0].residue_index
+                    if r0 in owner_set or (p1 >= 0 and p1 in owner_set):
+                        sc += 3
+                return sc
 
             active_res = list(masked_bad_indexes)
             best_total_active = 10**9
             best_active_coords: NDArray[np.float32] | None = None
-            best_active_snapshot_res: list[int] = []
+            best_active_scores: dict[int, int] = {}
+            best_active_k = -1
             best_active_cys_hg: NDArray[np.float32] | None = None
+            best_active_ss: tuple[
+                list[tuple[int, int]], set[tuple[int, int]], set[int]
+            ] | None = None
+            last_eval_k = -1
 
             for k in range(num_candidates):
                 if not active_res:
                     break
                 if cys_indices is not None and base_cys_hg is not None:
+                    cur_hg = system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT]
+                    diff_hg = ~np.isclose(cur_hg, base_cys_hg, equal_nan=True).all(axis=-1)
+                    if np.any(diff_hg):
+                        dirty_cys_partners.update(int(c) for c in cys_indices[diff_hg].tolist())
                     system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = base_cys_hg
                 eval_local = [local_pos_map[r] for r in active_res]
                 system.heavy_coordinates[active_res] = cand_coords[k, eval_local]
-                scores = _eval_subset_scores(active_res)
+                scores, eval_disulfides, eval_ss_set, eval_ss_res_set = _eval_subset_scores(
+                    active_res,
+                    phase_disulfides,
+                    phase_ss_set,
+                    phase_ss_res_set,
+                    dirty_cys_partners,
+                    unattached_caps,
+                )
+                last_eval_k = k
 
                 still_bad = [r for r in active_res if scores[r] > 0]
                 if len(still_bad) < len(active_res):
                     # Progress made: newly clean residues are now frozen in system!
                     active_res = still_bad
-                    best_total_active = sum(scores[r] for r in active_res)
-                    best_active_snapshot_res = list(active_res)
+                    best_active_scores = {r: scores[r] for r in active_res}
+                    best_total_active = sum(best_active_scores.values())
+                    best_active_k = k
                     best_active_coords = (
                         system.heavy_coordinates[active_res].copy() if active_res else None
                     )
+                    phase_disulfides = eval_disulfides
+                    phase_ss_set = eval_ss_set
+                    phase_ss_res_set = eval_ss_res_set
+                    best_active_ss = (phase_disulfides, phase_ss_set, phase_ss_res_set)
                     if cys_indices is not None and len(cys_indices) > 0:
                         base_cys_hg = system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
                         best_active_cys_hg = base_cys_hg.copy()
@@ -1715,70 +1940,245 @@ def run_refinement(
                     tot_sc = sum(scores.values())
                     if tot_sc < best_total_active:
                         best_total_active = tot_sc
-                        best_active_snapshot_res = list(active_res)
+                        best_active_scores = dict(scores)
+                        best_active_k = k
                         best_active_coords = system.heavy_coordinates[active_res].copy()
+                        best_active_ss = (eval_disulfides, eval_ss_set, eval_ss_res_set)
                         if cys_indices is not None and len(cys_indices) > 0:
                             best_active_cys_hg = (
                                 system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
                             )
 
             # Restore best snapshot for any remaining active residues before coordinate descent
-            if active_res and best_active_coords is not None and best_active_snapshot_res == active_res:
-                if cys_indices is not None and best_active_cys_hg is not None:
-                    system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = best_active_cys_hg
-                system.heavy_coordinates[active_res] = best_active_coords
-                _eval_subset_scores(active_res)
+            if active_res:
+                if last_eval_k != best_active_k and best_active_coords is not None:
+                    if cys_indices is not None and best_active_cys_hg is not None:
+                        cur_hg = system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT]
+                        diff_hg = ~np.isclose(cur_hg, best_active_cys_hg, equal_nan=True).all(
+                            axis=-1
+                        )
+                        if np.any(diff_hg):
+                            dirty_cys_partners.update(
+                                int(c) for c in cys_indices[diff_hg].tolist()
+                            )
+                        system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = best_active_cys_hg
+                    system.heavy_coordinates[active_res] = best_active_coords
+                    if best_active_ss is not None:
+                        phase_disulfides, phase_ss_set, phase_ss_res_set = best_active_ss
+                    _sync_pose_state(
+                        active_res,
+                        phase_ss_set,
+                        phase_disulfides,
+                        phase_ss_res_set,
+                        dirty_cys_partners,
+                    )
+                elif best_active_ss is not None:
+                    phase_disulfides, phase_ss_set, phase_ss_res_set = best_active_ss
 
-            # Phase 2: Single-residue coordinate-descent recombination across the K pre-sampled
-            # poses for any small remaining conflicting cluster (searches K^|cluster| combinations
-            # with zero extra model calls).
-            if active_res and len(active_res) <= 24:
-                for _sweep in range(2):
-                    if not active_res:
-                        break
-                    improved_any = False
-                    for r in list(active_res):
-                        lpos = local_pos_map[r]
-                        cur_pose = system.heavy_coordinates[r].copy()
-                        cur_cys_hg = (
-                            system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
-                            if cys_indices is not None and len(cys_indices) > 0
-                            else None
-                        )
-                        cur_sc = _eval_subset_scores([r])[r]
-                        if cur_sc == 0:
-                            active_res.remove(r)
-                            continue
-                        best_r_sc = cur_sc
-                        best_r_pose = cur_pose
-                        best_r_cys_hg = (
-                            system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
-                            if cys_indices is not None and len(cys_indices) > 0
-                            else None
-                        )
-                        for k in range(num_candidates):
-                            if cys_indices is not None and cur_cys_hg is not None:
-                                system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = cur_cys_hg
-                            system.heavy_coordinates[r] = cand_coords[k, lpos]
-                            sc_k = _eval_subset_scores([r])[r]
-                            if sc_k < best_r_sc:
-                                best_r_sc = sc_k
-                                best_r_pose = cand_coords[k, lpos]
-                                if cys_indices is not None and len(cys_indices) > 0:
-                                    best_r_cys_hg = (
-                                        system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
+                cur_scores: dict[int, int] = dict(best_active_scores)
+                chosen_k: dict[int, int] = dict.fromkeys(active_res, best_active_k)
+
+                # Phase 2: Partition into independent spatial/topological clusters and run
+                # single-residue coordinate-descent recombination across the K pre-sampled poses
+                # with two-stage short-circuiting.
+                components = _partition_independent_components(
+                    system, active_res, phase_ss_set, cutoff=16.0
+                )
+                score_stale: set[int] = set()
+                for comp in components:
+                    if len(comp) > 24:
+                        continue
+                    comp_active = list(comp)
+                    for _sweep in range(2):
+                        if not comp_active:
+                            break
+                        improved_any = False
+                        for r in list(comp_active):
+                            r_is_cys = has_any_cys and int(system.residue_types[r]) == _CYS_TYPE
+                            if r_is_cys:
+                                cur_disulfides = detect_disulfide_bonds(system)
+                                cur_ss_set = set(cur_disulfides)
+                                cur_ss_res_set = {x for pair in cur_ss_set for x in pair}
+                            else:
+                                cur_disulfides = phase_disulfides
+                                cur_ss_set = phase_ss_set
+                                cur_ss_res_set = phase_ss_res_set
+
+                            if r in score_stale:
+                                cur_sc = _eval_already_synced_single(
+                                    r, cur_disulfides, cur_ss_set, unattached_caps
+                                )
+                                cur_scores[r] = cur_sc
+                                score_stale.discard(r)
+                            else:
+                                cur_sc = cur_scores[r]
+
+                            if cur_sc == 0:
+                                comp_active.remove(r)
+                                continue
+
+                            lpos = local_pos_map[r]
+                            cur_k = chosen_k.get(r, -1)
+                            cur_pose = system.heavy_coordinates[r].copy()
+                            cur_cys_hg = (
+                                system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT].copy()
+                                if r_is_cys and cys_indices is not None and len(cys_indices) > 0
+                                else None
+                            )
+
+                            best_r_sc = cur_sc
+                            best_r_k = cur_k
+                            best_r_pose = cur_pose
+                            best_r_cys_hg = cur_cys_hg
+                            last_written_k = cur_k
+                            last_synced_k = cur_k
+                            dirty_cys_partners.clear()
+                            touched_cys_partners: set[int] = set()
+
+                            for k in range(num_candidates):
+                                if k == cur_k:
+                                    continue
+                                system.heavy_coordinates[r] = cand_coords[k, lpos]
+                                last_written_k = k
+
+                                # Stage 1: Heavy-atom unary geometry short-circuit BEFORE OXT/H/AABBs/clashes/pens
+                                partial_sc = _score_unary_single(r, best_r_sc, unattached_caps)
+                                if partial_sc >= best_r_sc:
+                                    continue
+
+                                # Stage 2: OXT + H + descriptors + AABBs + res_max_r + clashes
+                                if r_is_cys and cys_indices is not None and cur_cys_hg is not None:
+                                    cur_hg = system.hydrogen_coordinates[
+                                        cys_indices, _CYS_HG_SLOT
+                                    ]
+                                    diff_hg = ~np.isclose(
+                                        cur_hg, cur_cys_hg, equal_nan=True
+                                    ).all(axis=-1)
+                                    if np.any(diff_hg):
+                                        dirty_cys_partners.update(
+                                            int(c) for c in cys_indices[diff_hg].tolist()
+                                        )
+                                    system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = (
+                                        cur_cys_hg
                                     )
-                                improved_any = True
-                                if best_r_sc == 0:
-                                    break
-                        if cys_indices is not None and best_r_cys_hg is not None:
-                            system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = best_r_cys_hg
-                        system.heavy_coordinates[r] = best_r_pose
-                        _eval_subset_scores([r])
-                        if best_r_sc == 0:
-                            active_res.remove(r)
-                    if not improved_any:
-                        break
+                                (
+                                    eval_dirty,
+                                    owner_map,
+                                    eval_disulfides,
+                                    eval_ss_set,
+                                    _eval_ss_res_set,
+                                ) = _sync_pose_state(
+                                    [r],
+                                    cur_ss_set,
+                                    cur_disulfides,
+                                    cur_ss_res_set,
+                                    dirty_cys_partners,
+                                )
+                                if dirty_cys_partners:
+                                    touched_cys_partners.update(dirty_cys_partners)
+                                last_synced_k = k
+
+                                if check_clashes:
+                                    cand_clashes = find_clashes(
+                                        system,
+                                        None,
+                                        check_hetatm=check_hetatm,
+                                        residue_indexes=eval_dirty,
+                                        hetatm_tree=hetatm_tree,
+                                        ca_tree=ca_tree,
+                                        disulfide_pairs=eval_ss_set,
+                                        excluded_hetatm_pairs=unfixable_het_pairs,
+                                        terminal_caps=caps,
+                                        res_max_r=res_max_r,
+                                        residue_aabbs=residue_aabbs,
+                                    )
+                                    for i0, i1 in cand_clashes:
+                                        if (i0, i1) in unfixable_ca_ca:
+                                            continue
+                                        if i0 in owner_map or (i1 >= 0 and i1 in owner_map):
+                                            partial_sc += 1
+                                if partial_sc >= best_r_sc:
+                                    continue
+
+                                # Stage 3: Single-residue penetration fast path
+                                cand_pens = find_dirty_penetrations(
+                                    system,
+                                    ring_descriptors,
+                                    ring_neighbor_list,
+                                    eval_dirty,
+                                    reverse_index=ring_reverse_index,
+                                    disulfide_bonds=eval_disulfides,
+                                    return_all=True,
+                                    residue_aabbs=residue_aabbs,
+                                    peptide_linked=peptide_linked,
+                                )
+                                for p0, p1 in cand_pens:
+                                    r0 = ring_descriptors[p0].residue_index
+                                    if r0 in owner_map or (p1 >= 0 and p1 in owner_map):
+                                        partial_sc += 3
+
+                                if partial_sc < best_r_sc:
+                                    best_r_sc = partial_sc
+                                    best_r_k = k
+                                    best_r_pose = system.heavy_coordinates[r].copy()
+                                    best_r_cys_hg = (
+                                        system.hydrogen_coordinates[
+                                            cys_indices, _CYS_HG_SLOT
+                                        ].copy()
+                                        if (
+                                            r_is_cys
+                                            and cys_indices is not None
+                                            and len(cys_indices) > 0
+                                        )
+                                        else None
+                                    )
+                                    improved_any = True
+                                    if best_r_sc == 0:
+                                        break
+
+                            if last_written_k != best_r_k:
+                                system.heavy_coordinates[r] = best_r_pose
+                            if last_synced_k != best_r_k:
+                                if (
+                                    r_is_cys
+                                    and cys_indices is not None
+                                    and best_r_cys_hg is not None
+                                ):
+                                    cur_hg = system.hydrogen_coordinates[
+                                        cys_indices, _CYS_HG_SLOT
+                                    ]
+                                    diff_hg = ~np.isclose(
+                                        cur_hg, best_r_cys_hg, equal_nan=True
+                                    ).all(axis=-1)
+                                    if np.any(diff_hg):
+                                        touched_cys_partners.update(
+                                            int(c) for c in cys_indices[diff_hg].tolist()
+                                        )
+                                    system.hydrogen_coordinates[cys_indices, _CYS_HG_SLOT] = (
+                                        best_r_cys_hg
+                                    )
+                                _sync_pose_state(
+                                    [r],
+                                    cur_ss_set,
+                                    cur_disulfides,
+                                    cur_ss_res_set,
+                                    touched_cys_partners,
+                                )
+                            dirty_cys_partners.clear()
+
+                            if best_r_k != cur_k:
+                                cur_scores[r] = best_r_sc
+                                chosen_k[r] = best_r_k
+                                score_stale.update(comp_active)
+                                score_stale.discard(r)
+                                if r_is_cys:
+                                    phase_disulfides = detect_disulfide_bonds(system)
+                                    phase_ss_set = set(phase_disulfides)
+                                    phase_ss_res_set = {x for pair in phase_ss_set for x in pair}
+                            if best_r_sc == 0:
+                                comp_active.remove(r)
+                        if not improved_any:
+                            break
 
         # Always keep C-terminal OXT up to date even when hydrogens are inactive
         place_oxt_atoms(system, residue_indexes=masked_bad_indexes, terminal_caps=caps)
@@ -1794,7 +2194,12 @@ def run_refinement(
         else:
             dirty_indexes = sorted(resampled_set)
 
-        update_ring_descriptors(system, ring_descriptors, residue_indexes=masked_bad_indexes)
+        update_ring_descriptors(
+            system,
+            ring_descriptors,
+            residue_indexes=masked_bad_indexes,
+            ring_descs_by_res=ring_descs_by_res,
+        )
 
         fix_mask.fill(False)
         iterations += 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import logging
 import os
@@ -31,7 +32,12 @@ from cgback.config import (
     validate_input_path,
     validate_output_path,
 )
-from cgback.dataloader import GraphDataloaderItem, collate_fn, collate_protein_batch
+from cgback.dataloader import (
+    GraphDataloaderItem,
+    collate_fn,
+    collate_protein_batch,
+    merge_graph_batches,
+)
 from cgback.dataset import EdgeBudgetBatchSampler, ProteinDataset
 from cgback.diffuser import Diffuser, GuidanceFn, _same_device, resolve_effective_precision
 from cgback.exceptions import (
@@ -524,6 +530,8 @@ class Backmapper:
         for batch_idx, batch in enumerate(batch_iter, start=1):
             batch_len = int(batch.num_h.shape[0])
             batch_res_indices = all_indexes[cursor : cursor + batch_len]
+            if self.device.type == "cuda" and type(dataset) is ProteinDataset:
+                batch = batch.pin_memory()
 
             if warm_start_noise and start_timestep is not None:
                 # Forward-noise aligned previous-frame coordinates to start_timestep (SDEdit)
@@ -595,6 +603,463 @@ class Backmapper:
 
         return out_coords
 
+    def _partition_protein_dataset(
+        self, dataset: ProteinDataset
+    ) -> tuple[list[list[int]], list[int]]:
+        n_items = len(dataset)
+        if n_items == 0:
+            return [], []
+        if self.config.max_edges is not None:
+            item_edges = dataset.edge_counts()
+            idx_lists = list(
+                EdgeBudgetBatchSampler(
+                    item_edges,
+                    max_graphs=self.config.batch_size,
+                    max_edges=self.config.max_edges,
+                )
+            )
+            sub_edges = [sum(item_edges[i] for i in idxs) for idxs in idx_lists]
+            return idx_lists, sub_edges
+        bs = self.config.batch_size
+        idx_lists = [
+            list(range(start, min(start + bs, n_items)))
+            for start in range(0, n_items, bs)
+        ]
+        return idx_lists, [0] * len(idx_lists)
+
+    @staticmethod
+    def _scatter_merged_coordinates(
+        batch: GraphDataloaderItem,
+        group: Sequence[tuple[int, int, list[int]]],
+        out_coords_list: Sequence[NDArray[np.float32]],
+    ) -> None:
+        xw_np = batch.xw.detach().cpu().numpy()
+        num_h_list = batch.num_h.detach().cpu().tolist()
+        num_u_list = batch.num_u.detach().cpu().tolist()
+        g_pos = 0
+        offset = 0
+        for item_slot, cursor, idxs in group:
+            out_coords = out_coords_list[item_slot]
+            res_idx = cursor
+            for _ in range(len(idxs)):
+                n_h = num_h_list[g_pos]
+                n_u = num_u_list[g_pos]
+                lower = offset
+                upper = offset + n_h
+                ca_pos = xw_np[upper]
+                out_coords[res_idx, 0] = xw_np[lower] - ca_pos
+                out_coords[res_idx, 1] = 0.0
+                out_coords[res_idx, 2:4] = xw_np[lower + 1 : lower + 3] - ca_pos
+                sidechain_len = n_h - 3
+                if sidechain_len > 0:
+                    out_coords[res_idx, 5 : 5 + sidechain_len] = xw_np[lower + 3 : upper] - ca_pos
+                res_idx += 1
+                offset += n_h + n_u
+                g_pos += 1
+
+    def _sample_datasets_batched(
+        self,
+        datasets: Sequence[ProteinDataset],
+        *,
+        model: Diffuser,
+        primary_steps: int,
+        mutates_primary_steps: bool,
+        effective_precision: str,
+        seeded: bool,
+        partitions: Sequence[tuple[list[list[int]], list[int]]] | None = None,
+        on_batch_step: BatchStepCallback | None = None,
+    ) -> list[NDArray[np.float32]]:
+        """Batch sub-batches across copies/frames while preserving per-sub-batch RNG draw order."""
+        out_coords_list: list[NDArray[np.float32]] = [
+            np.full((len(ds), 15, 3), np.nan, dtype=np.float32) for ds in datasets
+        ]
+        if not datasets:
+            return out_coords_list
+
+        if partitions is None:
+            partitions = [self._partition_protein_dataset(ds) for ds in datasets]
+
+        exec_plan: list[list[tuple[int, int, list[int]]]] = []
+        cur_group: list[tuple[int, int, list[int]]] = []
+        cur_graphs = 0
+        cur_edges = 0
+        max_graphs = self.config.batch_size
+        max_edges = self.config.max_edges
+        for k, ds in enumerate(datasets):
+            if len(ds) == 0:
+                continue
+            idx_lists, sub_edges = partitions[k]
+            cursor = 0
+            for idxs, s_edges in zip(idx_lists, sub_edges, strict=True):
+                g_cnt = len(idxs)
+                if cur_group and (
+                    cur_graphs + g_cnt > max_graphs
+                    or (max_edges is not None and cur_edges + s_edges > max_edges)
+                ):
+                    exec_plan.append(cur_group)
+                    cur_group = []
+                    cur_graphs = 0
+                    cur_edges = 0
+                cur_group.append((k, cursor, idxs))
+                cur_graphs += g_cnt
+                cur_edges += s_edges
+                cursor += g_cnt
+        if cur_group:
+            exec_plan.append(cur_group)
+
+        if not exec_plan:
+            return out_coords_list
+
+        total_exec_batches = len(exec_plan)
+        num_noise_steps = primary_steps - 1
+        sample_lock_ctx = self._lock if mutates_primary_steps else contextlib.nullcontext()
+        with sample_lock_ctx:
+            for exec_idx, group in enumerate(exec_plan, start=1):
+                sub_batches: list[GraphDataloaderItem] = []
+                step_noise_parts: list[torch.Tensor] = []
+                for k, _cursor, idxs in group:
+                    ds_k = datasets[k]
+                    b_item = collate_protein_batch(ds_k, idxs)
+                    sub_batches.append(b_item)
+                    if seeded and num_noise_steps > 0:
+                        gen_k = ds_k.generator
+                        assert gen_k is not None
+                        n_nodes = int(b_item.xw.shape[0])
+                        noises = [
+                            torch.randn((n_nodes, 3), dtype=b_item.xw.dtype, generator=gen_k)
+                            for _ in range(num_noise_steps)
+                        ]
+                        step_noise_parts.append(torch.stack(noises, dim=0))
+
+                merged_batch = merge_graph_batches(sub_batches)
+                if self.device.type == "cuda":
+                    merged_batch = merged_batch.pin_memory()
+                step_noise: torch.Tensor | None = (
+                    torch.cat(step_noise_parts, dim=1) if step_noise_parts else None
+                )
+                step_cb = (
+                    (
+                        lambda cur_s, tot_s, b=exec_idx: on_batch_step(
+                            b, total_exec_batches, cur_s, tot_s
+                        )
+                    )
+                    if on_batch_step is not None
+                    else None
+                )
+                denoised = model.sample(
+                    merged_batch,
+                    device=self.device,
+                    precision=effective_precision,
+                    generator=None,
+                    step_noise=step_noise,
+                    progress_callback=step_cb,
+                )
+                self._scatter_merged_coordinates(denoised, group, out_coords_list)
+
+        return out_coords_list
+
+    def _warn_isolated_single_residues(
+        self,
+        working_system: System,
+        ca_tree: cKDTree | None,
+        warnings_list: list[str],
+    ) -> None:
+        if not bool(np.any(working_system.heavy_mask)):
+            return
+        single_masked = np.flatnonzero(
+            working_system.heavy_mask & ((working_system.loc_types & 0b11) == 0b11)
+        )
+        if len(single_masked) == 0:
+            return
+        check_cutoff = (
+            self.config.custom_model.cutoff
+            if self.config.model == "C" and self.config.custom_model is not None
+            else 8.0
+        )
+        isolated_idxs: list[int] = []
+        ca_all = working_system.heavy_coordinates[:, _CA_SLOT, :]
+        if ca_tree is not None:
+            nbr_lists = ca_tree.query_ball_point(ca_all[single_masked], r=check_cutoff)
+            for r_i, nbrs in zip(single_masked.tolist(), nbr_lists, strict=True):
+                if sum(1 for nb in nbrs if nb != r_i) == 0:
+                    isolated_idxs.append(r_i)
+        else:
+            valid_ca: NDArray[np.bool_] = np.asarray(
+                np.isfinite(ca_all).all(axis=1), dtype=bool
+            )
+            for r_i in single_masked.tolist():
+                if not valid_ca[r_i]:
+                    continue
+                other_valid = valid_ca.copy()
+                other_valid[r_i] = False
+                if not np.any(other_valid):
+                    isolated_idxs.append(r_i)
+                else:
+                    dists = np.linalg.norm(ca_all[other_valid] - ca_all[r_i], axis=-1)
+                    if not np.any(dists <= check_cutoff):
+                        isolated_idxs.append(r_i)
+        if isolated_idxs:
+            iso_msg = (
+                f"Detected {len(isolated_idxs)} isolated single-residue (NTER|CTER) "
+                "segment(s) with no CA neighbors within cutoff; diffusion backmapping "
+                "on isolated 1-residue graphs is out-of-distribution and may produce "
+                "distorted geometry."
+            )
+            self.logger.warning(iso_msg)
+            warnings_list.append(iso_msg)
+
+    def _run_post_sampling_stages(
+        self,
+        working_system: System,
+        *,
+        gen: torch.Generator,
+        ca_tree: cKDTree | None,
+        initial_caps: TerminalCaps,
+        effective_precision: str,
+        used_seed: int | None,
+        eff_skip_sampling: bool,
+        eff_skip_h: bool,
+        eff_ref: RefinementConfig,
+        eff_min: MinimizationConfig,
+        eff_keep: bool,
+        out_path: Path | None,
+        warnings_list: list[str],
+        timings: dict[str, float],
+        eff_start_step: int | None = None,
+        intermediate_files: list[str] | None = None,
+        write_intermediate_fn: Callable[[System, str], None] | None = None,
+        on_stage: StageCallback | None = None,
+        on_refine_iter: Callable[[dict[str, Any]], None] | None = None,
+        min_session_cache: dict[Any, Any] | None = None,
+    ) -> BackmapReport:
+        # 3. Hydrogen & OXT placement
+        t0 = time.perf_counter()
+        if not eff_skip_h:
+            update_hydrogen_coordinates(
+                working_system,
+                place_oxt=True,
+                overwrite_masked_oxt=not eff_skip_sampling,
+                terminal_caps=initial_caps,
+            )
+            if write_intermediate_fn is not None:
+                write_intermediate_fn(working_system, "#2-ADD-HYDROGEN")
+        else:
+            place_oxt_atoms(
+                working_system,
+                overwrite_masked=not eff_skip_sampling,
+                terminal_caps=initial_caps,
+            )
+        timings["hydrogens"] = time.perf_counter() - t0
+        if on_stage is not None:
+            on_stage(
+                "hydrogens",
+                {
+                    "skipped": eff_skip_h,
+                    "num_hydrogens": working_system.num_hydrogen_atoms,
+                    "elapsed": timings["hydrogens"],
+                },
+            )
+
+        # 4. Iterative structure fixing
+        t0 = time.perf_counter()
+        refine_iters = 0
+        refine_converged = True
+        quality: QualityReport
+        if eff_ref.enabled:
+            with self._lock:
+                fix_model, fix_cutoff, fix_default_steps = self._ensure_fix_model(eff_ref)
+                needs_step_lock = fix_model.num_timesteps != fix_default_steps or (
+                    self._effective_fix_model_name(eff_ref) == self.config.model
+                    and self.config.num_timesteps is not None
+                    and self.config.num_timesteps != fix_default_steps
+                )
+            refine_lock_ctx = self._lock if needs_step_lock else contextlib.nullcontext()
+            with refine_lock_ctx:
+                prev_steps = fix_model.num_timesteps
+                if prev_steps != fix_default_steps:
+                    fix_model.num_timesteps = fix_default_steps
+                try:
+                    refine_iters, refine_converged, quality = run_refinement(
+                        working_system,
+                        config=eff_ref,
+                        fix_model=fix_model,
+                        fix_cutoff=fix_cutoff,
+                        device=self.device,
+                        batch_size=self.config.batch_size,
+                        max_edges=self.config.max_edges,
+                        precision=effective_precision,
+                        generator=gen,
+                        ca_tree=ca_tree,
+                        skip_add_hydrogen=eff_skip_h,
+                        keep_intermediate=eff_keep,
+                        output_path=out_path,
+                        write_intermediate=write_intermediate_fn
+                        if (eff_keep and out_path is not None)
+                        else None,
+                        denoise_fn=lambda ds, model, guidance_factory=None: self._denoise_dataset_streaming(
+                            ds,
+                            model=model,
+                            generator=gen,
+                            precision=effective_precision,
+                            guidance_factory=guidance_factory,
+                        ),
+                        logger=self.logger,
+                        on_iteration=on_refine_iter,
+                        terminal_caps=initial_caps,
+                    )
+                finally:
+                    if fix_model.num_timesteps != prev_steps:
+                        fix_model.num_timesteps = prev_steps
+            if not refine_converged:
+                if refine_iters < eff_ref.max_iterations:
+                    early_msg = (
+                        f"Structure refinement stopped early after {refine_iters} iteration(s) "
+                        "with unresolved unfixable artifact(s)."
+                    )
+                    self.logger.warning(early_msg)
+                    warnings_list.append(early_msg)
+                else:
+                    warnings_list.append(
+                        f"Refinement reached max_iterations={eff_ref.max_iterations} with "
+                        f"{quality.total_artifacts} unresolved artifact(s)."
+                    )
+        else:
+            quality = check_quality(
+                working_system,
+                check_clashes=eff_ref.check_clashes,
+                check_hetatm=eff_ref.check_hetatm,
+                check_peptide_geometry=eff_ref.check_peptide_geometry,
+                ca_tree=ca_tree,
+                terminal_caps=initial_caps,
+            )
+        timings["refine"] = time.perf_counter() - t0
+        if on_stage is not None:
+            on_stage(
+                "refine",
+                {
+                    "skipped": not eff_ref.enabled,
+                    "iterations": refine_iters,
+                    "converged": refine_converged,
+                    "quality": quality,
+                    "elapsed": timings["refine"],
+                },
+            )
+
+        # 5. OpenMM energy minimization
+        t0 = time.perf_counter()
+        min_ran = False
+        min_result: MinimizationResult | None = None
+        if eff_min.enabled:
+            h_ok, h_reason = _has_complete_hydrogens_for_minimization(
+                working_system,
+                skip_add_hydrogen=eff_skip_h,
+                terminal_caps=initial_caps,
+            )
+            if not h_ok:
+                assert h_reason is not None
+                self.logger.warning(h_reason)
+                warnings_list.append(h_reason)
+            else:
+                if min_session_cache is not None:
+                    min_result = minimize_energy(
+                        working_system,
+                        cutoff=eff_min.cutoff,
+                        iterations=eff_min.max_iterations,
+                        tolerance=eff_min.tolerance,
+                        log_interval=eff_min.log_interval,
+                        ignore_existing=eff_min.ignore_existing,
+                        device=eff_min.device,
+                        logger=self.logger,
+                        force_field=eff_min.force_field,
+                        solvent=eff_min.solvent,
+                        ca_restraint=eff_min.ca_restraint,
+                        pbc=eff_min.pbc,
+                        hetatm_obstacles=eff_min.hetatm_obstacles,
+                        _session_cache=min_session_cache,
+                    )
+                else:
+                    min_result = minimize_energy(
+                        working_system,
+                        cutoff=eff_min.cutoff,
+                        iterations=eff_min.max_iterations,
+                        tolerance=eff_min.tolerance,
+                        log_interval=eff_min.log_interval,
+                        ignore_existing=eff_min.ignore_existing,
+                        device=eff_min.device,
+                        logger=self.logger,
+                        force_field=eff_min.force_field,
+                        solvent=eff_min.solvent,
+                        ca_restraint=eff_min.ca_restraint,
+                        pbc=eff_min.pbc,
+                        hetatm_obstacles=eff_min.hetatm_obstacles,
+                    )
+                min_ran = True
+                if min_result.skipped_single_residues > 0:
+                    warnings_list.append(
+                        f"Excluded {min_result.skipped_single_residues} isolated single-residue "
+                        "fragment(s) from OpenMM minimization (no single-residue AMBER template); "
+                        "their coordinates remain fixed."
+                    )
+                # Refresh quality metrics after minimization
+                quality = check_quality(
+                    working_system,
+                    check_clashes=eff_ref.check_clashes,
+                    check_hetatm=eff_ref.check_hetatm,
+                    check_peptide_geometry=eff_ref.check_peptide_geometry,
+                    ca_tree=(ca_tree if eff_min.ca_restraint == "frozen" else None),
+                    terminal_caps=initial_caps,
+                )
+        timings["minimize"] = time.perf_counter() - t0
+        if on_stage is not None and eff_min.enabled:
+            on_stage(
+                "minimize",
+                {
+                    "ran": min_ran,
+                    "force_field": eff_min.force_field,
+                    "solvent": eff_min.solvent,
+                    "initial_energy_kj": min_result.initial_energy_kj if min_result else None,
+                    "final_energy_kj": min_result.final_energy_kj if min_result else None,
+                    "platform": min_result.platform if min_result else None,
+                    "elapsed": timings["minimize"],
+                },
+            )
+
+        if eff_ref.strict and not quality.is_clean:
+            raise RefinementError(
+                f"Structure quality check failed in strict mode with {quality.total_artifacts} "
+                f"artifact(s) and {quality.num_unfixable_ca_clashes} unfixable CA clash(es) "
+                f"(clashes={quality.num_clashes}, penetrations={quality.num_ring_penetrations}, "
+                f"chirality={quality.num_chirality_errors}, peptide={quality.num_peptide_errors}, "
+                f"bonds={quality.num_bond_errors})."
+            )
+
+        # 6. Write output
+        t0 = time.perf_counter()
+        if out_path is not None:
+            self.write_system(working_system, out_path)
+        timings["write"] = time.perf_counter() - t0
+        if on_stage is not None and out_path is not None:
+            on_stage("write", {"output_path": str(out_path), "elapsed": timings["write"]})
+
+        return BackmapReport(
+            model=self.config.model,
+            fix_model=self._effective_fix_model_name(eff_ref),
+            device=str(self.device),
+            precision=effective_precision,
+            seed=used_seed,
+            warm_start_step_used=eff_start_step,
+            num_frames=1,
+            refinement_iterations=refine_iters,
+            refinement_converged=refine_converged,
+            minimization_ran=min_ran,
+            minimization_initial_energy_kj=min_result.initial_energy_kj if min_result else None,
+            minimization_final_energy_kj=min_result.final_energy_kj if min_result else None,
+            timings_s={k: round(v, 4) for k, v in timings.items()},
+            quality=quality,
+            warnings=warnings_list,
+            intermediate_files=intermediate_files if intermediate_files is not None else [],
+        )
+
     def load_system(self, input_path: str | Path) -> System:
         path = validate_input_path(input_path)
         if path.exists() and path.is_dir():
@@ -655,6 +1120,7 @@ class Backmapper:
         on_stage: StageCallback | None = None,
         on_batch_step: BatchStepCallback | None = None,
         on_refine_iter: Callable[[dict[str, Any]], None] | None = None,
+        _min_session_cache: dict[Any, Any] | None = None,
     ) -> tuple[System, BackmapReport]:
         if output_path is not None:
             out_path: Path | None = validate_output_path(output_path)
@@ -721,47 +1187,8 @@ class Backmapper:
             ca_tree = self._build_ca_tree(working_system)
         timings["setup"] = time.perf_counter() - t0
 
-        if (not eff_skip_sampling or eff_ref.enabled) and bool(np.any(working_system.heavy_mask)):
-            single_masked = np.flatnonzero(
-                working_system.heavy_mask & ((working_system.loc_types & 0b11) == 0b11)
-            )
-            if len(single_masked) > 0:
-                check_cutoff = (
-                    self.config.custom_model.cutoff
-                    if self.config.model == "C" and self.config.custom_model is not None
-                    else 8.0
-                )
-                isolated_idxs: list[int] = []
-                ca_all = working_system.heavy_coordinates[:, _CA_SLOT, :]
-                if ca_tree is not None:
-                    nbr_lists = ca_tree.query_ball_point(ca_all[single_masked], r=check_cutoff)
-                    for r_i, nbrs in zip(single_masked.tolist(), nbr_lists, strict=True):
-                        if sum(1 for nb in nbrs if nb != r_i) == 0:
-                            isolated_idxs.append(r_i)
-                else:
-                    valid_ca: NDArray[np.bool_] = np.asarray(
-                        np.isfinite(ca_all).all(axis=1), dtype=bool
-                    )
-                    for r_i in single_masked.tolist():
-                        if not valid_ca[r_i]:
-                            continue
-                        other_valid = valid_ca.copy()
-                        other_valid[r_i] = False
-                        if not np.any(other_valid):
-                            isolated_idxs.append(r_i)
-                        else:
-                            dists = np.linalg.norm(ca_all[other_valid] - ca_all[r_i], axis=-1)
-                            if not np.any(dists <= check_cutoff):
-                                isolated_idxs.append(r_i)
-                if isolated_idxs:
-                    iso_msg = (
-                        f"Detected {len(isolated_idxs)} isolated single-residue (NTER|CTER) "
-                        "segment(s) with no CA neighbors within cutoff; diffusion backmapping "
-                        "on isolated 1-residue graphs is out-of-distribution and may produce "
-                        "distorted geometry."
-                    )
-                    self.logger.warning(iso_msg)
-                    warnings_list.append(iso_msg)
+        if not eff_skip_sampling or eff_ref.enabled:
+            self._warn_isolated_single_residues(working_system, ca_tree, warnings_list)
 
         if eff_skip_sampling and bool(np.any(working_system.heavy_mask)) and eff_ref.enabled:
             skip_msg = (
@@ -865,213 +1292,27 @@ class Backmapper:
                 },
             )
 
-        # 3. Hydrogen & OXT placement
-        t0 = time.perf_counter()
-        if not eff_skip_h:
-            update_hydrogen_coordinates(
-                working_system,
-                place_oxt=True,
-                overwrite_masked_oxt=not eff_skip_sampling,
-                terminal_caps=initial_caps,
-            )
-            _write_inter(working_system, "#2-ADD-HYDROGEN")
-        else:
-            place_oxt_atoms(
-                working_system,
-                overwrite_masked=not eff_skip_sampling,
-                terminal_caps=initial_caps,
-            )
-        timings["hydrogens"] = time.perf_counter() - t0
-        if on_stage is not None:
-            on_stage(
-                "hydrogens",
-                {
-                    "skipped": eff_skip_h,
-                    "num_hydrogens": working_system.num_hydrogen_atoms,
-                    "elapsed": timings["hydrogens"],
-                },
-            )
-
-        # 4. Iterative structure fixing
-        t0 = time.perf_counter()
-        refine_iters = 0
-        refine_converged = True
-        quality: QualityReport
-        if eff_ref.enabled:
-            with self._lock:
-                fix_model, fix_cutoff, fix_default_steps = self._ensure_fix_model(eff_ref)
-                needs_step_lock = fix_model.num_timesteps != fix_default_steps or (
-                    self._effective_fix_model_name(eff_ref) == self.config.model
-                    and self.config.num_timesteps is not None
-                    and self.config.num_timesteps != fix_default_steps
-                )
-            refine_lock_ctx = self._lock if needs_step_lock else contextlib.nullcontext()
-            with refine_lock_ctx:
-                prev_steps = fix_model.num_timesteps
-                if prev_steps != fix_default_steps:
-                    fix_model.num_timesteps = fix_default_steps
-                try:
-                    refine_iters, refine_converged, quality = run_refinement(
-                        working_system,
-                        config=eff_ref,
-                        fix_model=fix_model,
-                        fix_cutoff=fix_cutoff,
-                        device=self.device,
-                        batch_size=self.config.batch_size,
-                        max_edges=self.config.max_edges,
-                        precision=effective_precision,
-                        generator=gen,
-                        ca_tree=ca_tree,
-                        skip_add_hydrogen=eff_skip_h,
-                        keep_intermediate=eff_keep,
-                        output_path=out_path,
-                        write_intermediate=_write_inter
-                        if (eff_keep and out_path is not None)
-                        else None,
-                        denoise_fn=lambda ds, model, guidance_factory=None: self._denoise_dataset_streaming(
-                            ds,
-                            model=model,
-                            generator=gen,
-                            precision=effective_precision,
-                            guidance_factory=guidance_factory,
-                        ),
-                        logger=self.logger,
-                        on_iteration=on_refine_iter,
-                        terminal_caps=initial_caps,
-                    )
-                finally:
-                    if fix_model.num_timesteps != prev_steps:
-                        fix_model.num_timesteps = prev_steps
-            if not refine_converged:
-                if refine_iters < eff_ref.max_iterations:
-                    early_msg = (
-                        f"Structure refinement stopped early after {refine_iters} iteration(s) "
-                        "with unresolved unfixable artifact(s)."
-                    )
-                    self.logger.warning(early_msg)
-                    warnings_list.append(early_msg)
-                else:
-                    warnings_list.append(
-                        f"Refinement reached max_iterations={eff_ref.max_iterations} with "
-                        f"{quality.total_artifacts} unresolved artifact(s)."
-                    )
-        else:
-            quality = check_quality(
-                working_system,
-                check_clashes=eff_ref.check_clashes,
-                check_hetatm=eff_ref.check_hetatm,
-                check_peptide_geometry=eff_ref.check_peptide_geometry,
-                ca_tree=ca_tree,
-                terminal_caps=initial_caps,
-            )
-        timings["refine"] = time.perf_counter() - t0
-        if on_stage is not None:
-            on_stage(
-                "refine",
-                {
-                    "skipped": not eff_ref.enabled,
-                    "iterations": refine_iters,
-                    "converged": refine_converged,
-                    "quality": quality,
-                    "elapsed": timings["refine"],
-                },
-            )
-
-        # 5. OpenMM energy minimization
-        t0 = time.perf_counter()
-        min_ran = False
-        min_result: MinimizationResult | None = None
-        if eff_min.enabled:
-            h_ok, h_reason = _has_complete_hydrogens_for_minimization(
-                working_system,
-                skip_add_hydrogen=eff_skip_h,
-                terminal_caps=initial_caps,
-            )
-            if not h_ok:
-                assert h_reason is not None
-                self.logger.warning(h_reason)
-                warnings_list.append(h_reason)
-            else:
-                min_result = minimize_energy(
-                    working_system,
-                    cutoff=eff_min.cutoff,
-                    iterations=eff_min.max_iterations,
-                    tolerance=eff_min.tolerance,
-                    log_interval=eff_min.log_interval,
-                    ignore_existing=eff_min.ignore_existing,
-                    device=eff_min.device,
-                    logger=self.logger,
-                    force_field=eff_min.force_field,
-                    solvent=eff_min.solvent,
-                    ca_restraint=eff_min.ca_restraint,
-                    pbc=eff_min.pbc,
-                    hetatm_obstacles=eff_min.hetatm_obstacles,
-                )
-                min_ran = True
-                if min_result.skipped_single_residues > 0:
-                    warnings_list.append(
-                        f"Excluded {min_result.skipped_single_residues} isolated single-residue "
-                        "fragment(s) from OpenMM minimization (no single-residue AMBER template); "
-                        "their coordinates remain fixed."
-                    )
-                # Refresh quality metrics after minimization
-                quality = check_quality(
-                    working_system,
-                    check_clashes=eff_ref.check_clashes,
-                    check_hetatm=eff_ref.check_hetatm,
-                    check_peptide_geometry=eff_ref.check_peptide_geometry,
-                    ca_tree=(ca_tree if eff_min.ca_restraint == "frozen" else None),
-                    terminal_caps=initial_caps,
-                )
-        timings["minimize"] = time.perf_counter() - t0
-        if on_stage is not None and eff_min.enabled:
-            on_stage(
-                "minimize",
-                {
-                    "ran": min_ran,
-                    "force_field": eff_min.force_field,
-                    "solvent": eff_min.solvent,
-                    "initial_energy_kj": min_result.initial_energy_kj if min_result else None,
-                    "final_energy_kj": min_result.final_energy_kj if min_result else None,
-                    "platform": min_result.platform if min_result else None,
-                    "elapsed": timings["minimize"],
-                },
-            )
-
-        if eff_ref.strict and not quality.is_clean:
-            raise RefinementError(
-                f"Structure quality check failed in strict mode with {quality.total_artifacts} "
-                f"artifact(s) and {quality.num_unfixable_ca_clashes} unfixable CA clash(es) "
-                f"(clashes={quality.num_clashes}, penetrations={quality.num_ring_penetrations}, "
-                f"chirality={quality.num_chirality_errors}, peptide={quality.num_peptide_errors}, "
-                f"bonds={quality.num_bond_errors})."
-            )
-
-        # 6. Write output
-        t0 = time.perf_counter()
-        if out_path is not None:
-            self.write_system(working_system, out_path)
-        timings["write"] = time.perf_counter() - t0
-        if on_stage is not None and out_path is not None:
-            on_stage("write", {"output_path": str(out_path), "elapsed": timings["write"]})
-
-        report = BackmapReport(
-            model=self.config.model,
-            fix_model=self._effective_fix_model_name(eff_ref),
-            device=str(self.device),
-            precision=effective_precision,
-            seed=used_seed,
-            warm_start_step_used=eff_start_step,
-            num_frames=1,
-            refinement_iterations=refine_iters,
-            refinement_converged=refine_converged,
-            minimization_ran=min_ran,
-            minimization_initial_energy_kj=min_result.initial_energy_kj if min_result else None,
-            minimization_final_energy_kj=min_result.final_energy_kj if min_result else None,
-            timings_s={k: round(v, 4) for k, v in timings.items()},
-            quality=quality,
-            warnings=warnings_list,
+        report = self._run_post_sampling_stages(
+            working_system,
+            gen=gen,
+            ca_tree=ca_tree,
+            initial_caps=initial_caps,
+            effective_precision=effective_precision,
+            used_seed=used_seed,
+            eff_skip_sampling=eff_skip_sampling,
+            eff_skip_h=eff_skip_h,
+            eff_ref=eff_ref,
+            eff_min=eff_min,
+            eff_keep=eff_keep,
+            out_path=out_path,
+            warnings_list=warnings_list,
+            timings=timings,
+            eff_start_step=eff_start_step,
             intermediate_files=intermediate_files,
+            write_intermediate_fn=_write_inter,
+            on_stage=on_stage,
+            on_refine_iter=on_refine_iter,
+            min_session_cache=_min_session_cache,
         )
         self.last_report = report
         return working_system, report
@@ -1175,6 +1416,20 @@ class Backmapper:
             self.logger.warning(
                 "Intermediate files (-k/--keep) are not written in multi-sample (--num-samples > 1) mode."
             )
+        eff_ignore = self.config.ignore_existing if ignore_existing is None else bool(ignore_existing)
+        eff_skip_sampling = (
+            self.config.skip_sampling if skip_sampling is None else bool(skip_sampling)
+        )
+        eff_skip_h = (
+            self.config.skip_add_hydrogen if skip_add_hydrogen is None else bool(skip_add_hydrogen)
+        )
+        eff_ref = self.config.refinement if refinement is None else refinement
+        eff_min = self.config.minimization if minimization is None else minimization
+        if eff_min.enabled and not _resolve_openmm_enabled():
+            raise MinimizationError(
+                "Please install cgback with OpenMM support to perform energy minimization."
+            )
+
         samples: list[System] = []
         last_report: BackmapReport | None = None
         worst_quality: QualityReport | None = None
@@ -1192,38 +1447,193 @@ class Backmapper:
         any_min_ran = False
         min_init_energies: list[float] = []
         min_final_energies: list[float] = []
-        for k in range(num_samples):
-            sample_seed = ((base_seed + k) & 0xFFFFFFFFFFFFFFFF) if base_seed is not None else None
-            sys_k, rep_k = self.backmap_with_report(
-                system,
-                inplace=False,
-                seed=sample_seed,
-                ignore_existing=ignore_existing,
-                skip_sampling=skip_sampling,
-                skip_add_hydrogen=skip_add_hydrogen,
-                refinement=refinement,
-                minimization=minimization,
-                keep_intermediate_files=False,
-                output_path=None,
-                on_batch_step=on_batch_step,
-            )
-            samples.append(sys_k)
-            last_report = rep_k
-            if _is_worse_quality(rep_k.quality, worst_quality):
-                worst_quality = rep_k.quality
-            total_iters += rep_k.refinement_iterations
-            all_converged = all_converged and rep_k.refinement_converged
-            all_warnings.extend(rep_k.warnings)
-            if rep_k.minimization_ran:
-                any_min_ran = True
-                if rep_k.minimization_initial_energy_kj is not None:
-                    min_init_energies.append(rep_k.minimization_initial_energy_kj)
-                if rep_k.minimization_final_energy_kj is not None:
-                    min_final_energies.append(rep_k.minimization_final_energy_kj)
-            for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
-                total_timings[tk] += rep_k.timings_s.get(tk, 0.0)
-            if on_sample is not None:
-                on_sample(k + 1, num_samples, rep_k)
+
+        has_sampling_targets = len(system) > 0 and (eff_ignore or bool(np.any(system.heavy_mask)))
+        min_session_cache: dict[Any, Any] | None = {} if eff_min.enabled else None
+        try:
+            if (
+                "backmap_with_report" in self.__dict__
+                or eff_skip_sampling
+                or not has_sampling_targets
+            ):
+                use_cache_kw = (
+                    "backmap_with_report" not in self.__dict__ and min_session_cache is not None
+                )
+                for k in range(num_samples):
+                    sample_seed = (
+                        ((base_seed + k) & 0xFFFFFFFFFFFFFFFF) if base_seed is not None else None
+                    )
+                    if use_cache_kw:
+                        sys_k, rep_k = self.backmap_with_report(
+                            system,
+                            inplace=False,
+                            seed=sample_seed,
+                            ignore_existing=ignore_existing,
+                            skip_sampling=skip_sampling,
+                            skip_add_hydrogen=skip_add_hydrogen,
+                            refinement=refinement,
+                            minimization=minimization,
+                            keep_intermediate_files=False,
+                            output_path=None,
+                            on_batch_step=on_batch_step,
+                            _min_session_cache=min_session_cache,
+                        )
+                    else:
+                        sys_k, rep_k = self.backmap_with_report(
+                            system,
+                            inplace=False,
+                            seed=sample_seed,
+                            ignore_existing=ignore_existing,
+                            skip_sampling=skip_sampling,
+                            skip_add_hydrogen=skip_add_hydrogen,
+                            refinement=refinement,
+                            minimization=minimization,
+                            keep_intermediate_files=False,
+                            output_path=None,
+                            on_batch_step=on_batch_step,
+                        )
+                    samples.append(sys_k)
+                    last_report = rep_k
+                    if _is_worse_quality(rep_k.quality, worst_quality):
+                        worst_quality = rep_k.quality
+                    total_iters += rep_k.refinement_iterations
+                    all_converged = all_converged and rep_k.refinement_converged
+                    all_warnings.extend(rep_k.warnings)
+                    if rep_k.minimization_ran:
+                        any_min_ran = True
+                        if rep_k.minimization_initial_energy_kj is not None:
+                            min_init_energies.append(rep_k.minimization_initial_energy_kj)
+                        if rep_k.minimization_final_energy_kj is not None:
+                            min_final_energies.append(rep_k.minimization_final_energy_kj)
+                    for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
+                        total_timings[tk] += rep_k.timings_s.get(tk, 0.0)
+                    if on_sample is not None:
+                        on_sample(k + 1, num_samples, rep_k)
+            else:
+                # Cross-sample batched Stage 2 sampling with exact per-sample RNG parity
+                t_setup0 = time.perf_counter()
+                base_sys = system.clone()
+                effective_precision = resolve_effective_precision(self.device, self.config.precision)
+                base_warnings: list[str] = []
+                if effective_precision != self.config.precision:
+                    prec_msg = (
+                        f"Precision '{self.config.precision}' is not supported on device '{self.device.type}'; "
+                        f"falling back to '{effective_precision}'."
+                    )
+                    self.logger.warning(prec_msg)
+                    base_warnings.append(prec_msg)
+
+                if eff_ignore:
+                    self._apply_ignore_existing(base_sys)
+                initial_caps = detect_terminal_caps(base_sys)
+                ca_tree = self._build_ca_tree(base_sys)
+                setup_elapsed = time.perf_counter() - t_setup0
+                self._warn_isolated_single_residues(base_sys, ca_tree, base_warnings)
+
+                sampling_indexes = np.flatnonzero(base_sys.heavy_mask)
+                sample_seeds: list[int | None] = [
+                    ((base_seed + k) & 0xFFFFFFFFFFFFFFFF) if base_seed is not None else None
+                    for k in range(num_samples)
+                ]
+                sample_gens: list[torch.Generator] = [
+                    self._make_generator(s, device=self.device) for s in sample_seeds
+                ]
+
+                t_samp0 = time.perf_counter()
+                with self._lock:
+                    primary_model, primary_cutoff = self._ensure_primary_model()
+                    primary_steps = int(primary_model.num_timesteps)
+                    mutates_primary_steps = (
+                        self.config.num_timesteps is not None
+                        and self._default_timesteps is not None
+                        and self.config.num_timesteps != self._default_timesteps
+                    )
+                try:
+                    template_ds = ProteinDataset(
+                        base_sys,
+                        primary_cutoff,
+                        indexes=sampling_indexes,
+                        noise=True,
+                        tree=ca_tree,
+                        generator=sample_gens[0],
+                    )
+                except ValueError as exc:
+                    raise InputFileError(str(exc)) from exc
+
+                datasets: list[ProteinDataset] = [template_ds]
+                for k in range(1, num_samples):
+                    ds_k = copy.copy(template_ds)
+                    ds_k.generator = sample_gens[k]
+                    datasets.append(ds_k)
+                shared_part = self._partition_protein_dataset(template_ds)
+                coords_list = self._sample_datasets_batched(
+                    datasets,
+                    model=primary_model,
+                    primary_steps=primary_steps,
+                    mutates_primary_steps=mutates_primary_steps,
+                    effective_precision=effective_precision,
+                    seeded=(base_seed is not None),
+                    partitions=[shared_part] * num_samples,
+                    on_batch_step=on_batch_step,
+                )
+                sample_elapsed = time.perf_counter() - t_samp0
+
+                ca_anchor = base_sys.heavy_coordinates[sampling_indexes, 1:2, :]
+                for k in range(num_samples):
+                    sys_k = base_sys.clone()
+                    new_coords = coords_list[k] + ca_anchor
+                    sys_k.heavy_coordinates[sampling_indexes] = new_coords
+                    place_oxt_atoms(
+                        sys_k,
+                        residue_indexes=sampling_indexes,
+                        terminal_caps=initial_caps,
+                    )
+                    warnings_k = list(base_warnings)
+                    timings_k: dict[str, float] = {
+                        "setup": setup_elapsed / num_samples,
+                        "sample": sample_elapsed / num_samples,
+                        "hydrogens": 0.0,
+                        "refine": 0.0,
+                        "minimize": 0.0,
+                        "write": 0.0,
+                    }
+                    rep_k = self._run_post_sampling_stages(
+                        sys_k,
+                        gen=sample_gens[k],
+                        ca_tree=ca_tree,
+                        initial_caps=initial_caps,
+                        effective_precision=effective_precision,
+                        used_seed=sample_seeds[k],
+                        eff_skip_sampling=eff_skip_sampling,
+                        eff_skip_h=eff_skip_h,
+                        eff_ref=eff_ref,
+                        eff_min=eff_min,
+                        eff_keep=False,
+                        out_path=None,
+                        warnings_list=warnings_k,
+                        timings=timings_k,
+                        min_session_cache=min_session_cache,
+                    )
+                    samples.append(sys_k)
+                    last_report = rep_k
+                    if _is_worse_quality(rep_k.quality, worst_quality):
+                        worst_quality = rep_k.quality
+                    total_iters += rep_k.refinement_iterations
+                    all_converged = all_converged and rep_k.refinement_converged
+                    all_warnings.extend(rep_k.warnings)
+                    if rep_k.minimization_ran:
+                        any_min_ran = True
+                        if rep_k.minimization_initial_energy_kj is not None:
+                            min_init_energies.append(rep_k.minimization_initial_energy_kj)
+                        if rep_k.minimization_final_energy_kj is not None:
+                            min_final_energies.append(rep_k.minimization_final_energy_kj)
+                    for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
+                        total_timings[tk] += rep_k.timings_s.get(tk, 0.0)
+                    if on_sample is not None:
+                        on_sample(k + 1, num_samples, rep_k)
+        finally:
+            if min_session_cache is not None:
+                min_session_cache.clear()
 
         w0 = time.perf_counter()
         fmt = structure_format_from_path(out_path)
@@ -1288,7 +1698,15 @@ class Backmapper:
             if (temporal_coherence and warm_start_step is None)
             else (int(warm_start_step) if warm_start_step is not None else None)
         )
+        eff_ignore = self.config.ignore_existing if ignore_existing is None else bool(ignore_existing)
+        eff_skip_sampling = (
+            self.config.skip_sampling if skip_sampling is None else bool(skip_sampling)
+        )
+        eff_skip_h = (
+            self.config.skip_add_hydrogen if skip_add_hydrogen is None else bool(skip_add_hydrogen)
+        )
         eff_ref = self.config.refinement if refinement is None else refinement
+        eff_min = self.config.minimization if minimization is None else minimization
 
         if self.config.keep_intermediate_files:
             self.logger.warning(
@@ -1324,44 +1742,318 @@ class Backmapper:
             chain_break_cutoff=self.config.chain_break_cutoff,
             logger=self.logger,
         )
-        for pos, (_frame_idx, frame_sys) in enumerate(frame_iter):
-            frame_seed = (
-                ((base_seed + pos) & 0xFFFFFFFFFFFFFFFF) if base_seed is not None else None
+        if eff_min.enabled and not _resolve_openmm_enabled():
+            raise MinimizationError(
+                "Please install cgback with OpenMM support to perform energy minimization."
             )
-            out_sys, rep = self.backmap_with_report(
-                frame_sys,
-                inplace=True,
-                seed=frame_seed,
-                ignore_existing=ignore_existing,
-                skip_sampling=skip_sampling,
-                skip_add_hydrogen=skip_add_hydrogen,
-                refinement=refinement,
-                minimization=minimization,
-                keep_intermediate_files=False,
-                output_path=None,
-                warm_start_from=prev_sys if temporal_coherence else None,
-                warm_start_step=eff_warm_step if (temporal_coherence and prev_sys is not None) else None,
-            )
-            results.append(out_sys)
-            prev_sys = out_sys
-            last_rep = rep
-            if rep.warm_start_step_used is not None:
-                last_warm_step_used = rep.warm_start_step_used
-            if _is_worse_quality(rep.quality, worst_quality):
-                worst_quality = rep.quality
-            total_iters += rep.refinement_iterations
-            all_converged = all_converged and rep.refinement_converged
-            all_warnings.extend(rep.warnings)
-            if rep.minimization_ran:
-                any_min_ran = True
-                if rep.minimization_initial_energy_kj is not None:
-                    min_init_energies.append(rep.minimization_initial_energy_kj)
-                if rep.minimization_final_energy_kj is not None:
-                    min_final_energies.append(rep.minimization_final_energy_kj)
-            for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
-                total_timings[tk] += rep.timings_s.get(tk, 0.0)
-            if on_frame is not None:
-                on_frame(pos + 1, 0, rep)
+
+        min_session_cache: dict[Any, Any] | None = {} if eff_min.enabled else None
+        try:
+            if (
+                temporal_coherence
+                or "backmap_with_report" in self.__dict__
+                or eff_skip_sampling
+            ):
+                use_cache_kw = (
+                    "backmap_with_report" not in self.__dict__ and min_session_cache is not None
+                )
+                for pos, (_frame_idx, frame_sys) in enumerate(frame_iter):
+                    frame_seed = (
+                        ((base_seed + pos) & 0xFFFFFFFFFFFFFFFF) if base_seed is not None else None
+                    )
+                    if use_cache_kw:
+                        out_sys, rep = self.backmap_with_report(
+                            frame_sys,
+                            inplace=True,
+                            seed=frame_seed,
+                            ignore_existing=ignore_existing,
+                            skip_sampling=skip_sampling,
+                            skip_add_hydrogen=skip_add_hydrogen,
+                            refinement=refinement,
+                            minimization=minimization,
+                            keep_intermediate_files=False,
+                            output_path=None,
+                            warm_start_from=prev_sys if temporal_coherence else None,
+                            warm_start_step=eff_warm_step
+                            if (temporal_coherence and prev_sys is not None)
+                            else None,
+                            _min_session_cache=min_session_cache,
+                        )
+                    else:
+                        out_sys, rep = self.backmap_with_report(
+                            frame_sys,
+                            inplace=True,
+                            seed=frame_seed,
+                            ignore_existing=ignore_existing,
+                            skip_sampling=skip_sampling,
+                            skip_add_hydrogen=skip_add_hydrogen,
+                            refinement=refinement,
+                            minimization=minimization,
+                            keep_intermediate_files=False,
+                            output_path=None,
+                            warm_start_from=prev_sys if temporal_coherence else None,
+                            warm_start_step=eff_warm_step
+                            if (temporal_coherence and prev_sys is not None)
+                            else None,
+                        )
+                    results.append(out_sys)
+                    prev_sys = out_sys
+                    last_rep = rep
+                    if rep.warm_start_step_used is not None:
+                        last_warm_step_used = rep.warm_start_step_used
+                    if _is_worse_quality(rep.quality, worst_quality):
+                        worst_quality = rep.quality
+                    total_iters += rep.refinement_iterations
+                    all_converged = all_converged and rep.refinement_converged
+                    all_warnings.extend(rep.warnings)
+                    if rep.minimization_ran:
+                        any_min_ran = True
+                        if rep.minimization_initial_energy_kj is not None:
+                            min_init_energies.append(rep.minimization_initial_energy_kj)
+                        if rep.minimization_final_energy_kj is not None:
+                            min_final_energies.append(rep.minimization_final_energy_kj)
+                    for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
+                        total_timings[tk] += rep.timings_s.get(tk, 0.0)
+                    if on_frame is not None:
+                        on_frame(pos + 1, 0, rep)
+            else:
+                effective_precision = resolve_effective_precision(self.device, self.config.precision)
+                primary_model: Diffuser | None = None
+                primary_cutoff = 8.0
+                primary_steps = 0
+                mutates_primary_steps = False
+                max_graphs = self.config.batch_size
+                max_edges = self.config.max_edges
+
+                # Each chunk element:
+                # (pos, frame_sys, gen_k, frame_seed, initial_caps, ca_tree,
+                #  sampling_indexes, ds_k, part_k, frame_warnings, setup_elapsed)
+                chunk: list[
+                    tuple[
+                        int,
+                        System,
+                        torch.Generator,
+                        int | None,
+                        TerminalCaps,
+                        cKDTree | None,
+                        NDArray[np.intp],
+                        ProteinDataset | None,
+                        tuple[list[list[int]], list[int]] | None,
+                        list[str],
+                        float,
+                    ]
+                ] = []
+                chunk_graphs = 0
+                chunk_edges = 0
+
+                def _flush_chunk(
+                    items: list[
+                        tuple[
+                            int,
+                            System,
+                            torch.Generator,
+                            int | None,
+                            TerminalCaps,
+                            cKDTree | None,
+                            NDArray[np.intp],
+                            ProteinDataset | None,
+                            tuple[list[list[int]], list[int]] | None,
+                            list[str],
+                            float,
+                        ]
+                    ],
+                ) -> None:
+                    nonlocal last_rep, worst_quality, total_iters, all_converged, any_min_ran
+                    sampled_positions: list[int] = []
+                    sampled_datasets: list[ProteinDataset] = []
+                    sampled_parts: list[tuple[list[list[int]], list[int]]] = []
+                    total_sampled_graphs = 0
+                    for item_i, entry in enumerate(items):
+                        ds_entry = entry[7]
+                        part_entry = entry[8]
+                        if ds_entry is not None and part_entry is not None:
+                            sampled_positions.append(item_i)
+                            sampled_datasets.append(ds_entry)
+                            sampled_parts.append(part_entry)
+                            total_sampled_graphs += len(ds_entry)
+
+                    chunk_sample_elapsed = 0.0
+                    if sampled_datasets:
+                        assert primary_model is not None
+                        t_samp0 = time.perf_counter()
+                        coords_list = self._sample_datasets_batched(
+                            sampled_datasets,
+                            model=primary_model,
+                            primary_steps=primary_steps,
+                            mutates_primary_steps=mutates_primary_steps,
+                            effective_precision=effective_precision,
+                            seeded=(base_seed is not None),
+                            partitions=sampled_parts,
+                        )
+                        chunk_sample_elapsed = time.perf_counter() - t_samp0
+                        for item_i, coords in zip(sampled_positions, coords_list, strict=True):
+                            f_sys = items[item_i][1]
+                            f_caps = items[item_i][4]
+                            f_sidx = items[item_i][6]
+                            new_c = coords + f_sys.heavy_coordinates[f_sidx, 1:2, :]
+                            f_sys.heavy_coordinates[f_sidx] = new_c
+                            place_oxt_atoms(
+                                f_sys,
+                                residue_indexes=f_sidx,
+                                terminal_caps=f_caps,
+                            )
+
+                    for (
+                        f_pos,
+                        f_sys,
+                        f_gen,
+                        f_seed,
+                        f_caps,
+                        f_tree,
+                        f_sidx,
+                        _f_ds,
+                        _f_part,
+                        f_warnings,
+                        f_setup_elapsed,
+                    ) in items:
+                        if len(f_sidx) == 0:
+                            t_oxt0 = time.perf_counter()
+                            place_oxt_atoms(f_sys, terminal_caps=f_caps)
+                            f_sample_elapsed = time.perf_counter() - t_oxt0
+                        else:
+                            f_sample_elapsed = chunk_sample_elapsed * (
+                                len(f_sidx) / max(1, total_sampled_graphs)
+                            )
+
+                        f_timings: dict[str, float] = {
+                            "setup": f_setup_elapsed,
+                            "sample": f_sample_elapsed,
+                            "hydrogens": 0.0,
+                            "refine": 0.0,
+                            "minimize": 0.0,
+                            "write": 0.0,
+                        }
+                        rep = self._run_post_sampling_stages(
+                            f_sys,
+                            gen=f_gen,
+                            ca_tree=f_tree,
+                            initial_caps=f_caps,
+                            effective_precision=effective_precision,
+                            used_seed=f_seed,
+                            eff_skip_sampling=eff_skip_sampling,
+                            eff_skip_h=eff_skip_h,
+                            eff_ref=eff_ref,
+                            eff_min=eff_min,
+                            eff_keep=False,
+                            out_path=None,
+                            warnings_list=f_warnings,
+                            timings=f_timings,
+                            min_session_cache=min_session_cache,
+                        )
+                        results.append(f_sys)
+                        last_rep = rep
+                        if _is_worse_quality(rep.quality, worst_quality):
+                            worst_quality = rep.quality
+                        total_iters += rep.refinement_iterations
+                        all_converged = all_converged and rep.refinement_converged
+                        all_warnings.extend(rep.warnings)
+                        if rep.minimization_ran:
+                            any_min_ran = True
+                            if rep.minimization_initial_energy_kj is not None:
+                                min_init_energies.append(rep.minimization_initial_energy_kj)
+                            if rep.minimization_final_energy_kj is not None:
+                                min_final_energies.append(rep.minimization_final_energy_kj)
+                        for tk in ("setup", "sample", "hydrogens", "refine", "minimize"):
+                            total_timings[tk] += rep.timings_s.get(tk, 0.0)
+                        if on_frame is not None:
+                            on_frame(f_pos + 1, 0, rep)
+
+                for pos, (_frame_idx, frame_sys) in enumerate(frame_iter):
+                    if len(frame_sys) == 0:
+                        raise ConfigurationError("Input system contains no residues.")
+                    frame_seed = (
+                        ((base_seed + pos) & 0xFFFFFFFFFFFFFFFF) if base_seed is not None else None
+                    )
+                    gen_k = self._make_generator(frame_seed, device=self.device)
+                    frame_warnings: list[str] = []
+                    if effective_precision != self.config.precision:
+                        prec_msg = (
+                            f"Precision '{self.config.precision}' is not supported on device '{self.device.type}'; "
+                            f"falling back to '{effective_precision}'."
+                        )
+                        self.logger.warning(prec_msg)
+                        frame_warnings.append(prec_msg)
+
+                    t0 = time.perf_counter()
+                    if eff_ignore:
+                        self._apply_ignore_existing(frame_sys)
+                    initial_caps = detect_terminal_caps(frame_sys)
+                    ca_tree = self._build_ca_tree(frame_sys)
+                    setup_elapsed = time.perf_counter() - t0
+                    self._warn_isolated_single_residues(frame_sys, ca_tree, frame_warnings)
+
+                    sampling_indexes = np.flatnonzero(frame_sys.heavy_mask)
+                    ds_k: ProteinDataset | None = None
+                    part_k: tuple[list[list[int]], list[int]] | None = None
+                    frame_graphs = int(len(sampling_indexes))
+                    frame_edges = 0
+                    if frame_graphs > 0:
+                        if primary_model is None:
+                            with self._lock:
+                                primary_model, primary_cutoff = self._ensure_primary_model()
+                                primary_steps = int(primary_model.num_timesteps)
+                                mutates_primary_steps = (
+                                    self.config.num_timesteps is not None
+                                    and self._default_timesteps is not None
+                                    and self.config.num_timesteps != self._default_timesteps
+                                )
+                        try:
+                            ds_k = ProteinDataset(
+                                frame_sys,
+                                primary_cutoff,
+                                indexes=sampling_indexes,
+                                noise=True,
+                                tree=ca_tree,
+                                generator=gen_k,
+                            )
+                        except ValueError as exc:
+                            raise InputFileError(str(exc)) from exc
+                        part_k = self._partition_protein_dataset(ds_k)
+                        frame_edges = sum(part_k[1])
+
+                    if chunk and (
+                        chunk_graphs + frame_graphs > max_graphs
+                        or (max_edges is not None and chunk_edges + frame_edges > max_edges)
+                        or len(chunk) >= max_graphs
+                    ):
+                        _flush_chunk(chunk)
+                        chunk = []
+                        chunk_graphs = 0
+                        chunk_edges = 0
+
+                    chunk.append(
+                        (
+                            pos,
+                            frame_sys,
+                            gen_k,
+                            frame_seed,
+                            initial_caps,
+                            ca_tree,
+                            sampling_indexes,
+                            ds_k,
+                            part_k,
+                            frame_warnings,
+                            setup_elapsed,
+                        )
+                    )
+                    chunk_graphs += frame_graphs
+                    chunk_edges += frame_edges
+
+                if chunk:
+                    _flush_chunk(chunk)
+        finally:
+            if min_session_cache is not None:
+                min_session_cache.clear()
 
         if not results:
             raise InputFileError("Selected trajectory slice contains zero frames.")

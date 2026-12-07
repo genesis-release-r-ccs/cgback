@@ -39,13 +39,44 @@ class GraphDataloaderItem:
 
     def pin_memory(self) -> GraphDataloaderItem:
         return GraphDataloaderItem(
-            hu=self.hu.pin_memory(),
-            xw=self.xw.pin_memory(),
-            e=self.e.pin_memory(),
-            num_h=self.num_h.pin_memory(),
-            num_u=self.num_u.pin_memory(),
-            mask=self.mask.pin_memory(),
+            hu=self.hu.pin_memory() if self.hu.device.type == "cpu" else self.hu,
+            xw=self.xw.pin_memory() if self.xw.device.type == "cpu" else self.xw,
+            e=self.e.pin_memory() if self.e.device.type == "cpu" else self.e,
+            num_h=self.num_h.pin_memory() if self.num_h.device.type == "cpu" else self.num_h,
+            num_u=self.num_u.pin_memory() if self.num_u.device.type == "cpu" else self.num_u,
+            mask=self.mask.pin_memory() if self.mask.device.type == "cpu" else self.mask,
         )
+
+
+def merge_graph_batches(batches: Sequence[GraphDataloaderItem]) -> GraphDataloaderItem:
+    """Merge multiple ``GraphDataloaderItem`` batches into a single batch with shifted edge offsets."""
+    if not batches:
+        return collate_fn([])
+    if len(batches) == 1:
+        return batches[0]
+
+    hu = torch.cat([b.hu for b in batches], dim=0)
+    xw = torch.cat([b.xw for b in batches], dim=0)
+    num_h = torch.cat([b.num_h for b in batches], dim=0)
+    num_u = torch.cat([b.num_u for b in batches], dim=0)
+    mask = torch.cat([b.mask for b in batches], dim=0)
+
+    total_edges = sum(int(b.e.shape[1]) for b in batches)
+    e = torch.empty((2, total_edges), dtype=batches[0].e.dtype, device=batches[0].e.device)
+    node_offset = 0
+    edge_offset = 0
+    for b in batches:
+        n_nodes = int(b.xw.shape[0])
+        n_edges = int(b.e.shape[1])
+        if n_edges > 0:
+            if node_offset == 0:
+                e[:, edge_offset : edge_offset + n_edges].copy_(b.e)
+            else:
+                torch.add(b.e, node_offset, out=e[:, edge_offset : edge_offset + n_edges])
+            edge_offset += n_edges
+        node_offset += n_nodes
+
+    return GraphDataloaderItem(hu=hu, xw=xw, e=e, num_h=num_h, num_u=num_u, mask=mask)
 
 
 def _extract_node_count(
