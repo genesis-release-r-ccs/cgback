@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from logging import Logger
@@ -115,9 +115,14 @@ def _create_reporter(reporter_base: type, interval: int, logger: Logger | None) 
             self.interval = interval
             self.logger = logger
 
-        def report(self, iteration: int, x: Any, grad: Any, args: Mapping[str, Any] | None = None) -> bool:
+        def report(self, iteration: int, x: Any, grad: Any, args: Any = None) -> bool:
             if self.interval > 0 and iteration > 0 and iteration % self.interval == 0 and self.logger is not None:
-                raw_e = args.get("system energy", float("nan")) if isinstance(args, Mapping) else float("nan")
+                raw_e: Any = float("nan")
+                if args is not None:
+                    try:
+                        raw_e = args["system energy"]
+                    except (KeyError, IndexError, TypeError):
+                        raw_e = float("nan")
                 e_kj = float(raw_e) if raw_e is not None else float("nan")
                 rms_force = float(np.sqrt(np.mean(np.square(grad)))) if grad is not None else float("nan")
                 self.logger.info(

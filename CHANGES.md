@@ -1,5 +1,14 @@
 # Changes
 
+## 1.3.4 - 2026-12-08
+
+Changes since version 1.3.3:
+
+### Fixes
+
+- **OpenMM `-v` iteration energy logging**: Fixed `MinimizationReporter` printing `nan kJ/mol` during verbose OpenMM energy minimization by indexing `args["system energy"]` directly on OpenMM's SWIG `mapstringdouble` proxy instead of requiring `collections.abc.Mapping` / `.get()`.
+- **Sdist packaging hygiene**: Switched `[tool.hatch.build.targets.sdist]` to an explicit `include` allowlist so untracked local files can never leak into source distributions.
+
 ## 1.3.3 - 2026-12-08
 
 Changes since version 1.3.2:

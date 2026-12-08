@@ -1148,12 +1148,34 @@ def test_bug12_bug14_bug18_bug34_bug35_bug36_re09_minimization_guards(monkeypatc
     assert "All" in caplog.text and "pinned" in caplog.text
 
     from collections import UserDict
+    from collections.abc import Mapping
+
+    class _SwigMapProxy:
+        """Mimics OpenMM's SWIG mapstringdouble (no Mapping ABC, no .get())."""
+
+        def __init__(self, data):
+            self._data = data
+
+        def __contains__(self, key):
+            return key in self._data
+
+        def __getitem__(self, key):
+            return self._data[key]
 
     logger_rep = logging.getLogger("cgback.test.rep_map")
     rep_obj = _create_reporter(object, 10, logger_rep)
     with caplog.at_level(logging.INFO, logger="cgback.test.rep_map"):
         rep_obj.report(10, np.zeros((2, 3)), np.ones((2, 3)), UserDict({"system energy": -12.5}))
+        swig_args = _SwigMapProxy({"system energy": -42.25})
+        assert not isinstance(swig_args, Mapping)
+        assert not hasattr(swig_args, "get")
+        rep_obj.report(20, np.zeros((2, 3)), np.ones((2, 3)), swig_args)
+        rep_obj.report(30, np.zeros((2, 3)), np.ones((2, 3)), _SwigMapProxy({}))
+        rep_obj.report(40, np.zeros((2, 3)), np.ones((2, 3)), None)
     assert "-12.500 kJ/mol" in caplog.text
+    assert "-42.250 kJ/mol" in caplog.text
+    assert "Iteration:     30 | Energy:          nan kJ/mol" in caplog.text
+    assert "Iteration:     40 | Energy:          nan kJ/mol" in caplog.text
 
 
 def test_forcefield_lru_cache_and_trajectory_context_reuse_with_pbc_and_restraints(monkeypatch, tmp_path):
