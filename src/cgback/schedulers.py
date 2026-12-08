@@ -10,6 +10,13 @@ from torch import Tensor
 from torch.nn import Module
 
 
+def _apply_mask(x: Tensor, updated: Tensor, mask: Tensor | None) -> Tensor:
+    if mask is None:
+        return updated
+    mask_b = mask if mask.dtype == torch.bool else (mask != 0)
+    return torch.where(mask_b, updated, x)
+
+
 class BaseScheduler(ABC, Module):
     _betas: Tensor
     _alphas: Tensor
@@ -85,9 +92,7 @@ class BaseScheduler(ABC, Module):
         sqrt_ab = self._sqrt_alpha_bars[t_idx].view(-1, 1)
         sqrt_omab = self._sqrt_one_minus_alpha_bars[t_idx].view(-1, 1)
         noisy = sqrt_ab * x + sqrt_omab * noise
-        if mask is not None:
-            return (1 - mask) * x + mask * noisy
-        return noisy
+        return _apply_mask(x, noisy, mask)
 
     def add_noise_step(
         self, x: Tensor, step: int, noise: Tensor, mask: Tensor | None = None
@@ -97,9 +102,7 @@ class BaseScheduler(ABC, Module):
             raise ValueError(f"step must be in [1, {self._num_timesteps}], got {step}.")
         idx = step - 1
         noisy = self._sqrt_alpha_bars[idx] * x + self._sqrt_one_minus_alpha_bars[idx] * noise
-        if mask is not None:
-            return (1 - mask) * x + mask * noisy
-        return noisy
+        return _apply_mask(x, noisy, mask)
 
     def predict_x0_step(self, x: Tensor, step: int, noise_inference: Tensor) -> Tensor:
         """Estimate clean x_0 from noisy x_t and predicted noise via Tweedie's formula."""
@@ -122,9 +125,7 @@ class BaseScheduler(ABC, Module):
 
         mu = (x - noise_coeff * noise_inference) * inv_sqrt_a
         denoised = mu + noise_sampling * std
-        if mask is not None:
-            return (1 - mask) * x + mask * denoised
-        return denoised
+        return _apply_mask(x, denoised, mask)
 
     def remove_noise_step(
         self,
@@ -141,9 +142,7 @@ class BaseScheduler(ABC, Module):
             denoised = mu + noise_sampling * self._posterior_stds[idx]
         else:
             denoised = mu
-        if mask is not None:
-            return (1 - mask) * x + mask * denoised
-        return denoised
+        return _apply_mask(x, denoised, mask)
 
 
 class LinearScheduler(BaseScheduler):

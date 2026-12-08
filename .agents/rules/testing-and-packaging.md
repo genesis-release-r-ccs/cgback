@@ -14,7 +14,7 @@ description: "Rules for pytest tests, golden fixtures, physical invariants, ruff
   - Keep `openmm` and `openmm-cuda12` mutually exclusive under `[tool.uv] conflicts`; optional `traj` extra provides `mdtraj`.
   - Keep `cgback` a pure-Python `py3-none-any` wheel (no compiled extensions / `cibuildwheel`), keep runtime dependencies minimal (`numpy`, `scipy`, `torch` — zero `rich` or UI deps), keep `pyproject.toml` `Repository` pointing to public `https://github.com/genesis-release-r-ccs/cgback`, and preserve `src/cgback/py.typed`.
   - Keep `.github/workflows/ci.yml` manual `workflow_dispatch`-only on `work`/`main` (automated CI is disabled on private `origin`; do not touch `v2.0`).
-  - Keep `[tool.hatch.build.targets.sdist]` excluding `/.agents`, `/AGENTS.md`, and `/assets`, and verify wheel/sdist contents with `uv build` (only the 3 slimmed `S`/`M`/`L` `.pt` checkpoints under `src/cgback/checkpoints/`).
+  - Keep `[tool.hatch.build.targets.sdist]` excluding `/.agents`, `/AGENTS.md`, `/assets`, `/uv.lock`, and `/pylock.toml`, and verify wheel/sdist contents with `uv build` (only the 3 slimmed `S`/`M`/`L` `.pt` checkpoints under `src/cgback/checkpoints/`).
   - When bumping versions or changing dependencies in `pyproject.toml`, keep `uv.lock`, `pylock.toml` (`uv export -o pylock.toml`), and `CHANGES.md` in sync.
 - **Keep `CHANGES.md` and `README.md` concise and verified**:
   - Write `CHANGES.md` as short, user-facing bullet points; live-test any CLI or Python API snippets added to `README.md`.

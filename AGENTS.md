@@ -9,7 +9,7 @@ CGBack (`cgback`) is a Python package, library API, and CLI that backmaps coarse
 Authoritative package metadata lives in `pyproject.toml`:
 - **Package**: `cgback` (CLI entry point: `cgback = cgback.backmapper_app:main`, public Python API in `cgback/__init__.py`, PEP 561 `src/cgback/py.typed`)
 - **Python**: `>=3.10.0` (tested on `3.10–3.13`; `.python-version` is `3.10`)
-- **Build backend**: Hatchling (`hatchling.build`); packaged checkpoints live under `src/cgback/checkpoints/`, and `.agents`/`AGENTS.md`/`assets` are excluded from sdists via `[tool.hatch.build.targets.sdist]`
+- **Build backend**: Hatchling (`hatchling.build`); packaged checkpoints live under `src/cgback/checkpoints/`, and `.agents`/`AGENTS.md`/`assets`/`uv.lock`/`pylock.toml` are excluded from sdists via `[tool.hatch.build.targets.sdist]`
 - **Runtime dependencies**: `numpy>=1.26.0`, `scipy>=1.13.0`, `torch>=2.4.0` (zero `rich`/UI dependencies; custom `isolf`-style terminal UI in `src/cgback/ui.py`)
 - **Optional extras**: `openmm` (`openmm>=8.2.0`), `openmm-cuda12` (`openmm[cuda12]>=8.2.0`) — mutually exclusive in `[tool.uv] conflicts` — and `traj` (`mdtraj>=1.10.0`)
 - **Dev dependencies**: PEP 735 `[dependency-groups] dev` (`pytest>=8.3.5`, `mypy>=1.11.0`, pinned `ruff==0.17.6`)

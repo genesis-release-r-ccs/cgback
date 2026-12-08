@@ -17,7 +17,7 @@ description: >-
 2. Add a concise, dated release section in `CHANGES.md` (~10–15 short user-facing bullets grouped by Breaking changes, Features, Performance, Fixes and packaging; avoid exhaustive internal filenames or symbol lists).
 3. Audit `README.md` (which renders as the PyPI project page): verify dependency floors, extras, CLI examples, and any Python API snippets by executing them live. Match existing heading/emoji style and keep the AI-assisted development disclosure brief and version-agnostic. Ensure any embedded raw image/GIF URLs point to the **public** mirror `https://raw.githubusercontent.com/genesis-release-r-ccs/cgback/main/...` (not a private development remote) and verify HTTP 200 with `curl -sI` once `main` is pushed to `sugitalab`.
 4. If CLI flags, banner output, or version changed, update `assets/demo.tape` and regenerate `assets/demo.gif` after bumping and syncing the release version into the local environment.
-5. Refresh `AGENTS.md` and `.agents/` if architecture, CLI flags, checkpoints, or workflows changed, keeping them general and free of credentials or host-specific details. Confirm `[tool.hatch.build.targets.sdist]` still excludes `/.agents`, `/AGENTS.md`, and `/assets`.
+5. Refresh `AGENTS.md` and `.agents/` if architecture, CLI flags, checkpoints, or workflows changed, keeping them general and free of credentials or host-specific details. Confirm `[tool.hatch.build.targets.sdist]` still excludes `/.agents`, `/AGENTS.md`, `/assets`, `/uv.lock`, and `/pylock.toml`.
 
 ## 2. Synchronize Lockfiles
 
@@ -88,7 +88,7 @@ rm -rf dist/ build/
 uv build
 ```
 
-Verify `METADATA` inside the wheel (`Version`, `Author-email`, `Project-URL: Repository, https://github.com/genesis-release-r-ccs/cgback`, no `rich` dependency, public `genesis-release-r-ccs` README media URLs), confirm only the three slimmed `S`/`M`/`L` `.pt` checkpoints and `cgback/py.typed` are shipped, and confirm `.agents/`, `AGENTS.md`, `tests/`, and `assets/` are excluded from wheel and sdist as configured:
+Verify `METADATA` inside the wheel (`Version`, `Author-email`, `Project-URL: Repository, https://github.com/genesis-release-r-ccs/cgback`, no `rich` dependency, public `genesis-release-r-ccs` README media URLs), confirm only the three slimmed `S`/`M`/`L` `.pt` checkpoints and `cgback/py.typed` are shipped, and confirm `.agents/`, `AGENTS.md`, `tests/`, and `assets/` (plus `uv.lock` and `pylock.toml` from the sdist) are excluded from wheel and sdist as configured:
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-002-hidden-128.pt`
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-003-hidden-128.pt`
 - `protein-carbon-alpha-cutoff-008-steps-020-layers-004-hidden-128.pt`

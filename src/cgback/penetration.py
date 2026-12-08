@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -23,6 +23,7 @@ from cgback.topology import (
     RESIDUE_TYPE_DECODER,
     RING_RESIDUE_NAMES,
     detect_disulfide_bonds,
+    peptide_linked_mask,
 )
 
 __all__ = [
@@ -64,11 +65,24 @@ _CA_SLOT = BACKBONE_ATOM_TYPE_ENCODER["CA"]
 _N_SLOT = BACKBONE_ATOM_TYPE_ENCODER["N"]
 _C_SLOT = BACKBONE_ATOM_TYPE_ENCODER["C"]
 _SG_SLOT = HEAVY_ATOM_TYPE_ENCODER["CYS"]["SG"]
-_CTER_FLAG = LOC_TYPE_ENCODER["CTER"]
-_NTER_FLAG = LOC_TYPE_ENCODER["NTER"]
 _DENOM_EPS = 1e-12
 _DEFAULT_RING_CUTOFF = 15.0
 _PEPTIDE_BOND_MAX_LENGTH = 1.55
+
+def _bond_pairs_by_type(
+    table: Mapping[str, Sequence[Sequence[int]]],
+) -> tuple[tuple[NDArray[np.intp], NDArray[np.intp]], ...]:
+    return tuple(
+        (
+            np.asarray([pair[0] for pair in table[r]], dtype=np.intp),
+            np.asarray([pair[1] for pair in table[r]], dtype=np.intp),
+        )
+        for r in RESIDUE_TYPE_DECODER
+    )
+
+
+_HH_BONDS_BY_TYPE = _bond_pairs_by_type(RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES)
+_HY_BONDS_BY_TYPE = _bond_pairs_by_type(RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES)
 
 
 @dataclasses.dataclass
@@ -81,6 +95,7 @@ class RingDescriptor:
     normal_vector: NDArray[np.float32]
     projections: NDArray[np.float32]
     radius: float = 0.0
+    h_ring: float = 0.0
 
 
 def calculate_centroid(ring_coordinates: NDArray) -> NDArray:
@@ -91,28 +106,24 @@ def calculate_normal_vector(ring_coordinates: NDArray, centroid: NDArray) -> NDA
     if not (np.isfinite(ring_coordinates).all() and np.isfinite(centroid).all()):
         return np.full(3, np.nan, dtype=ring_coordinates.dtype)
     centered = ring_coordinates - centroid
-    h_mat = centered.T @ centered
     try:
-        eigenvalues, eigenvectors = np.linalg.eigh(h_mat)
+        eigenvalues, eigenvectors = np.linalg.eigh(centered.T @ centered)
     except np.linalg.LinAlgError:
         return np.full(3, np.nan, dtype=ring_coordinates.dtype)
     return eigenvectors[:, np.argmin(eigenvalues)]
 
 
 def bond_on_same_side(normal_vector: NDArray, centroid: NDArray, bond: NDArray) -> bool:
-    distances = np.dot(bond - centroid, normal_vector)
-    return bool(np.prod(distances) >= 0)
+    return bool(np.prod(np.dot(bond - centroid, normal_vector)) >= 0)
 
 
 def calculate_intersection(normal_vector: NDArray, centroid: NDArray, bond: NDArray) -> NDArray:
-    p0 = bond[0]
-    p1 = bond[1]
+    p0, p1 = bond[0], bond[1]
     d = p1 - p0
     denom = float(np.dot(normal_vector, d))
     if not np.isfinite(denom) or abs(denom) <= _DENOM_EPS:
         return np.full(3, np.nan, dtype=d.dtype)
-    t = -float(np.dot(normal_vector, p0 - centroid)) / denom
-    return p0 + t * d
+    return p0 + (-float(np.dot(normal_vector, p0 - centroid)) / denom) * d
 
 
 def calculate_projections(
@@ -124,8 +135,7 @@ def calculate_projections(
         and np.isfinite(centroid).all()
     ):
         return np.full_like(ring_coordinates, np.nan)
-    ring_vecs = ring_coordinates - centroid
-    ring_dists = np.dot(ring_vecs, normal_vector)
+    ring_dists = np.dot(ring_coordinates - centroid, normal_vector)
     return ring_coordinates - np.outer(ring_dists, normal_vector)
 
 
@@ -154,40 +164,35 @@ def bond_inside_ring(
 
     v1 = np.roll(projections, 1, axis=0) - intersection
     v2 = projections - intersection
-    cross_vecs = np.cross(v1, v2)
-    signed_sin = cross_vecs @ normal
-    dot_products = np.sum(v1 * v2, axis=1)
-    total_signed_angle = float(np.sum(np.arctan2(signed_sin, dot_products)))
+    total_signed_angle = float(np.sum(np.arctan2(np.cross(v1, v2) @ normal, np.sum(v1 * v2, axis=1))))
     return bool(np.isclose(abs(total_signed_angle), 2.0 * np.pi, rtol=0.01))
 
 
 def penetration_detected(ring_descriptor: RingDescriptor, bond: NDArray) -> bool:
+    n_vec, centroid, projections = (
+        ring_descriptor.normal_vector,
+        ring_descriptor.centroid,
+        ring_descriptor.projections,
+    )
     if not (
-        np.isfinite(ring_descriptor.normal_vector).all()
-        and np.isfinite(ring_descriptor.centroid).all()
-        and np.isfinite(ring_descriptor.projections).all()
+        np.isfinite(n_vec).all()
+        and np.isfinite(centroid).all()
+        and np.isfinite(projections).all()
         and np.isfinite(bond).all()
     ):
         return False
-    if bond_on_same_side(ring_descriptor.normal_vector, ring_descriptor.centroid, bond):
+    if bond_on_same_side(n_vec, centroid, bond):
         return False
-    intersection = calculate_intersection(
-        ring_descriptor.normal_vector, ring_descriptor.centroid, bond
-    )
-    if not np.isfinite(intersection).all():
-        return False
-    return bond_inside_ring(
-        intersection, ring_descriptor.projections, ring_descriptor.normal_vector
-    )
+    intersection = calculate_intersection(n_vec, centroid, bond)
+    return bool(np.isfinite(intersection).all() and bond_inside_ring(intersection, projections, n_vec))
 
 
 def find_residues_with_rings(system: System) -> list[int]:
-    indexes: list[int] = []
-    for idx, residue_type in enumerate(system.residue_types):
-        residue_name = RESIDUE_TYPE_DECODER[int(residue_type)]
-        if residue_name in RING_RESIDUE_NAMES:
-            indexes.append(idx)
-    return indexes
+    return [
+        idx
+        for idx, residue_type in enumerate(system.residue_types)
+        if RESIDUE_TYPE_DECODER[int(residue_type)] in RING_RESIDUE_NAMES
+    ]
 
 
 def build_ring_neighbor_list(
@@ -206,33 +211,22 @@ def build_ring_neighbor_list(
     if len(valid_indices) == 0:
         return np.empty((len(indexes), 0), dtype=np.int32)
 
-    if ca_tree is not None and valid_mask.all():
-        tree = ca_tree
-        map_direct = True
-    else:
-        tree = cKDTree(ca_all[valid_mask])
-        map_direct = bool(valid_mask.all())
-
+    all_valid = bool(valid_mask.all())
+    tree = ca_tree if (ca_tree is not None and all_valid) else cKDTree(ca_all[valid_mask])
     valid_ring_positions = [pos for pos, idx in enumerate(indexes) if valid_mask[idx]]
     all_neighbors: list[list[int]] = [[] for _ in indexes]
     if valid_ring_positions:
-        query_coords = ca_all[[indexes[pos] for pos in valid_ring_positions]]
-        queried = tree.query_ball_point(query_coords, r=cutoff)
+        queried = tree.query_ball_point(ca_all[[indexes[pos] for pos in valid_ring_positions]], r=cutoff)
         for pos, raw_nbrs in zip(valid_ring_positions, queried, strict=True):
             ring_res = indexes[pos]
-            if map_direct:
-                all_neighbors[pos] = sorted(int(j) for j in raw_nbrs if int(j) != ring_res)
-            else:
-                all_neighbors[pos] = sorted(
-                    int(valid_indices[j]) for j in raw_nbrs if int(valid_indices[j]) != ring_res
-                )
+            mapped = raw_nbrs if all_valid else (int(valid_indices[j]) for j in raw_nbrs)
+            all_neighbors[pos] = sorted(int(j) for j in mapped if int(j) != ring_res)
 
     max_neighbors = max((len(nbrs) for nbrs in all_neighbors), default=0)
     neighbor_list = np.full((len(indexes), max_neighbors), -1, dtype=np.int32)
     for pos, nbrs in enumerate(all_neighbors):
         if nbrs:
             neighbor_list[pos, : len(nbrs)] = nbrs
-
     return neighbor_list
 
 
@@ -262,8 +256,7 @@ def build_ring_reverse_index(
 def calculate_ring_descriptor(ring_coordinates: NDArray) -> tuple[NDArray, NDArray, NDArray]:
     centroid = calculate_centroid(ring_coordinates)
     normal_vector = calculate_normal_vector(ring_coordinates, centroid)
-    projections = calculate_projections(ring_coordinates, normal_vector, centroid)
-    return centroid, normal_vector, projections
+    return centroid, normal_vector, calculate_projections(ring_coordinates, normal_vector, centroid)
 
 
 def _ring_radius(projections: NDArray, centroid: NDArray) -> float:
@@ -272,32 +265,33 @@ def _ring_radius(projections: NDArray, centroid: NDArray) -> float:
     return float(np.max(np.linalg.norm(projections - centroid, axis=-1)))
 
 
+def _ring_h(ring_coordinates: NDArray, centroid: NDArray, normal_vector: NDArray) -> float:
+    if not (np.isfinite(ring_coordinates).all() and np.isfinite(centroid).all() and np.isfinite(normal_vector).all()):
+        return 0.0
+    val = float(np.max(np.abs((ring_coordinates - centroid) @ normal_vector)))
+    return val if np.isfinite(val) else 0.0
+
+
+def _refresh_ring_descriptor(system: System, rd: RingDescriptor) -> None:
+    residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[rd.residue_index])]
+    ring_coords = system.heavy_coordinates[rd.residue_index, RESIDUE_RING_GROUP[residue_name][rd.group_index]]
+    centroid, normal_vector, projections = calculate_ring_descriptor(ring_coords)
+    rd.centroid, rd.normal_vector, rd.projections = centroid, normal_vector, projections
+    rd.radius = _ring_radius(projections, centroid)
+    rd.h_ring = _ring_h(ring_coords, centroid, normal_vector)
+
+
 def initialize_ring_descriptors(
     system: System, ring_residue_indexes: list[int]
 ) -> list[RingDescriptor]:
     ring_descriptors: list[RingDescriptor] = []
-    descriptor_index = 0
+    empty3, empty_proj = np.empty(3, dtype=np.float32), np.empty((0, 3), dtype=np.float32)
     for ring_index, residue_index in enumerate(ring_residue_indexes):
         residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[residue_index])]
-        ring_groups = RESIDUE_RING_GROUP[residue_name]
-        for group_index, ring_group in enumerate(ring_groups):
-            centroid, normal_vector, projections = calculate_ring_descriptor(
-                system.heavy_coordinates[residue_index, ring_group]
-            )
-            ring_descriptors.append(
-                RingDescriptor(
-                    ring_index,
-                    group_index,
-                    residue_index,
-                    descriptor_index,
-                    centroid,
-                    normal_vector,
-                    projections,
-                    radius=_ring_radius(projections, centroid),
-                )
-            )
-            descriptor_index += 1
-
+        for group_index in range(len(RESIDUE_RING_GROUP[residue_name])):
+            rd = RingDescriptor(ring_index, group_index, residue_index, len(ring_descriptors), empty3, empty3, empty_proj)
+            _refresh_ring_descriptor(system, rd)
+            ring_descriptors.append(rd)
     return ring_descriptors
 
 
@@ -323,57 +317,32 @@ def update_ring_descriptors(
     if dirty_set is not None and ring_descs_by_res is not None:
         for residue_index in sorted(dirty_set):
             for rd in ring_descs_by_res.get(residue_index, ()):
-                residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[residue_index])]
-                ring_group = RESIDUE_RING_GROUP[residue_name][rd.group_index]
-                centroid, normal_vector, projections = calculate_ring_descriptor(
-                    system.heavy_coordinates[residue_index, ring_group]
-                )
-                rd.centroid = centroid
-                rd.normal_vector = normal_vector
-                rd.projections = projections
-                rd.radius = _ring_radius(projections, centroid)
+                _refresh_ring_descriptor(system, rd)
         return
-
     for rd in ring_descriptors:
-        residue_index = rd.residue_index
-        if dirty_set is not None:
-            if residue_index not in dirty_set:
-                continue
-        elif fix_mask is not None and not fix_mask[residue_index]:
-            continue
+        if (rd.residue_index in dirty_set) if dirty_set is not None else (fix_mask is None or bool(fix_mask[rd.residue_index])):
+            _refresh_ring_descriptor(system, rd)
 
-        residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[residue_index])]
-        ring_group = RESIDUE_RING_GROUP[residue_name][rd.group_index]
-        centroid, normal_vector, projections = calculate_ring_descriptor(
-            system.heavy_coordinates[residue_index, ring_group]
-        )
-        rd.centroid = centroid
-        rd.normal_vector = normal_vector
-        rd.projections = projections
-        rd.radius = _ring_radius(projections, centroid)
+
+def _aabb_minmax(
+    heavy: NDArray[np.float32],
+    hydro: NDArray[np.float32],
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    h_fin = np.asarray(np.isfinite(heavy).all(axis=-1), dtype=bool)[:, :, None]
+    y_fin = np.asarray(np.isfinite(hydro).all(axis=-1), dtype=bool)[:, :, None]
+    lo = np.minimum(np.where(h_fin, heavy, np.inf).min(axis=1), np.where(y_fin, hydro, np.inf).min(axis=1))
+    hi = np.maximum(np.where(h_fin, heavy, -np.inf).max(axis=1), np.where(y_fin, hydro, -np.inf).max(axis=1))
+    return lo.astype(np.float32, copy=False), hi.astype(np.float32, copy=False)
 
 
 def compute_residue_aabbs(
     system: System,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     """Compute per-residue [min, max] AABBs across all finite heavy and hydrogen atoms."""
-    n = len(system)
-    if n == 0:
+    if len(system) == 0:
         empty = np.empty((0, 3), dtype=np.float32)
         return empty, empty.copy()
-    heavy = system.heavy_coordinates
-    hydro = system.hydrogen_coordinates
-    h_fin_mask: NDArray[np.bool_] = np.asarray(np.isfinite(heavy).all(axis=-1), dtype=bool)
-    y_fin_mask: NDArray[np.bool_] = np.asarray(np.isfinite(hydro).all(axis=-1), dtype=bool)
-    h_fin = h_fin_mask[:, :, None]
-    y_fin = y_fin_mask[:, :, None]
-    h_lo = np.where(h_fin, heavy, np.inf).min(axis=1)
-    y_lo = np.where(y_fin, hydro, np.inf).min(axis=1)
-    h_hi = np.where(h_fin, heavy, -np.inf).max(axis=1)
-    y_hi = np.where(y_fin, hydro, -np.inf).max(axis=1)
-    res_min = np.minimum(h_lo, y_lo).astype(np.float32, copy=False)
-    res_max = np.maximum(h_hi, y_hi).astype(np.float32, copy=False)
-    return res_min, res_max
+    return _aabb_minmax(system.heavy_coordinates, system.hydrogen_coordinates)
 
 
 def update_residue_aabbs(
@@ -384,47 +353,12 @@ def update_residue_aabbs(
 ) -> None:
     """Incrementally refresh per-residue AABBs for ``residue_indexes`` in place."""
     n = len(system)
-    if n == 0:
-        return
-    idxs = np.asarray(
-        [int(i) for i in residue_indexes if 0 <= int(i) < n], dtype=np.intp
-    )
-    if len(idxs) == 0:
-        return
-    heavy = system.heavy_coordinates[idxs]
-    hydro = system.hydrogen_coordinates[idxs]
-    h_fin_mask: NDArray[np.bool_] = np.asarray(np.isfinite(heavy).all(axis=-1), dtype=bool)
-    y_fin_mask: NDArray[np.bool_] = np.asarray(np.isfinite(hydro).all(axis=-1), dtype=bool)
-    h_fin = h_fin_mask[:, :, None]
-    y_fin = y_fin_mask[:, :, None]
-    h_lo = np.where(h_fin, heavy, np.inf).min(axis=1)
-    y_lo = np.where(y_fin, hydro, np.inf).min(axis=1)
-    h_hi = np.where(h_fin, heavy, -np.inf).max(axis=1)
-    y_hi = np.where(y_fin, hydro, -np.inf).max(axis=1)
-    res_min[idxs] = np.minimum(h_lo, y_lo)
-    res_max[idxs] = np.maximum(h_hi, y_hi)
+    idxs = np.asarray([int(i) for i in residue_indexes if 0 <= int(i) < n], dtype=np.intp)
+    if n > 0 and len(idxs) > 0:
+        res_min[idxs], res_max[idxs] = _aabb_minmax(system.heavy_coordinates[idxs], system.hydrogen_coordinates[idxs])
 
 
-def _compute_peptide_linked_mask(system: System) -> NDArray[np.bool_]:
-    n = len(system)
-    if n < 2:
-        return np.empty(0, dtype=bool)
-    return np.asarray(
-        (system.chain_ids[:-1] == system.chain_ids[1:])
-        & ((system.loc_types[:-1] & _CTER_FLAG) == 0)
-        & ((system.loc_types[1:] & _NTER_FLAG) == 0),
-        dtype=bool,
-    )
-
-
-def _has_peptide_bond(system: System, prev_idx: int, next_idx: int) -> bool:
-    return (
-        prev_idx >= 0
-        and next_idx < len(system)
-        and system.chain_ids[prev_idx] == system.chain_ids[next_idx]
-        and (int(system.loc_types[prev_idx]) & _CTER_FLAG) == 0
-        and (int(system.loc_types[next_idx]) & _NTER_FLAG) == 0
-    )
+_compute_peptide_linked_mask = peptide_linked_mask
 
 
 def _bond_penetrates_plane(
@@ -437,28 +371,184 @@ def _bond_penetrates_plane(
     d0: float,
     d1: float,
 ) -> bool:
-    if not (
-        np.isfinite(d0)
-        and np.isfinite(d1)
-        and d0 * d1 < 0.0
-        and np.isfinite(p0).all()
-        and np.isfinite(p1).all()
-    ):
+    if not (np.isfinite(d0) and np.isfinite(d1) and d0 * d1 < 0.0 and np.isfinite(p0).all() and np.isfinite(p1).all()):
         return False
     d = p1 - p0
     denom = float(np.dot(normal_vector, d))
     if not np.isfinite(denom) or abs(denom) <= _DENOM_EPS:
         return False
-    t = -float(np.dot(normal_vector, p0 - centroid)) / denom
-    intersection = p0 + t * d
+    intersection = p0 + (-float(np.dot(normal_vector, p0 - centroid)) / denom) * d
     if not np.isfinite(intersection).all():
         return False
     # Fast bounding-sphere cull on intersection point before polygon winding test
-    if radius > 0.0:
-        diff = intersection - centroid
-        if float(np.dot(diff, diff)) > (radius + 0.15) ** 2:
-            return False
+    if radius > 0.0 and float(np.sum((intersection - centroid) ** 2)) > (radius + 0.15) ** 2:
+        return False
     return bond_inside_ring(intersection, projections, normal_vector)
+
+
+def _slice_valid_neighbors(raw_neighbors: NDArray[np.int32]) -> NDArray[np.int32]:
+    if len(raw_neighbors) > 0 and raw_neighbors[-1] == -1:
+        pad_pos = int(np.searchsorted(raw_neighbors == -1, True))
+        if pad_pos < len(raw_neighbors) and raw_neighbors[pad_pos] == -1:
+            return raw_neighbors[:pad_pos]
+        return raw_neighbors[raw_neighbors != -1]
+    return raw_neighbors
+
+
+def _aabb_box_overlap(
+    lo_a: NDArray[np.floating],
+    hi_a: NDArray[np.floating],
+    lo_b: NDArray[np.floating],
+    hi_b: NDArray[np.floating],
+) -> NDArray[np.bool_] | np.bool_:
+    return (
+        (lo_a[..., 0] <= hi_b[..., 0]) & (hi_a[..., 0] >= lo_b[..., 0])
+        & (lo_a[..., 1] <= hi_b[..., 1]) & (hi_a[..., 1] >= lo_b[..., 1])
+        & (lo_a[..., 2] <= hi_b[..., 2]) & (hi_a[..., 2] >= lo_b[..., 2])
+    )
+
+
+def _check_intra_residue_bonds(
+    r_type: int,
+    heavy_coords: NDArray[np.float32],
+    h_coords: NDArray[np.float32],
+    rd: RingDescriptor,
+    radius: float,
+    cull_r2: float,
+) -> tuple[bool, NDArray]:
+    centroid, normal_vector, projections = rd.centroid, rd.normal_vector, rd.projections
+    d_heavy = (heavy_coords - centroid) @ normal_vector
+    h_pad = (rd.h_ring if np.isfinite(rd.h_ring) and rd.h_ring >= 0.0 else 0.0) + 1e-5
+
+    for a1_arr, a2_arr, p1_coords, d1_arr in (
+        (*_HH_BONDS_BY_TYPE[r_type], heavy_coords, d_heavy),
+        (*_HY_BONDS_BY_TYPE[r_type], h_coords, (h_coords - centroid) @ normal_vector),
+    ):
+        s0, s1 = d_heavy[a1_arr], d1_arr[a2_arr]
+        cand = ~(((s0 > h_pad) & (s1 > h_pad)) | ((s0 < -h_pad) & (s1 < -h_pad)))
+        for b_i in np.flatnonzero(cand).tolist():
+            d0, d1 = float(s0[b_i]), float(s1[b_i])
+            if d0 * d1 < 0.0:
+                p0, p1 = heavy_coords[int(a1_arr[b_i])], p1_coords[int(a2_arr[b_i])]
+                if (
+                    float(np.sum((p0 - centroid) ** 2)) <= cull_r2
+                    or float(np.sum((p1 - centroid) ** 2)) <= cull_r2
+                ) and _bond_penetrates_plane(normal_vector, centroid, projections, radius, p0, p1, d0, d1):
+                    return True, d_heavy
+    return False, d_heavy
+
+
+def _check_peptide_bond_penetration(
+    c_pt: NDArray[np.float32],
+    n_pt: NDArray[np.float32],
+    k: int,
+    ring_is_pro: bool,
+    rd: RingDescriptor,
+    radius: float,
+    *,
+    d_c: float | None = None,
+    d_n: float | None = None,
+    ring_lo: NDArray | None = None,
+    ring_hi: NDArray | None = None,
+    primary_res: int,
+    return_all: bool,
+    add_hit: Callable[[int], None],
+) -> int | None:
+    if not (np.isfinite(c_pt).all() and np.isfinite(n_pt).all()):
+        return None
+    if ring_is_pro and (k + 1) == rd.residue_index and float(np.linalg.norm(c_pt - n_pt)) <= _PEPTIDE_BOND_MAX_LENGTH:
+        return None
+    centroid, normal_vector = rd.centroid, rd.normal_vector
+    dc = float(np.dot(c_pt - centroid, normal_vector)) if d_c is None else d_c
+    dn = float(np.dot(n_pt - centroid, normal_vector)) if d_n is None else d_n
+    if not (dc * dn < 0.0):
+        return None
+    if (
+        ring_lo is not None
+        and ring_hi is not None
+        and not _aabb_box_overlap(np.minimum(c_pt, n_pt), np.maximum(c_pt, n_pt), ring_lo, ring_hi)
+    ):
+        return None
+    if _bond_penetrates_plane(normal_vector, centroid, rd.projections, radius, c_pt, n_pt, dc, dn):
+        if return_all:
+            add_hit(primary_res)
+            add_hit((k + 1) if primary_res == k else k)
+        else:
+            return primary_res
+    return None
+
+
+def _check_disulfide_penetrations(
+    heavy_all: NDArray[np.float32],
+    ss_pairs: Sequence[tuple[int, int]],
+    rd: RingDescriptor,
+    radius: float,
+    cull_r2: float,
+    return_all: bool,
+    add_hit: Callable[[int], None],
+) -> int | None:
+    ring_res, centroid, normal_vector, projections = rd.residue_index, rd.centroid, rd.normal_vector, rd.projections
+    for res_a, res_b in ss_pairs:
+        if res_a == ring_res or res_b == ring_res:
+            continue
+        sg_a, sg_b = heavy_all[res_a, _SG_SLOT], heavy_all[res_b, _SG_SLOT]
+        if not (np.isfinite(sg_a).all() and np.isfinite(sg_b).all()):
+            continue
+        if float(np.sum((sg_a - centroid) ** 2)) > cull_r2 and float(np.sum((sg_b - centroid) ** 2)) > cull_r2:
+            continue
+        da, db = float(np.dot(sg_a - centroid, normal_vector)), float(np.dot(sg_b - centroid, normal_vector))
+        if da * db < 0.0 and _bond_penetrates_plane(normal_vector, centroid, projections, radius, sg_a, sg_b, da, db):
+            if return_all:
+                add_hit(res_a)
+                add_hit(res_b)
+            else:
+                return res_a
+    return None
+
+
+def _prepare_ring_check(
+    system: System,
+    rd: RingDescriptor,
+    neighbor_list: NDArray[np.int32],
+) -> tuple[
+    float,
+    bool,
+    float,
+    NDArray,
+    NDArray,
+    float,
+    NDArray[np.bool_],
+    NDArray[np.int32],
+    list[int],
+    Callable[[int], None],
+] | None:
+    normal_vector, centroid, projections = rd.normal_vector, rd.centroid, rd.projections
+    if not (np.isfinite(normal_vector).all() and np.isfinite(centroid).all() and np.isfinite(projections).all()):
+        return None
+    radius = rd.radius if rd.radius > 0.0 else _ring_radius(projections, centroid)
+    ring_res = rd.residue_index
+    ring_is_pro = RESIDUE_TYPE_DECODER[int(system.residue_types[ring_res])] == "PRO"
+    r_pad = radius + 0.16
+    hits: list[int] = []
+    hits_set: set[int] = set()
+
+    def _add_hit(res_idx: int) -> None:
+        if res_idx != ring_res and res_idx not in hits_set:
+            hits_set.add(res_idx)
+            hits.append(res_idx)
+
+    return (
+        radius,
+        ring_is_pro,
+        (radius + 3.0) ** 2,
+        centroid - r_pad,
+        centroid + r_pad,
+        float(np.dot(centroid, normal_vector)),
+        normal_vector >= 0.0,
+        _slice_valid_neighbors(neighbor_list[rd.ring_index]),
+        hits,
+        _add_hit,
+    )
 
 
 def find_ring_penetrations(
@@ -478,271 +568,88 @@ def find_ring_penetrations(
     both endpoints), while excluding ``PRO``'s normal shared-vertex ``C[r-1]-N[r]``
     peptide bond (length <= 1.55 Å).
     """
-    normal_vector = ring_descriptor.normal_vector
-    centroid = ring_descriptor.centroid
-    projections = ring_descriptor.projections
-    if not (
-        np.isfinite(normal_vector).all()
-        and np.isfinite(centroid).all()
-        and np.isfinite(projections).all()
-    ):
+    prep = _prepare_ring_check(system, ring_descriptor, neighbor_list)
+    if prep is None:
         return []
-
-    radius = (
-        ring_descriptor.radius
-        if ring_descriptor.radius > 0.0
-        else _ring_radius(projections, centroid)
-    )
-    ring_res = ring_descriptor.residue_index
-    ring_is_pro = RESIDUE_TYPE_DECODER[int(system.residue_types[ring_res])] == "PRO"
-
-    # Quick coarse cull radius around ring centroid (ring radius + max covalent bond ~2.5 A)
-    cull_r2 = (radius + 3.0) ** 2
-
-    raw_neighbors = neighbor_list[ring_descriptor.ring_index]
-    # Slice off -1 padding cleanly
-    if len(raw_neighbors) > 0 and raw_neighbors[-1] == -1:
-        pad_pos = int(np.searchsorted(raw_neighbors == -1, True))
-        # Handle arbitrary padding layout safely
-        valid_nbrs = raw_neighbors[:pad_pos] if pad_pos < len(raw_neighbors) and raw_neighbors[pad_pos] == -1 else raw_neighbors[raw_neighbors != -1]
-    else:
-        valid_nbrs = raw_neighbors
-
+    radius, ring_is_pro, cull_r2, ring_lo, ring_hi, plane_offset, n_pos, valid_nbrs, hits, _add_hit = prep
+    normal_vector, centroid = ring_descriptor.normal_vector, ring_descriptor.centroid
     checked_peptide_starts: set[int] = set()
-    hits: list[int] = []
-    hits_set: set[int] = set()
-
-    def _add_hit(res_idx: int) -> None:
-        if res_idx != ring_res and res_idx not in hits_set:
-            hits_set.add(res_idx)
-            hits.append(res_idx)
-
+    heavy_all = system.heavy_coordinates
     n_nbrs = len(valid_nbrs)
     if n_nbrs > 0:
-        r_pad = radius + 0.16
-        ring_lo = centroid - r_pad
-        ring_hi = centroid + r_pad
-        plane_offset = float(np.dot(centroid, normal_vector))
-        n_pos = normal_vector >= 0.0
-
         # Vectorized AABB + plane-straddle culling for intra-residue bonds
         if residue_aabbs is not None:
             res_min, res_max = residue_aabbs
-            nb_min = res_min[valid_nbrs]
-            nb_max = res_max[valid_nbrs]
-            aabb_hit = (
-                (nb_min[:, 0] <= ring_hi[0])
-                & (nb_max[:, 0] >= ring_lo[0])
-                & (nb_min[:, 1] <= ring_hi[1])
-                & (nb_max[:, 1] >= ring_lo[1])
-                & (nb_min[:, 2] <= ring_hi[2])
-                & (nb_max[:, 2] >= ring_lo[2])
+            nb_min, nb_max = res_min[valid_nbrs], res_max[valid_nbrs]
+            p_lo, p_hi = np.where(n_pos, nb_min, nb_max), np.where(n_pos, nb_max, nb_min)
+            intra_cand = (
+                _aabb_box_overlap(nb_min, nb_max, ring_lo, ring_hi)
+                & ((p_lo @ normal_vector - plane_offset) < 1e-5)
+                & ((p_hi @ normal_vector - plane_offset) > -1e-5)
             )
-            p_lo = np.where(n_pos, nb_min, nb_max)
-            p_hi = np.where(n_pos, nb_max, nb_min)
-            d_lo = p_lo @ normal_vector - plane_offset
-            d_hi = p_hi @ normal_vector - plane_offset
-            intra_cand = aabb_hit & (d_lo < 1e-5) & (d_hi > -1e-5)
         else:
             intra_cand = np.ones(n_nbrs, dtype=bool)
 
         # Vectorized culling for backward (idx-1 -> idx) and forward (idx -> idx+1) peptide bonds
-        linked = (
-            peptide_linked
-            if peptide_linked is not None
-            else _compute_peptide_linked_mask(system)
-        )
+        linked = peptide_linked if peptide_linked is not None else peptide_linked_mask(system)
         n_sys = len(system)
-        heavy_all = system.heavy_coordinates
-
         bwd_cand = np.zeros(n_nbrs, dtype=bool)
         fwd_cand = np.zeros(n_nbrs, dtype=bool)
         if n_sys >= 2:
-            bwd_valid = (valid_nbrs > 0) & linked[np.maximum(valid_nbrs - 1, 0)]
-            if np.any(bwd_valid):
-                b_pos = np.flatnonzero(bwd_valid)
-                b_idx = valid_nbrs[b_pos]
-                c_pts = heavy_all[b_idx - 1, _C_SLOT]
-                n_pts = heavy_all[b_idx, _N_SLOT]
-                dc = (c_pts - centroid) @ normal_vector
-                dn = (n_pts - centroid) @ normal_vector
-                straddle = (dc * dn) < 0.0
-                if np.any(straddle):
-                    s_pos = b_pos[straddle]
-                    cs = c_pts[straddle]
-                    ns = n_pts[straddle]
-                    lo = np.minimum(cs, ns)
-                    hi = np.maximum(cs, ns)
-                    box_ok = (
-                        (lo[:, 0] <= ring_hi[0])
-                        & (hi[:, 0] >= ring_lo[0])
-                        & (lo[:, 1] <= ring_hi[1])
-                        & (hi[:, 1] >= ring_lo[1])
-                        & (lo[:, 2] <= ring_hi[2])
-                        & (hi[:, 2] >= ring_lo[2])
-                    )
-                    bwd_cand[s_pos[box_ok]] = True
+            for valid_mask, start_offset, cand_out in (
+                ((valid_nbrs > 0) & linked[np.maximum(valid_nbrs - 1, 0)], -1, bwd_cand),
+                ((valid_nbrs + 1 < n_sys) & linked[np.minimum(valid_nbrs, n_sys - 2)], 0, fwd_cand),
+            ):
+                if np.any(valid_mask):
+                    pos_arr = np.flatnonzero(valid_mask)
+                    starts = valid_nbrs[pos_arr] + start_offset
+                    c_pts, n_pts = heavy_all[starts, _C_SLOT], heavy_all[starts + 1, _N_SLOT]
+                    straddle = (((c_pts - centroid) @ normal_vector) * ((n_pts - centroid) @ normal_vector)) < 0.0
+                    if np.any(straddle):
+                        cs, ns = c_pts[straddle], n_pts[straddle]
+                        cand_out[pos_arr[straddle][_aabb_box_overlap(np.minimum(cs, ns), np.maximum(cs, ns), ring_lo, ring_hi)]] = True
 
-            fwd_valid = (valid_nbrs + 1 < n_sys) & linked[np.minimum(valid_nbrs, n_sys - 2)]
-            if np.any(fwd_valid):
-                f_pos = np.flatnonzero(fwd_valid)
-                f_idx = valid_nbrs[f_pos]
-                c_pts = heavy_all[f_idx, _C_SLOT]
-                n_pts = heavy_all[f_idx + 1, _N_SLOT]
-                dc = (c_pts - centroid) @ normal_vector
-                dn = (n_pts - centroid) @ normal_vector
-                straddle = (dc * dn) < 0.0
-                if np.any(straddle):
-                    s_pos = f_pos[straddle]
-                    cs = c_pts[straddle]
-                    ns = n_pts[straddle]
-                    lo = np.minimum(cs, ns)
-                    hi = np.maximum(cs, ns)
-                    box_ok = (
-                        (lo[:, 0] <= ring_hi[0])
-                        & (hi[:, 0] >= ring_lo[0])
-                        & (lo[:, 1] <= ring_hi[1])
-                        & (hi[:, 1] >= ring_lo[1])
-                        & (lo[:, 2] <= ring_hi[2])
-                        & (hi[:, 2] >= ring_lo[2])
-                    )
-                    fwd_cand[s_pos[box_ok]] = True
-
-        active_positions = np.flatnonzero(intra_cand | bwd_cand | fwd_cand)
-        for pos in active_positions.tolist():
+        for pos in np.flatnonzero(intra_cand | bwd_cand | fwd_cand).tolist():
             idx = int(valid_nbrs[pos])
             heavy_coords = heavy_all[idx]
             d_heavy: NDArray | None = None
 
             if intra_cand[pos]:
-                residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
-                h_coords = system.hydrogen_coordinates[idx]
-                d_heavy = (heavy_coords - centroid) @ normal_vector
+                hit_res, d_heavy = _check_intra_residue_bonds(
+                    int(system.residue_types[idx]), heavy_coords, system.hydrogen_coordinates[idx],
+                    ring_descriptor, radius, cull_r2,
+                )
+                if hit_res:
+                    _add_hit(idx)
+                    if not return_all:
+                        return [(ring_descriptor.descriptor_index, hits[0])]
 
-                hit_res = False
-                for a1, a2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES[residue_name]:
-                    d0 = float(d_heavy[a1])
-                    d1 = float(d_heavy[a2])
-                    if d0 * d1 >= 0.0:
-                        continue
-                    p0 = heavy_coords[a1]
-                    p1 = heavy_coords[a2]
-                    if (
-                        float(np.sum((p0 - centroid) ** 2)) > cull_r2
-                        and float(np.sum((p1 - centroid) ** 2)) > cull_r2
-                    ):
-                        continue
-                    if _bond_penetrates_plane(
-                        normal_vector, centroid, projections, radius, p0, p1, d0, d1
-                    ):
-                        _add_hit(idx)
-                        hit_res = True
-                        break
-
-                if not hit_res:
-                    d_hydro = (h_coords - centroid) @ normal_vector
-                    for a1, a2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES[residue_name]:
-                        d0 = float(d_heavy[a1])
-                        d1 = float(d_hydro[a2])
-                        if d0 * d1 >= 0.0:
-                            continue
-                        p0 = heavy_coords[a1]
-                        p1 = h_coords[a2]
-                        if (
-                            float(np.sum((p0 - centroid) ** 2)) > cull_r2
-                            and float(np.sum((p1 - centroid) ** 2)) > cull_r2
-                        ):
-                            continue
-                        if _bond_penetrates_plane(
-                            normal_vector, centroid, projections, radius, p0, p1, d0, d1
-                        ):
-                            _add_hit(idx)
-                            hit_res = True
-                            break
-
-                if hit_res and not return_all:
-                    return [(ring_descriptor.descriptor_index, hits[0])]
-
-            # Backward peptide bond C[idx - 1] - N[idx]
             if bwd_cand[pos] and (idx - 1) not in checked_peptide_starts:
                 checked_peptide_starts.add(idx - 1)
-                c_prev = heavy_all[idx - 1, _C_SLOT]
-                n_curr = heavy_coords[_N_SLOT]
-                skip_pro_shared = (
-                    ring_is_pro
-                    and idx == ring_res
-                    and np.isfinite(c_prev).all()
-                    and np.isfinite(n_curr).all()
-                    and float(np.linalg.norm(c_prev - n_curr)) <= _PEPTIDE_BOND_MAX_LENGTH
+                early = _check_peptide_bond_penetration(
+                    heavy_all[idx - 1, _C_SLOT], heavy_coords[_N_SLOT], idx - 1, ring_is_pro,
+                    ring_descriptor, radius, d_n=float(d_heavy[_N_SLOT]) if d_heavy is not None else None,
+                    primary_res=idx, return_all=return_all, add_hit=_add_hit,
                 )
-                if not skip_pro_shared:
-                    d_c = float(np.dot(c_prev - centroid, normal_vector))
-                    d_n = (
-                        float(d_heavy[_N_SLOT])
-                        if d_heavy is not None
-                        else float(np.dot(n_curr - centroid, normal_vector))
-                    )
-                    if d_c * d_n < 0.0 and _bond_penetrates_plane(
-                        normal_vector, centroid, projections, radius, c_prev, n_curr, d_c, d_n
-                    ):
-                        _add_hit(idx)
-                        if return_all:
-                            _add_hit(idx - 1)
-                        else:
-                            return [(ring_descriptor.descriptor_index, idx)]
+                if early is not None:
+                    return [(ring_descriptor.descriptor_index, early)]
 
-            # Forward peptide bond C[idx] - N[idx + 1]
             if fwd_cand[pos] and idx not in checked_peptide_starts:
                 checked_peptide_starts.add(idx)
-                c_curr = heavy_coords[_C_SLOT]
-                n_next = heavy_all[idx + 1, _N_SLOT]
-                skip_pro_shared = (
-                    ring_is_pro
-                    and idx + 1 == ring_res
-                    and np.isfinite(c_curr).all()
-                    and np.isfinite(n_next).all()
-                    and float(np.linalg.norm(c_curr - n_next)) <= _PEPTIDE_BOND_MAX_LENGTH
+                early = _check_peptide_bond_penetration(
+                    heavy_coords[_C_SLOT], heavy_all[idx + 1, _N_SLOT], idx, ring_is_pro,
+                    ring_descriptor, radius, d_c=float(d_heavy[_C_SLOT]) if d_heavy is not None else None,
+                    primary_res=idx, return_all=return_all, add_hit=_add_hit,
                 )
-                if not skip_pro_shared:
-                    d_c = (
-                        float(d_heavy[_C_SLOT])
-                        if d_heavy is not None
-                        else float(np.dot(c_curr - centroid, normal_vector))
-                    )
-                    d_n = float(np.dot(n_next - centroid, normal_vector))
-                    if d_c * d_n < 0.0 and _bond_penetrates_plane(
-                        normal_vector, centroid, projections, radius, c_curr, n_next, d_c, d_n
-                    ):
-                        _add_hit(idx)
-                        if return_all:
-                            _add_hit(idx + 1)
-                        else:
-                            return [(ring_descriptor.descriptor_index, idx)]
+                if early is not None:
+                    return [(ring_descriptor.descriptor_index, early)]
 
-    # Check disulfide SG-SG bonds that might pierce this ring
     if disulfide_bonds:
-        for res_a, res_b in disulfide_bonds:
-            if res_a == ring_res or res_b == ring_res:
-                continue
-            sg_a = system.heavy_coordinates[res_a, _SG_SLOT]
-            sg_b = system.heavy_coordinates[res_b, _SG_SLOT]
-            if not (np.isfinite(sg_a).all() and np.isfinite(sg_b).all()):
-                continue
-            if (
-                float(np.sum((sg_a - centroid) ** 2)) > cull_r2
-                and float(np.sum((sg_b - centroid) ** 2)) > cull_r2
-            ):
-                continue
-            da = float(np.dot(sg_a - centroid, normal_vector))
-            db = float(np.dot(sg_b - centroid, normal_vector))
-            if da * db < 0.0 and _bond_penetrates_plane(
-                normal_vector, centroid, projections, radius, sg_a, sg_b, da, db
-            ):
-                _add_hit(res_a)
-                if return_all:
-                    _add_hit(res_b)
-                else:
-                    return [(ring_descriptor.descriptor_index, res_a)]
+        early = _check_disulfide_penetrations(
+            heavy_all, disulfide_bonds, ring_descriptor, radius, cull_r2, return_all, _add_hit
+        )
+        if early is not None:
+            return [(ring_descriptor.descriptor_index, early)]
 
     return [(ring_descriptor.descriptor_index, h) for h in hits]
 
@@ -756,15 +663,9 @@ def find_penetration(
 ) -> tuple[int, int]:
     """Scalar reference returning the first penetrating residue index (or -1 if none)."""
     hits = find_ring_penetrations(
-        system,
-        ring_descriptor,
-        neighbor_list,
-        disulfide_bonds=disulfide_bonds,
-        return_all=False,
+        system, ring_descriptor, neighbor_list, disulfide_bonds=disulfide_bonds, return_all=False
     )
-    if hits:
-        return hits[0]
-    return ring_descriptor.descriptor_index, -1
+    return hits[0] if hits else (ring_descriptor.descriptor_index, -1)
 
 
 def _affected_ring_descriptors(
@@ -782,24 +683,18 @@ def _affected_ring_descriptors(
     if reverse_index is not None:
         affected_ids: set[int] = set()
         for d in dirty_set:
-            ids = reverse_index.get(d)
-            if ids:
-                affected_ids.update(ids)
+            affected_ids.update(reverse_index.get(d, ()))
         return [ring_descriptors[i] for i in sorted(affected_ids)]
 
     effective_dirty = (
-        dirty_set
-        | {i - 1 for i in dirty_set if i > 0}
-        | {i + 1 for i in dirty_set if i + 1 < num_residues}
+        dirty_set | {i - 1 for i in dirty_set if i > 0} | {i + 1 for i in dirty_set if i + 1 < num_residues}
     )
-
     affected: list[RingDescriptor] = []
     for rd in ring_descriptors:
         if rd.residue_index in dirty_set:
             affected.append(rd)
             continue
-        nbrs = neighbor_list[rd.ring_index]
-        for raw_idx in nbrs:
+        for raw_idx in neighbor_list[rd.ring_index]:
             if raw_idx == -1:
                 break
             if int(raw_idx) in effective_dirty:
@@ -820,40 +715,23 @@ def find_penetrations(
     residue_aabbs: tuple[NDArray[np.float32], NDArray[np.float32]] | None = None,
     peptide_linked: NDArray[np.bool_] | None = None,
 ) -> list[tuple[int, int]]:
-    ss_bonds = (
-        disulfide_bonds if disulfide_bonds is not None else detect_disulfide_bonds(system)
+    ss_bonds = detect_disulfide_bonds(system) if disulfide_bonds is None else disulfide_bonds
+    target_rds = (
+        ring_descriptors
+        if residue_indexes is None
+        else _affected_ring_descriptors(system, ring_descriptors, neighbor_list, residue_indexes, reverse_index=reverse_index)
     )
-    if residue_indexes is None:
-        target_rds = ring_descriptors
-    else:
-        target_rds = _affected_ring_descriptors(
-            system, ring_descriptors, neighbor_list, residue_indexes, reverse_index=reverse_index
-        )
-        if not target_rds:
-            return []
-
     if not target_rds:
         return []
-    aabbs = residue_aabbs if residue_aabbs is not None else compute_residue_aabbs(system)
-    linked = (
-        peptide_linked
-        if peptide_linked is not None
-        else _compute_peptide_linked_mask(system)
-    )
+    aabbs = compute_residue_aabbs(system) if residue_aabbs is None else residue_aabbs
+    linked = peptide_linked_mask(system) if peptide_linked is None else peptide_linked
 
     results: list[tuple[int, int]] = []
     for rd in target_rds:
-        results.extend(
-            find_ring_penetrations(
-                system,
-                rd,
-                neighbor_list,
-                disulfide_bonds=ss_bonds,
-                return_all=return_all,
-                residue_aabbs=aabbs,
-                peptide_linked=linked,
-            )
-        )
+        results.extend(find_ring_penetrations(
+            system, rd, neighbor_list,
+            disulfide_bonds=ss_bonds, return_all=return_all, residue_aabbs=aabbs, peptide_linked=linked,
+        ))
     return results
 
 
@@ -880,8 +758,7 @@ def _dirty_cull_data(
         )
         if pep_starts:
             ps = np.asarray(pep_starts, dtype=np.intp)
-            c_pts = system.heavy_coordinates[ps, _C_SLOT]
-            n_pts = system.heavy_coordinates[ps + 1, _N_SLOT]
+            c_pts, n_pts = system.heavy_coordinates[ps, _C_SLOT], system.heavy_coordinates[ps + 1, _N_SLOT]
             fin_p = np.isfinite(c_pts).all(axis=-1) & np.isfinite(n_pts).all(axis=-1)
             if np.any(fin_p):
                 box_lo_parts.append(np.minimum(c_pts[fin_p], n_pts[fin_p]))
@@ -891,10 +768,8 @@ def _dirty_cull_data(
     if ss_bonds:
         dirty_ss = [(a, b) for a, b in ss_bonds if a in dirty_set or b in dirty_set]
         if dirty_ss:
-            ss_a = np.asarray([a for a, _ in dirty_ss], dtype=np.intp)
-            ss_b = np.asarray([b for _, b in dirty_ss], dtype=np.intp)
-            sg_a = system.heavy_coordinates[ss_a, _SG_SLOT]
-            sg_b = system.heavy_coordinates[ss_b, _SG_SLOT]
+            ss_arr = np.asarray(dirty_ss, dtype=np.intp)
+            sg_a, sg_b = system.heavy_coordinates[ss_arr[:, 0], _SG_SLOT], system.heavy_coordinates[ss_arr[:, 1], _SG_SLOT]
             fin_s = np.isfinite(sg_a).all(axis=-1) & np.isfinite(sg_b).all(axis=-1)
             if np.any(fin_s):
                 box_lo_parts.append(np.minimum(sg_a[fin_s], sg_b[fin_s]))
@@ -903,30 +778,16 @@ def _dirty_cull_data(
     if not static_rings:
         return [], pep_starts, dirty_ss
 
-    box_lo = np.concatenate(box_lo_parts, axis=0)
-    box_hi = np.concatenate(box_hi_parts, axis=0)
-
+    box_lo, box_hi = np.concatenate(box_lo_parts, axis=0), np.concatenate(box_hi_parts, axis=0)
     r_centroids = np.asarray([rd.centroid for rd in static_rings], dtype=np.float32)
     r_pads = np.asarray(
-        [
-            (rd.radius if rd.radius > 0.0 else _ring_radius(rd.projections, rd.centroid)) + 0.16
-            for rd in static_rings
-        ],
+        [(rd.radius if rd.radius > 0.0 else _ring_radius(rd.projections, rd.centroid)) + 0.16 for rd in static_rings],
         dtype=np.float32,
     )[:, None]
-    r_lo = r_centroids - r_pads
-    r_hi = r_centroids + r_pads
-
-    ov = (
-        (r_lo[:, None, 0] <= box_hi[None, :, 0])
-        & (r_hi[:, None, 0] >= box_lo[None, :, 0])
-        & (r_lo[:, None, 1] <= box_hi[None, :, 1])
-        & (r_hi[:, None, 1] >= box_lo[None, :, 1])
-        & (r_lo[:, None, 2] <= box_hi[None, :, 2])
-        & (r_hi[:, None, 2] >= box_lo[None, :, 2])
+    ov = _aabb_box_overlap(
+        (r_centroids - r_pads)[:, None, :], (r_centroids + r_pads)[:, None, :], box_lo[None, :, :], box_hi[None, :, :]
     )
-    hit_rings = np.flatnonzero(np.any(ov, axis=1))
-    return [static_rings[r_pos] for r_pos in hit_rings.tolist()], pep_starts, dirty_ss
+    return [static_rings[r_pos] for r_pos in np.flatnonzero(np.any(ov, axis=1)).tolist()], pep_starts, dirty_ss
 
 
 def _find_static_ring_dirty_penetrations(
@@ -941,50 +802,12 @@ def _find_static_ring_dirty_penetrations(
     residue_aabbs: tuple[NDArray[np.float32], NDArray[np.float32]],
 ) -> list[tuple[int, int]]:
     """Check static ``ring_descriptor`` ONLY against intra, peptide, and disulfide bonds touching dirty residues."""
-    normal_vector = ring_descriptor.normal_vector
-    centroid = ring_descriptor.centroid
-    projections = ring_descriptor.projections
-    if not (
-        np.isfinite(normal_vector).all()
-        and np.isfinite(centroid).all()
-        and np.isfinite(projections).all()
-    ):
+    prep = _prepare_ring_check(system, ring_descriptor, neighbor_list)
+    if prep is None:
         return []
-
-    radius = (
-        ring_descriptor.radius
-        if ring_descriptor.radius > 0.0
-        else _ring_radius(projections, centroid)
-    )
-    ring_res = ring_descriptor.residue_index
-    ring_is_pro = RESIDUE_TYPE_DECODER[int(system.residue_types[ring_res])] == "PRO"
-    cull_r2 = (radius + 3.0) ** 2
-    r_pad = radius + 0.16
-    ring_lo = centroid - r_pad
-    ring_hi = centroid + r_pad
-    plane_offset = float(np.dot(centroid, normal_vector))
-    n_pos = normal_vector >= 0.0
-
-    raw_neighbors = neighbor_list[ring_descriptor.ring_index]
-    if len(raw_neighbors) > 0 and raw_neighbors[-1] == -1:
-        pad_pos = int(np.searchsorted(raw_neighbors == -1, True))
-        valid_nbrs = (
-            raw_neighbors[:pad_pos]
-            if pad_pos < len(raw_neighbors) and raw_neighbors[pad_pos] == -1
-            else raw_neighbors[raw_neighbors != -1]
-        )
-    else:
-        valid_nbrs = raw_neighbors
+    radius, ring_is_pro, cull_r2, ring_lo, ring_hi, plane_offset, n_pos, valid_nbrs, hits, _add_hit = prep
+    normal_vector = ring_descriptor.normal_vector
     valid_nbrs_set = set(valid_nbrs.tolist())
-
-    hits: list[int] = []
-    hits_set: set[int] = set()
-
-    def _add_hit(res_idx: int) -> None:
-        if res_idx != ring_res and res_idx not in hits_set:
-            hits_set.add(res_idx)
-            hits.append(res_idx)
-
     heavy_all = system.heavy_coordinates
     res_min, res_max = residue_aabbs
 
@@ -993,133 +816,43 @@ def _find_static_ring_dirty_penetrations(
         for idx in dirty_sorted:
             if idx not in valid_nbrs_set:
                 continue
-            nb_min = res_min[idx]
-            nb_max = res_max[idx]
-            if not (
-                nb_min[0] <= ring_hi[0]
-                and nb_max[0] >= ring_lo[0]
-                and nb_min[1] <= ring_hi[1]
-                and nb_max[1] >= ring_lo[1]
-                and nb_min[2] <= ring_hi[2]
-                and nb_max[2] >= ring_lo[2]
+            nb_min, nb_max = res_min[idx], res_max[idx]
+            if not _aabb_box_overlap(nb_min, nb_max, ring_lo, ring_hi):
+                continue
+            p_lo, p_hi = np.where(n_pos, nb_min, nb_max), np.where(n_pos, nb_max, nb_min)
+            if (
+                float(np.dot(p_lo, normal_vector)) - plane_offset >= 1e-5
+                or float(np.dot(p_hi, normal_vector)) - plane_offset <= -1e-5
             ):
                 continue
-            p_lo = np.where(n_pos, nb_min, nb_max)
-            p_hi = np.where(n_pos, nb_max, nb_min)
-            if float(np.dot(p_lo, normal_vector)) - plane_offset >= 1e-5:
-                continue
-            if float(np.dot(p_hi, normal_vector)) - plane_offset <= -1e-5:
-                continue
-
-            heavy_coords = heavy_all[idx]
-            h_coords = system.hydrogen_coordinates[idx]
-            residue_name = RESIDUE_TYPE_DECODER[int(system.residue_types[idx])]
-            d_heavy = (heavy_coords - centroid) @ normal_vector
-
-            hit_res = False
-            for a1, a2 in RESIDUE_HEAVY_HEAVY_BOND_ATOM_INDEXES[residue_name]:
-                d0 = float(d_heavy[a1])
-                d1 = float(d_heavy[a2])
-                if d0 * d1 >= 0.0:
-                    continue
-                p0 = heavy_coords[a1]
-                p1 = heavy_coords[a2]
-                if (
-                    float(np.sum((p0 - centroid) ** 2)) > cull_r2
-                    and float(np.sum((p1 - centroid) ** 2)) > cull_r2
-                ):
-                    continue
-                if _bond_penetrates_plane(
-                    normal_vector, centroid, projections, radius, p0, p1, d0, d1
-                ):
-                    _add_hit(idx)
-                    hit_res = True
-                    break
-
-            if not hit_res:
-                d_hydro = (h_coords - centroid) @ normal_vector
-                for a1, a2 in RESIDUE_HEAVY_HYDROGEN_BOND_ATOM_INDEXES[residue_name]:
-                    d0 = float(d_heavy[a1])
-                    d1 = float(d_hydro[a2])
-                    if d0 * d1 >= 0.0:
-                        continue
-                    p0 = heavy_coords[a1]
-                    p1 = h_coords[a2]
-                    if (
-                        float(np.sum((p0 - centroid) ** 2)) > cull_r2
-                        and float(np.sum((p1 - centroid) ** 2)) > cull_r2
-                    ):
-                        continue
-                    if _bond_penetrates_plane(
-                        normal_vector, centroid, projections, radius, p0, p1, d0, d1
-                    ):
-                        _add_hit(idx)
-                        hit_res = True
-                        break
-
-            if hit_res and not return_all:
-                return [(ring_descriptor.descriptor_index, hits[0])]
+            hit_res, _ = _check_intra_residue_bonds(
+                int(system.residue_types[idx]), heavy_all[idx], system.hydrogen_coordinates[idx],
+                ring_descriptor, radius, cull_r2,
+            )
+            if hit_res:
+                _add_hit(idx)
+                if not return_all:
+                    return [(ring_descriptor.descriptor_index, hits[0])]
 
     # 2. Peptide bonds touching dirty residues
     for k in pep_starts:
         if k not in valid_nbrs_set and (k + 1) not in valid_nbrs_set:
             continue
-        c_pt = heavy_all[k, _C_SLOT]
-        n_pt = heavy_all[k + 1, _N_SLOT]
-        if not (np.isfinite(c_pt).all() and np.isfinite(n_pt).all()):
-            continue
-        if (
-            ring_is_pro
-            and (k + 1) == ring_res
-            and float(np.linalg.norm(c_pt - n_pt)) <= _PEPTIDE_BOND_MAX_LENGTH
-        ):
-            continue
-        dc = float(np.dot(c_pt - centroid, normal_vector))
-        dn = float(np.dot(n_pt - centroid, normal_vector))
-        if dc * dn >= 0.0:
-            continue
-        if (
-            min(float(c_pt[0]), float(n_pt[0])) > ring_hi[0]
-            or max(float(c_pt[0]), float(n_pt[0])) < ring_lo[0]
-            or min(float(c_pt[1]), float(n_pt[1])) > ring_hi[1]
-            or max(float(c_pt[1]), float(n_pt[1])) < ring_lo[1]
-            or min(float(c_pt[2]), float(n_pt[2])) > ring_hi[2]
-            or max(float(c_pt[2]), float(n_pt[2])) < ring_lo[2]
-        ):
-            continue
-        if _bond_penetrates_plane(
-            normal_vector, centroid, projections, radius, c_pt, n_pt, dc, dn
-        ):
-            if return_all:
-                _add_hit(k)
-                _add_hit(k + 1)
-            else:
-                primary = k if k in valid_nbrs_set else k + 1
-                return [(ring_descriptor.descriptor_index, primary)]
+        early = _check_peptide_bond_penetration(
+            heavy_all[k, _C_SLOT], heavy_all[k + 1, _N_SLOT], k, ring_is_pro, ring_descriptor, radius,
+            ring_lo=ring_lo, ring_hi=ring_hi, primary_res=k if k in valid_nbrs_set else k + 1,
+            return_all=return_all, add_hit=_add_hit,
+        )
+        if early is not None:
+            return [(ring_descriptor.descriptor_index, early)]
 
     # 3. Disulfide SG-SG bonds touching dirty residues
-    for res_a, res_b in dirty_ss:
-        if res_a == ring_res or res_b == ring_res:
-            continue
-        sg_a = heavy_all[res_a, _SG_SLOT]
-        sg_b = heavy_all[res_b, _SG_SLOT]
-        if not (np.isfinite(sg_a).all() and np.isfinite(sg_b).all()):
-            continue
-        if (
-            float(np.sum((sg_a - centroid) ** 2)) > cull_r2
-            and float(np.sum((sg_b - centroid) ** 2)) > cull_r2
-        ):
-            continue
-        da = float(np.dot(sg_a - centroid, normal_vector))
-        db = float(np.dot(sg_b - centroid, normal_vector))
-        if da * db < 0.0 and _bond_penetrates_plane(
-            normal_vector, centroid, projections, radius, sg_a, sg_b, da, db
-        ):
-            if return_all:
-                _add_hit(res_a)
-                _add_hit(res_b)
-            else:
-                return [(ring_descriptor.descriptor_index, res_a)]
+    if dirty_ss:
+        early = _check_disulfide_penetrations(
+            heavy_all, dirty_ss, ring_descriptor, radius, cull_r2, return_all, _add_hit
+        )
+        if early is not None:
+            return [(ring_descriptor.descriptor_index, early)]
 
     return [(ring_descriptor.descriptor_index, h) for h in hits]
 
@@ -1143,62 +876,32 @@ def find_dirty_penetrations(
         return []
 
     dirty_sorted = sorted(dirty_set)
-    ss_bonds = (
-        disulfide_bonds if disulfide_bonds is not None else detect_disulfide_bonds(system)
-    )
+    ss_bonds = detect_disulfide_bonds(system) if disulfide_bonds is None else disulfide_bonds
     affected_rds = _affected_ring_descriptors(
         system, ring_descriptors, neighbor_list, dirty_sorted, reverse_index=reverse_index
     )
     if not affected_rds:
         return []
 
-    aabbs = residue_aabbs if residue_aabbs is not None else compute_residue_aabbs(system)
-    linked = (
-        peptide_linked
-        if peptide_linked is not None
-        else _compute_peptide_linked_mask(system)
-    )
-
-    moving_rds: list[RingDescriptor] = []
-    static_rds: list[RingDescriptor] = []
-    for rd in affected_rds:
-        if rd.residue_index in dirty_set:
-            moving_rds.append(rd)
-        else:
-            static_rds.append(rd)
+    aabbs = compute_residue_aabbs(system) if residue_aabbs is None else residue_aabbs
+    linked = peptide_linked_mask(system) if peptide_linked is None else peptide_linked
+    moving_rds = [rd for rd in affected_rds if rd.residue_index in dirty_set]
+    static_rds = [rd for rd in affected_rds if rd.residue_index not in dirty_set]
 
     results: list[tuple[int, int]] = []
     for rd in moving_rds:
-        results.extend(
-            find_ring_penetrations(
-                system,
-                rd,
-                neighbor_list,
-                disulfide_bonds=ss_bonds,
-                return_all=return_all,
-                residue_aabbs=aabbs,
-                peptide_linked=linked,
-            )
-        )
+        results.extend(find_ring_penetrations(
+            system, rd, neighbor_list,
+            disulfide_bonds=ss_bonds, return_all=return_all, residue_aabbs=aabbs, peptide_linked=linked,
+        ))
 
     if static_rds:
-        hit_static, pep_starts, dirty_ss = _dirty_cull_data(
-            system, dirty_set, static_rds, aabbs, linked, ss_bonds
-        )
+        hit_static, pep_starts, dirty_ss = _dirty_cull_data(system, dirty_set, static_rds, aabbs, linked, ss_bonds)
         for rd in hit_static:
-            results.extend(
-                _find_static_ring_dirty_penetrations(
-                    system,
-                    rd,
-                    neighbor_list,
-                    dirty_sorted,
-                    pep_starts,
-                    dirty_ss,
-                    return_all=return_all,
-                    residue_aabbs=aabbs,
-                )
-            )
-
+            results.extend(_find_static_ring_dirty_penetrations(
+                system, rd, neighbor_list, dirty_sorted, pep_starts, dirty_ss,
+                return_all=return_all, residue_aabbs=aabbs,
+            ))
     return results
 
 
@@ -1220,53 +923,32 @@ def update_penetrations(
     if not dirty_set:
         return list(previous_penetrations)
 
-    ss_bonds = (
-        disulfide_bonds if disulfide_bonds is not None else detect_disulfide_bonds(system)
-    )
+    ss_bonds = detect_disulfide_bonds(system) if disulfide_bonds is None else disulfide_bonds
     affected_rds = _affected_ring_descriptors(
         system, ring_descriptors, neighbor_list, sorted(dirty_set), reverse_index=reverse_index
     )
     if not affected_rds:
         return list(previous_penetrations)
 
-    aabbs = residue_aabbs if residue_aabbs is not None else compute_residue_aabbs(system)
-    linked = (
-        peptide_linked
-        if peptide_linked is not None
-        else _compute_peptide_linked_mask(system)
-    )
+    aabbs = compute_residue_aabbs(system) if residue_aabbs is None else residue_aabbs
+    linked = peptide_linked_mask(system) if peptide_linked is None else peptide_linked
 
     # Rings that moved or previously had a penetration always need full recheck.
     # Static clean rings can ONLY gain a penetration if their padded AABB overlaps
     # a dirty residue's AABB, a dirty peptide bond segment AABB, or a dirty disulfide AABB.
     prev_pen_descs = {p[0] for p in previous_penetrations}
-    must_check: list[RingDescriptor] = []
-    static_clean: list[RingDescriptor] = []
-    for rd in affected_rds:
-        if rd.residue_index in dirty_set or rd.descriptor_index in prev_pen_descs:
-            must_check.append(rd)
-        else:
-            static_clean.append(rd)
-
+    must_check = [rd for rd in affected_rds if rd.residue_index in dirty_set or rd.descriptor_index in prev_pen_descs]
+    static_clean = [rd for rd in affected_rds if rd.residue_index not in dirty_set and rd.descriptor_index not in prev_pen_descs]
     if static_clean:
-        hit_static, _, _ = _dirty_cull_data(
-            system, dirty_set, static_clean, aabbs, linked, ss_bonds
-        )
+        hit_static, _, _ = _dirty_cull_data(system, dirty_set, static_clean, aabbs, linked, ss_bonds)
         must_check.extend(hit_static)
 
     recheck_desc_indexes = {rd.descriptor_index for rd in must_check}
     kept = [p for p in previous_penetrations if p[0] not in recheck_desc_indexes]
     rechecked: list[tuple[int, int]] = []
     for rd in must_check:
-        rechecked.extend(
-            find_ring_penetrations(
-                system,
-                rd,
-                neighbor_list,
-                disulfide_bonds=ss_bonds,
-                return_all=return_all,
-                residue_aabbs=aabbs,
-                peptide_linked=linked,
-            )
-        )
+        rechecked.extend(find_ring_penetrations(
+            system, rd, neighbor_list,
+            disulfide_bonds=ss_bonds, return_all=return_all, residue_aabbs=aabbs, peptide_linked=linked,
+        ))
     return sorted(set(kept + rechecked), key=lambda p: (p[0], p[1]))

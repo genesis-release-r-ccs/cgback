@@ -35,6 +35,8 @@ exclude = [
     "/.agents",
     "/AGENTS.md",
     "/assets",
+    "/uv.lock",
+    "/pylock.toml",
 ]
 
 [project.optional-dependencies]

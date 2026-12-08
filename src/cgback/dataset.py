@@ -86,27 +86,23 @@ _RESIDUE_TARGET_ATOM_INDICES: tuple[tuple[int, ...], ...] = tuple(
 _RESIDUE_NUM_TARGET_ATOMS: tuple[int, ...] = tuple(len(idxs) for idxs in _RESIDUE_TARGET_ATOM_INDICES)
 
 
-def _build_residue_h_template(r_type: int) -> Tensor:
+def _build_residue_h_template_np(r_type: int) -> NDArray[np.float32]:
     atom_idxs = _RESIDUE_TARGET_ATOM_INDICES[r_type]
-    template = torch.zeros((len(atom_idxs), _NUM_NODE_FEATURES), dtype=torch.float32)
+    template = np.zeros((len(atom_idxs), _NUM_NODE_FEATURES), dtype=np.float32)
     if atom_idxs:
-        rows = torch.arange(len(atom_idxs), dtype=torch.int64)
-        template[rows, torch.tensor(atom_idxs, dtype=torch.int64)] = 1.0
+        rows = np.arange(len(atom_idxs), dtype=np.intp)
+        template[rows, np.asarray(atom_idxs, dtype=np.intp)] = 1.0
         template[:, _RESIDUE_OFFSET + _RESIDUE_TYPE_TO_DATASET_IDX[r_type]] = 1.0
         template[:, _CONNECTIVITY_OFFSET + Connectivity.CENTRAL.value] = 1.0
     return template
 
 
-_RESIDUE_H_TEMPLATE: tuple[Tensor, ...] = tuple(
-    _build_residue_h_template(r_type) for r_type in range(len(RESIDUE_TYPE_DECODER))
-)
 _RESIDUE_H_TEMPLATE_NP: tuple[NDArray[np.float32], ...] = tuple(
-    t.numpy() for t in _RESIDUE_H_TEMPLATE
+    _build_residue_h_template_np(r_type) for r_type in range(len(RESIDUE_TYPE_DECODER))
 )
 
 
-@lru_cache(maxsize=256)
-def _complete_graph_edges(num_nodes: int) -> Tensor:
+def _build_complete_graph_edges(num_nodes: int) -> Tensor:
     if num_nodes < 2:
         return torch.empty((2, 0), dtype=torch.int64)
     nodes = torch.arange(num_nodes, dtype=torch.int64)
@@ -116,6 +112,16 @@ def _complete_graph_edges(num_nodes: int) -> Tensor:
 
 
 @lru_cache(maxsize=256)
+def _complete_graph_edges_cached(num_nodes: int) -> Tensor:
+    return _build_complete_graph_edges(num_nodes)
+
+
+def _complete_graph_edges(num_nodes: int) -> Tensor:
+    if num_nodes <= 96:
+        return _complete_graph_edges_cached(num_nodes)
+    return _build_complete_graph_edges(num_nodes)
+
+
 def _complete_graph_edges_np(num_nodes: int) -> NDArray[np.int64]:
     return _complete_graph_edges(num_nodes).numpy()
 
@@ -363,72 +369,181 @@ class ProteinDataset(torch.utils.data.Dataset):
         return len(self.indexes)
 
     def __getitem__(self, item_idx: int) -> GraphDatasetItem:
-        idx = int(self.indexes[item_idx])
-        r_type = int(self.residue_types[idx])
-        neighbors = self.neighbor_lists[item_idx]
-        other_neighbors = [jdx for jdx in neighbors if jdx != idx]
-
-        num_h = _RESIDUE_NUM_TARGET_ATOMS[r_type]
-        num_u = 1 + len(other_neighbors)
-        num_nodes = num_h + num_u
-
-        hu = torch.zeros((num_nodes, _NUM_NODE_FEATURES), dtype=torch.float32)
-        hu[:num_h].copy_(_RESIDUE_H_TEMPLATE[r_type])
-        hu[num_h:, _CA_ATOM_IDX] = 1.0
-        hu[num_h, _RESIDUE_OFFSET + _RESIDUE_TYPE_TO_DATASET_IDX[r_type]] = 1.0
-        hu[num_h, _CONNECTIVITY_OFFSET + Connectivity.CENTRAL.value] = 1.0
-
-        if other_neighbors:
-            chn_idx = self.chain_ids[idx]
-            loc_idx = int(self.loc_types[idx])
-            for row, jdx in enumerate(other_neighbors, start=num_h + 1):
-                j_res_idx = _RESIDUE_TYPE_TO_DATASET_IDX[int(self.residue_types[jdx])]
-                loc_jdx = int(self.loc_types[jdx])
-                if (
-                    idx == jdx + 1
-                    and chn_idx == self.chain_ids[jdx]
-                    and (loc_jdx & _CTER_FLAG) == 0
-                    and (loc_idx & _NTER_FLAG) == 0
-                ):
-                    c_val = Connectivity.N_TERMINAL.value
-                elif (
-                    idx == jdx - 1
-                    and chn_idx == self.chain_ids[jdx]
-                    and (loc_idx & _CTER_FLAG) == 0
-                    and (loc_jdx & _NTER_FLAG) == 0
-                ):
-                    c_val = Connectivity.C_TERMINAL.value
-                else:
-                    c_val = Connectivity.DISCONNECTED.value
-                hu[row, _RESIDUE_OFFSET + j_res_idx] = 1.0
-                hu[row, _CONNECTIVITY_OFFSET + c_val] = 1.0
-
-        ctx_indices = [idx, *other_neighbors]
-        center_ca = self.ca_coords[idx]
-        w = torch.from_numpy(self.ca_coords[ctx_indices] - center_ca)
-
-        if self.init_coords is not None:
-            slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
-            x = torch.from_numpy(
-                np.ascontiguousarray(self.init_coords[item_idx, slots, :], dtype=np.float32)
-            )
-        elif self.noise:
-            if self.generator is not None and self.generator.device.type == "cpu":
-                x = torch.randn((num_h, 3), dtype=torch.float32, generator=self.generator)
-            else:
-                local_gen = torch.Generator(device="cpu")
-                local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
-                x = torch.randn((num_h, 3), dtype=torch.float32, generator=local_gen)
-        else:
-            slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
-            x = torch.from_numpy(
-                self.system.heavy_coordinates[idx, slots, :].astype(np.float32) - center_ca
-            )
-        xw = torch.cat((x, w), dim=0)
-
+        hu_np, xw_np, _, num_h_list, num_u_list, _ = _assemble_protein_graphs_np(
+            self, (item_idx,), include_edges=False, include_mask=False
+        )
+        num_h = num_h_list[0]
+        num_u = num_u_list[0]
         # Shared read-only template: collate_fn concatenates into a fresh tensor before offsetting
-        e = _complete_graph_edges(num_nodes)
-        return GraphDatasetItem(hu, xw, e, num_h, num_u)
+        e = _complete_graph_edges(num_h + num_u)
+        return GraphDatasetItem(
+            hu=torch.from_numpy(hu_np),
+            xw=torch.from_numpy(xw_np),
+            e=e,
+            num_h=num_h,
+            num_u=num_u,
+        )
+
+
+def _assemble_protein_graphs_np(
+    dataset: ProteinDataset,
+    item_indices: Sequence[int],
+    *,
+    include_edges: bool = True,
+    include_mask: bool = True,
+) -> tuple[
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.int64] | None,
+    list[int],
+    list[int],
+    NDArray[np.int64] | None,
+]:
+    """Assemble concatenated NumPy graph arrays for selected ``ProteinDataset`` items."""
+    indexes = dataset.indexes
+    res_types = dataset.residue_types
+    chain_ids = dataset.chain_ids
+    loc_types = dataset.loc_types
+    ca_coords = dataset.ca_coords
+    neighbor_lists = dataset.neighbor_lists
+    init_coords = dataset.init_coords
+    use_noise = dataset.noise
+    gen = dataset.generator
+    heavy_coords = dataset.system.heavy_coordinates
+
+    res_idx_list: list[int] = []
+    r_type_list: list[int] = []
+    num_h_list: list[int] = []
+    num_u_list: list[int] = []
+    ctx_nbrs_flat: list[int] = []
+    ctx_owners_flat: list[int] = []
+
+    total_nodes = 0
+    total_h = 0
+    total_edges = 0
+
+    for item_idx in item_indices:
+        idx = int(indexes[item_idx])
+        r_type = int(res_types[idx])
+        n_h = _RESIDUE_NUM_TARGET_ATOMS[r_type]
+        nbrs = neighbor_lists[item_idx]
+        other = [jdx for jdx in nbrs if jdx != idx]
+        n_u = 1 + len(other)
+        n_nodes = n_h + n_u
+
+        res_idx_list.append(idx)
+        r_type_list.append(r_type)
+        num_h_list.append(n_h)
+        num_u_list.append(n_u)
+
+        ctx_nbrs_flat.append(idx)
+        ctx_nbrs_flat.extend(other)
+        ctx_owners_flat.extend([idx] * n_u)
+
+        total_nodes += n_nodes
+        total_h += n_h
+        if include_edges:
+            total_edges += n_nodes * (n_nodes - 1)
+
+    hu_np = np.zeros((total_nodes, _NUM_NODE_FEATURES), dtype=np.float32)
+    xw_np = np.empty((total_nodes, 3), dtype=np.float32)
+    e_np = np.empty((2, total_edges), dtype=np.int64) if include_edges else None
+    mask_np = np.zeros((total_nodes, 1), dtype=np.int64) if include_mask else None
+
+    total_u = total_nodes - total_h
+    ctx_rows = np.empty(total_u, dtype=np.intp)
+
+    # Pre-draw bulk random noise when no CPU generator is provided (single os.urandom seed)
+    use_cpu_gen = gen is not None and gen.device.type == "cpu"
+    bulk_noise_np = None
+    if init_coords is None and use_noise and not use_cpu_gen and total_h > 0:
+        local_gen = torch.Generator(device="cpu")
+        local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+        bulk_noise_np = torch.randn((total_h, 3), dtype=torch.float32, generator=local_gen).numpy()
+
+    node_off = 0
+    edge_off = 0
+    ctx_off = 0
+    h_off = 0
+
+    for item_idx, idx, r_type, n_h, n_u in zip(
+        item_indices, res_idx_list, r_type_list, num_h_list, num_u_list, strict=True
+    ):
+        n_nodes = n_h + n_u
+
+        if n_h > 0:
+            hu_np[node_off : node_off + n_h] = _RESIDUE_H_TEMPLATE_NP[r_type]
+            if mask_np is not None:
+                mask_np[node_off : node_off + n_h, 0] = 1
+            if init_coords is not None:
+                slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
+                xw_np[node_off : node_off + n_h] = init_coords[item_idx, slots, :]
+            elif use_noise:
+                if use_cpu_gen:
+                    assert gen is not None
+                    xw_np[node_off : node_off + n_h] = torch.randn(
+                        (n_h, 3), dtype=torch.float32, generator=gen
+                    ).numpy()
+                else:
+                    assert bulk_noise_np is not None
+                    xw_np[node_off : node_off + n_h] = bulk_noise_np[h_off : h_off + n_h]
+            else:
+                slots = _RESIDUE_TARGET_SLOT_INDICES[r_type]
+                xw_np[node_off : node_off + n_h] = heavy_coords[idx, slots, :] - ca_coords[idx]
+            h_off += n_h
+
+        ctx_rows[ctx_off : ctx_off + n_u] = np.arange(node_off + n_h, node_off + n_nodes, dtype=np.intp)
+        ctx_off += n_u
+
+        if e_np is not None:
+            n_edges = n_nodes * (n_nodes - 1)
+            if n_edges > 0:
+                tpl = _complete_graph_edges_np(n_nodes)
+                np.add(tpl, node_off, out=e_np[:, edge_off : edge_off + n_edges])
+                edge_off += n_edges
+
+        node_off += n_nodes
+
+    if total_u > 0:
+        ctx_nbrs = np.asarray(ctx_nbrs_flat, dtype=np.intp)
+        ctx_owners = np.asarray(ctx_owners_flat, dtype=np.intp)
+
+        hu_np[ctx_rows, _CA_ATOM_IDX] = 1.0
+        hu_np[ctx_rows, _RESIDUE_OFFSET + _RESIDUE_TYPE_TO_DATASET_IDX_ARR[res_types[ctx_nbrs]]] = 1.0
+
+        is_central = ctx_nbrs == ctx_owners
+        same_chain = chain_ids[ctx_nbrs] == chain_ids[ctx_owners]
+        loc_o = loc_types[ctx_owners]
+        loc_n = loc_types[ctx_nbrs]
+        is_n_term = (
+            (ctx_owners == ctx_nbrs + 1)
+            & same_chain
+            & ((loc_n & _CTER_FLAG) == 0)
+            & ((loc_o & _NTER_FLAG) == 0)
+        )
+        is_c_term = (
+            (ctx_owners == ctx_nbrs - 1)
+            & same_chain
+            & ((loc_o & _CTER_FLAG) == 0)
+            & ((loc_n & _NTER_FLAG) == 0)
+        )
+        conn = np.where(
+            is_central,
+            Connectivity.CENTRAL.value,
+            np.where(
+                is_n_term,
+                Connectivity.N_TERMINAL.value,
+                np.where(
+                    is_c_term,
+                    Connectivity.C_TERMINAL.value,
+                    Connectivity.DISCONNECTED.value,
+                ),
+            ),
+        )
+        hu_np[ctx_rows, _CONNECTIVITY_OFFSET + conn] = 1.0
+        xw_np[ctx_rows] = ca_coords[ctx_nbrs] - ca_coords[ctx_owners]
+
+    return hu_np, xw_np, e_np, num_h_list, num_u_list, mask_np
 
 
 class EdgeBudgetBatchSampler(torch.utils.data.Sampler[list[int]]):

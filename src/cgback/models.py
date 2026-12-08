@@ -48,18 +48,19 @@ def builtin_checkpoint_filename(
     )
 
 
+def _err_detail(exc: BaseException) -> str:
+    return str(exc) or type(exc).__name__
+
+
 def extract_state_dict(checkpoint: Any) -> collections.OrderedDict[str, torch.Tensor]:
     raw_state_dict: Any = None
     if isinstance(checkpoint, dict):
-        if (
-            "model" in checkpoint
-            and isinstance(checkpoint["model"], dict)
-            and "state_dict" in checkpoint["model"]
-        ):
-            raw_state_dict = checkpoint["model"]["state_dict"]
-        elif "model_state_dict" in checkpoint and isinstance(checkpoint["model_state_dict"], dict):
+        model_entry = checkpoint.get("model")
+        if isinstance(model_entry, dict) and "state_dict" in model_entry:
+            raw_state_dict = model_entry["state_dict"]
+        elif isinstance(checkpoint.get("model_state_dict"), dict):
             raw_state_dict = checkpoint["model_state_dict"]
-        elif "state_dict" in checkpoint and isinstance(checkpoint["state_dict"], dict):
+        elif isinstance(checkpoint.get("state_dict"), dict):
             raw_state_dict = checkpoint["state_dict"]
         elif checkpoint and all(isinstance(v, torch.Tensor) for v in checkpoint.values()):
             raw_state_dict = checkpoint
@@ -67,11 +68,10 @@ def extract_state_dict(checkpoint: Any) -> collections.OrderedDict[str, torch.Te
     if not isinstance(raw_state_dict, dict):
         raise ModelLoadError("Checkpoint does not contain a valid model state_dict.")
 
-    cleaned: collections.OrderedDict[str, torch.Tensor] = collections.OrderedDict()
-    for key, value in raw_state_dict.items():
-        clean_key = key[7:] if key.startswith("module.") else key
-        cleaned[clean_key] = value
-    return cleaned
+    return collections.OrderedDict(
+        (key[7:] if key.startswith("module.") else key, value)
+        for key, value in raw_state_dict.items()
+    )
 
 
 def _load_checkpoint_file(
@@ -84,32 +84,35 @@ def _load_checkpoint_file(
     if not checkpoint_path.is_file():
         raise CheckpointNotFoundError(f"Checkpoint file not found: '{checkpoint_path}'")
 
+    def _torch_load(weights_only: bool) -> Any:
+        try:
+            return torch.load(str(checkpoint_path), map_location=device, weights_only=weights_only)
+        except FileNotFoundError as exc:
+            raise CheckpointNotFoundError(f"Checkpoint file not found: '{checkpoint_path}'") from exc
+
     try:
-        return torch.load(str(checkpoint_path), map_location=device, weights_only=True)
-    except FileNotFoundError as exc:
-        raise CheckpointNotFoundError(f"Checkpoint file not found: '{checkpoint_path}'") from exc
+        return _torch_load(True)
     except (pickle.UnpicklingError, RuntimeError) as exc:
         if not allow_legacy_fallback:
-            detail = str(exc) or type(exc).__name__
-            raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {detail}") from exc
+            raise ModelLoadError(
+                f"Failed to load checkpoint '{checkpoint_path}': {_err_detail(exc)}"
+            ) from exc
         logger.warning(
             "Loading custom checkpoint with weights_only=False (legacy format fallback); "
             "only load checkpoints from trusted sources."
         )
         try:
-            return torch.load(str(checkpoint_path), map_location=device, weights_only=False)
-        except FileNotFoundError as fb_exc:
-            raise CheckpointNotFoundError(
-                f"Checkpoint file not found: '{checkpoint_path}'"
-            ) from fb_exc
+            return _torch_load(False)
+        except CheckpointNotFoundError:
+            raise
         except Exception as fb_exc:
-            detail = str(fb_exc) or type(fb_exc).__name__
             raise ModelLoadError(
-                f"Failed to load custom checkpoint '{checkpoint_path}': {detail}"
+                f"Failed to load custom checkpoint '{checkpoint_path}': {_err_detail(fb_exc)}"
             ) from fb_exc
     except (EOFError, ValueError, OSError) as exc:
-        detail = str(exc) or type(exc).__name__
-        raise ModelLoadError(f"Failed to load checkpoint '{checkpoint_path}': {detail}") from exc
+        raise ModelLoadError(
+            f"Failed to load checkpoint '{checkpoint_path}': {_err_detail(exc)}"
+        ) from exc
 
 
 def _is_compile_backend_error(exc: BaseException) -> bool:
@@ -128,12 +131,9 @@ def _is_compile_backend_error(exc: BaseException) -> bool:
 
 
 def _is_dir_writable(path: Path) -> bool:
-    if path.exists():
-        return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
-    parent = path.parent
-    while not parent.exists() and parent != parent.parent:
-        parent = parent.parent
-    return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
 
 
 def _ensure_writable_compile_caches() -> None:
@@ -142,25 +142,18 @@ def _ensure_writable_compile_caches() -> None:
     tmp_root = Path(tempfile.gettempdir())
     uid_suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
 
-    if not os.environ.get("TORCHINDUCTOR_CACHE_DIR"):
-        default_inductor = home / ".cache" / "torch" / "inductor"
-        if not _is_dir_writable(default_inductor):
-            fallback = tmp_root / f"cgback-torchinductor-cache{uid_suffix}"
-            try:
-                fallback.mkdir(parents=True, exist_ok=True)
-                os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(fallback)
-            except OSError:
-                pass
-
-    if not os.environ.get("TRITON_CACHE_DIR"):
-        default_triton = home / ".triton" / "cache"
-        if not _is_dir_writable(default_triton):
-            fallback = tmp_root / f"cgback-triton-cache{uid_suffix}"
-            try:
-                fallback.mkdir(parents=True, exist_ok=True)
-                os.environ["TRITON_CACHE_DIR"] = str(fallback)
-            except OSError:
-                pass
+    for env_var, rel_parts, fallback_prefix in (
+        ("TORCHINDUCTOR_CACHE_DIR", (".cache", "torch", "inductor"), "cgback-torchinductor-cache"),
+        ("TRITON_CACHE_DIR", (".triton", "cache"), "cgback-triton-cache"),
+    ):
+        if os.environ.get(env_var) or _is_dir_writable(home.joinpath(*rel_parts)):
+            continue
+        fallback = tmp_root / f"{fallback_prefix}{uid_suffix}"
+        try:
+            fallback.mkdir(parents=True, exist_ok=True)
+            os.environ[env_var] = str(fallback)
+        except OSError:
+            pass
 
 
 class _SafeCompiledChunkFn:
@@ -198,6 +191,13 @@ class _SafeCompiledChunkFn:
             self._eager_fn(*args, **kwargs)
 
 
+def _move_to_device(model: Diffuser, device: torch.device) -> Diffuser:
+    try:
+        return model.to(device)
+    except (RuntimeError, AssertionError, ValueError) as exc:
+        raise DeviceError(f"Device '{device}' is not available: {_err_detail(exc)}") from exc
+
+
 def load_diffuser_model(
     model_name: str,
     device: torch.device,
@@ -220,25 +220,19 @@ def load_diffuser_model(
         num_layers = custom_model.num_layers
         dim_hidden = custom_model.dim_hidden
         cutoff = custom_model.cutoff
-        allow_legacy = True
         ckpt_path: Path | None = custom_model.checkpoint_path
     else:
         default_steps, num_layers, dim_hidden, cutoff = MODEL_CONFIGS[model_name]
-        allow_legacy = False
         ckpt_path = None
 
     # Isolate nn.Module random weight init so lazy model loading never mutates caller's global RNG
     with torch.random.fork_rng(devices=[]):
         model = Diffuser(default_steps, NUM_NODE_FEATURES, dim_hidden, num_layers, "cosine")
-    try:
-        model = model.to(device)
-    except (RuntimeError, AssertionError, ValueError) as exc:
-        detail = str(exc) or type(exc).__name__
-        raise DeviceError(f"Device '{device}' is not available: {detail}") from exc
+    model = _move_to_device(model, device)
 
     if ckpt_path is not None:
         checkpoint = _load_checkpoint_file(
-            ckpt_path, device, allow_legacy_fallback=allow_legacy, logger=log
+            ckpt_path, device, allow_legacy_fallback=True, logger=log
         )
     else:
         filename = builtin_checkpoint_filename(default_steps, num_layers, dim_hidden, cutoff)
@@ -252,18 +246,13 @@ def load_diffuser_model(
     try:
         model.load_state_dict(state_dict)
     except RuntimeError as exc:
-        detail = str(exc) or type(exc).__name__
         raise ModelLoadError(
-            f"Model checkpoint is incompatible with the current version of CGBack: {detail}"
+            f"Model checkpoint is incompatible with the current version of CGBack: {_err_detail(exc)}"
         ) from exc
 
     if requested_timesteps is not None and requested_timesteps != default_steps:
         model.num_timesteps = int(requested_timesteps)
-        try:
-            model = model.to(device)
-        except (RuntimeError, AssertionError, ValueError) as exc:
-            detail = str(exc) or type(exc).__name__
-            raise DeviceError(f"Device '{device}' is not available: {detail}") from exc
+        model = _move_to_device(model, device)
 
     model.eval()
 

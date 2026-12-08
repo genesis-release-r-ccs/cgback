@@ -53,50 +53,60 @@ def resolve_effective_precision(device: str | torch.device, precision: str) -> s
     return "fp32"
 
 
+def _precision_to_dtype(eff_prec: str, default_dtype: torch.dtype) -> torch.dtype:
+    if eff_prec == "bf16":
+        return torch.bfloat16
+    if eff_prec == "fp16":
+        return torch.float16
+    return default_dtype
+
+
 def _autocast_context(device: torch.device, precision: str):
     prec = resolve_effective_precision(device, precision)
     if prec == "fp32":
         return contextlib.nullcontext()
-    dtype = torch.bfloat16 if prec == "bf16" else torch.float16
+    dtype = _precision_to_dtype(prec, torch.float32)
     if device.type == "cuda":
         return torch.autocast(device_type="cuda", dtype=dtype)
     if device.type == "cpu" and prec == "bf16":
-        return torch.autocast(device_type="cpu", dtype=torch.bfloat16)
+        return torch.autocast(device_type="cpu", dtype=dtype)
     return contextlib.nullcontext()
+
+
+def _make_local_generator(dev: torch.device) -> torch.Generator:
+    if dev.type == "cuda":
+        gen_dev = torch.device(
+            "cuda",
+            dev.index if dev.index is not None else torch.cuda.current_device(),
+        )
+    elif dev.type == "mps":
+        gen_dev = torch.device("mps")
+    else:
+        gen_dev = torch.device("cpu")
+    local_gen = torch.Generator(device=gen_dev)
+    local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+    return local_gen
 
 
 def _randn_like_with_generator(
     tensor: Tensor, generator: torch.Generator | None
 ) -> Tensor:
-    if generator is None:
-        if tensor.device.type in ("cuda", "mps"):
-            gen_dev = (
-                torch.device(
-                    "cuda",
-                    tensor.device.index
-                    if tensor.device.index is not None
-                    else torch.cuda.current_device(),
-                )
-                if tensor.device.type == "cuda"
-                else torch.device("mps")
-            )
-            local_gen = torch.Generator(device=gen_dev)
-            local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
-            return torch.randn(
-                tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=local_gen
-            )
-        local_gen = torch.Generator(device="cpu")
-        local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
+    gen = _make_local_generator(tensor.device) if generator is None else generator
+    if _same_device(gen.device, tensor.device):
         return torch.randn(
-            tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=local_gen
-        )
-    if _same_device(generator.device, tensor.device):
-        return torch.randn(
-            tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=generator
+            tensor.shape, dtype=tensor.dtype, device=tensor.device, generator=gen
         )
     return torch.randn(
-        tensor.shape, dtype=tensor.dtype, device=generator.device, generator=generator
+        tensor.shape, dtype=tensor.dtype, device=gen.device, generator=gen
     ).to(tensor.device, non_blocking=tensor.device.type == "cuda")
+
+
+def _resolve_scheduler(scheduler_type: str, num_timesteps: int) -> BaseScheduler:
+    match Scheduler(scheduler_type):
+        case Scheduler.LINEAR:
+            return LinearScheduler(num_timesteps=num_timesteps)
+        case Scheduler.COSINE:
+            return CosineScheduler(num_timesteps=num_timesteps)
 
 
 class Diffuser(nn.Module):
@@ -117,12 +127,7 @@ class Diffuser(nn.Module):
         self.num_layers = num_layers
         self.scheduler_type = scheduler_type
 
-        self.scheduler: BaseScheduler
-        match Scheduler(scheduler_type):
-            case Scheduler.LINEAR:
-                self.scheduler = LinearScheduler(num_timesteps=num_timesteps)
-            case Scheduler.COSINE:
-                self.scheduler = CosineScheduler(num_timesteps=num_timesteps)
+        self.scheduler: BaseScheduler = _resolve_scheduler(scheduler_type, num_timesteps)
 
         self.features_embedding = Linear(dim_features + 1, dim_embedding)
         self.egnn = CompleteLocalFrameEGNN(
@@ -136,12 +141,9 @@ class Diffuser(nn.Module):
     @num_timesteps.setter
     def num_timesteps(self, num_timesteps: int) -> None:
         self._num_timesteps = int(num_timesteps)
-        match Scheduler(self.scheduler_type):
-            case Scheduler.LINEAR:
-                self.scheduler = LinearScheduler(num_timesteps=self._num_timesteps)
-            case Scheduler.COSINE:
-                self.scheduler = CosineScheduler(num_timesteps=self._num_timesteps)
-        self.scheduler = self.scheduler.to(self.features_embedding.weight.device)
+        self.scheduler = _resolve_scheduler(self.scheduler_type, self._num_timesteps).to(
+            self.features_embedding.weight.device
+        )
 
     def forward(
         self, data: GraphDataloaderItem, device: str | torch.device = "cpu"
@@ -230,35 +232,41 @@ class Diffuser(nn.Module):
 
         # Hoist static node feature projection outside the denoising loop
         hu_proj = F.linear(hu, self.features_embedding.weight[:, :-1], self.features_embedding.bias)
+        del hu
         w_t = self.features_embedding.weight[:, -1]
 
-        # Hoist Layer-0 static projection when CompleteLocalFrameEGNN tiled inference is active
+        # Hoist tiled weights and Layer-0 static/timestep projections when tiled inference is active
+        can_tiled = (
+            isinstance(self.egnn, CompleteLocalFrameEGNN) and self.egnn._can_use_tiled_inference()
+        )
+        packed = None
         l0_proj_static: Tensor | None = None
-        l0_proj_t: Tensor | None = None
-        if (
-            isinstance(self.egnn, CompleteLocalFrameEGNN)
-            and self.egnn._can_use_tiled_inference()
-            and hu.shape[0] > 0
-        ):
-            with _autocast_context(dev, eff_prec):
-                compute_dtype = (
-                    torch.get_autocast_dtype(hu.device.type)
-                    if torch.is_autocast_enabled(hu.device.type)
-                    else hu_proj.dtype
+        l0_t_vec: Tensor | None = None
+        if can_tiled and hu_proj.shape[0] > 0:
+            compute_dtype = _precision_to_dtype(eff_prec, hu_proj.dtype)
+            packed = self.egnn._get_tiled_weights(hu_proj.device, compute_dtype)
+            eq_w0, inv_w0 = packed[0]
+            hu_proj_c = hu_proj if hu_proj.dtype == compute_dtype else hu_proj.to(compute_dtype)
+            w_t_c = w_t if w_t.dtype == compute_dtype else w_t.to(compute_dtype)
+            dim_h = hu_proj.shape[1]
+            l0_proj_static = F.linear(hu_proj_c, eq_w0.w_all, eq_w0.b_all)
+            l0_proj_t = F.linear(w_t_c, eq_w0.w_all)
+            z = torch.zeros(dim_h, device=hu_proj.device, dtype=compute_dtype)
+            if inv_w0 is not None:
+                l0_t_vec = torch.cat(
+                    (
+                        l0_proj_t[:dim_h] + l0_proj_t[dim_h : 2 * dim_h],
+                        z,
+                        l0_proj_t[2 * dim_h : 3 * dim_h] + l0_proj_t[3 * dim_h :],
+                        z,
+                    ),
+                    dim=0,
                 )
-                packed = self.egnn._get_tiled_weights(hu.device, compute_dtype)
-                eq_w0, inv_w0 = packed[0]
-                hu_proj_c = (
-                    hu_proj if hu_proj.dtype == compute_dtype else hu_proj.to(compute_dtype)
+            else:
+                l0_t_vec = torch.cat(
+                    (l0_proj_t[:dim_h] + l0_proj_t[dim_h : 2 * dim_h], z),
+                    dim=0,
                 )
-                w_t_c = w_t if w_t.dtype == compute_dtype else w_t.to(compute_dtype)
-                dim_h = hu_proj.shape[1]
-                l0_proj_static = F.linear(hu_proj_c, eq_w0.w_all)
-                if eq_w0.b0 is not None:
-                    l0_proj_static[:, :dim_h].add_(eq_w0.b0)
-                if inv_w0 is not None and inv_w0.b0 is not None:
-                    l0_proj_static[:, 2 * dim_h : 3 * dim_h].add_(inv_w0.b0)
-                l0_proj_t = F.linear(w_t_c, eq_w0.w_all)
 
         # Pre-generate reverse-step noise in one batched transfer to eliminate per-step H2D syncs
         # while preserving exact per-step RNG draw order when generator is provided.
@@ -275,29 +283,15 @@ class Diffuser(nn.Module):
                     device=dev, dtype=xw.dtype, non_blocking=non_blocking
                 )
             elif generator is None:
-                if dev.type in ("cuda", "mps"):
-                    gen_dev = (
-                        torch.device(
-                            "cuda",
-                            dev.index if dev.index is not None else torch.cuda.current_device(),
-                        )
-                        if dev.type == "cuda"
-                        else torch.device("mps")
-                    )
-                    local_gen = torch.Generator(device=gen_dev)
-                    local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
-                    noise_stack = torch.randn(
-                        (num_noise_steps, *xw.shape),
-                        dtype=xw.dtype,
-                        device=dev,
-                        generator=local_gen,
-                    )
-                else:
-                    local_gen = torch.Generator(device="cpu")
-                    local_gen.manual_seed(int.from_bytes(os.urandom(8), "little"))
-                    noise_stack = torch.randn(
-                        (num_noise_steps, *xw.shape), dtype=xw.dtype, generator=local_gen
-                    ).to(dev, non_blocking=non_blocking)
+                local_gen = _make_local_generator(dev)
+                noise_stack = torch.randn(
+                    (num_noise_steps, *xw.shape),
+                    dtype=xw.dtype,
+                    device=local_gen.device,
+                    generator=local_gen,
+                )
+                if not _same_device(local_gen.device, dev):
+                    noise_stack = noise_stack.to(dev, non_blocking=non_blocking)
             elif _same_device(generator.device, dev) and dev.type != "cpu":
                 noise_stack = torch.randn(
                     (num_noise_steps, *xw.shape),
@@ -306,13 +300,20 @@ class Diffuser(nn.Module):
                     generator=generator,
                 )
             elif not _same_device(generator.device, dev):
-                cpu_noises = [
+                cpu_stack = torch.empty(
+                    (num_noise_steps, *xw.shape), dtype=xw.dtype, device=generator.device
+                )
+                for s in range(num_noise_steps):
                     torch.randn(
-                        xw.shape, dtype=xw.dtype, device=generator.device, generator=generator
+                        xw.shape,
+                        dtype=xw.dtype,
+                        device=generator.device,
+                        generator=generator,
+                        out=cpu_stack[s],
                     )
-                    for _ in range(num_noise_steps)
-                ]
-                noise_stack = torch.stack(cpu_noises, dim=0).to(dev, non_blocking=non_blocking)
+                if dev.type == "cuda" and generator.device.type == "cpu" and xw.shape[0] >= 1024:
+                    cpu_stack = cpu_stack.pin_memory()
+                noise_stack = cpu_stack.to(dev, non_blocking=non_blocking)
 
         guidance_start = int(getattr(guidance_fn, "_start_step", t_start)) if guidance_fn is not None else 0
         guidance_min = int(getattr(guidance_fn, "_min_step", 1)) if guidance_fn is not None else 1
@@ -326,18 +327,23 @@ class Diffuser(nn.Module):
             else:
                 noise = None
             hut_embedding = hu_proj + (i / n_steps) * w_t
-            l0_proj = (
-                l0_proj_static + (i / n_steps) * l0_proj_t
-                if l0_proj_static is not None and l0_proj_t is not None
-                else None
-            )
-
-            with _autocast_context(dev, eff_prec):
-                if l0_proj is not None:
-                    _, noise_inference = self.egnn(
-                        hut_embedding, xw, e, target_mask=mask, e_last=e_last, l0_proj=l0_proj
-                    )
+            if can_tiled:
+                if xw.shape[0] == 0:
+                    noise_inference = xw
                 else:
+                    l0_t_shift = (i / n_steps) * l0_t_vec if l0_t_vec is not None else None
+                    _, noise_inference = self.egnn._forward_inference_tiled(
+                        hut_embedding,
+                        xw,
+                        e,
+                        target_mask=mask,
+                        e_last=e_last,
+                        l0_proj=l0_proj_static,
+                        l0_t_shift=l0_t_shift,
+                        packed=packed,
+                    )
+            else:
+                with _autocast_context(dev, eff_prec):
                     _, noise_inference = self.egnn(
                         hut_embedding, xw, e, target_mask=mask, e_last=e_last
                     )

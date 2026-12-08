@@ -12,6 +12,27 @@ from numpy.typing import NDArray
 if TYPE_CHECKING:
     from cgback.refinement import QualityReport
 
+_CA_SLOT = 1
+
+_PER_RESIDUE_ARRAY_FIELDS: tuple[str, ...] = (
+    "chain_ids",
+    "residue_types",
+    "loc_types",
+    "heavy_coordinates",
+    "hydrogen_coordinates",
+    "heavy_mask",
+    "hydrogen_mask",
+    "chain_names",
+    "residue_numbers",
+    "insertion_codes",
+    "ter_after_residue",
+    "protonation_states",
+    "heavy_b_factors",
+    "hydrogen_b_factors",
+    "heavy_occupancies",
+    "is_chain_break_after",
+)
+
 
 @dataclasses.dataclass
 class HetatmRecord:
@@ -59,51 +80,28 @@ class System:
 
     def __post_init__(self) -> None:
         n = len(self.residue_types)
-        if self.chain_ids.shape != (n,):
-            raise ValueError(f"chain_ids must have shape ({n},), got {self.chain_ids.shape}.")
-        if self.loc_types.shape != (n,):
-            raise ValueError(f"loc_types must have shape ({n},), got {self.loc_types.shape}.")
-        if self.heavy_coordinates.shape != (n, 15, 3):
-            raise ValueError(
-                f"heavy_coordinates must have shape ({n}, 15, 3), got {self.heavy_coordinates.shape}."
-            )
-        if self.hydrogen_coordinates.shape != (n, 16, 3):
-            raise ValueError(
-                f"hydrogen_coordinates must have shape ({n}, 16, 3), got {self.hydrogen_coordinates.shape}."
-            )
-        if self.heavy_mask.shape != (n,):
-            raise ValueError(f"heavy_mask must have shape ({n},), got {self.heavy_mask.shape}.")
-        if self.hydrogen_mask.shape != (n,):
-            raise ValueError(
-                f"hydrogen_mask must have shape ({n},), got {self.hydrogen_mask.shape}."
-            )
-
-        for field_name in (
-            "chain_names",
-            "residue_numbers",
-            "insertion_codes",
-            "ter_after_residue",
-            "protonation_states",
-            "is_chain_break_after",
-        ):
+        expected_shapes: tuple[tuple[str, tuple[int, ...], bool], ...] = (
+            ("chain_ids", (n,), True),
+            ("loc_types", (n,), True),
+            ("heavy_coordinates", (n, 15, 3), True),
+            ("hydrogen_coordinates", (n, 16, 3), True),
+            ("heavy_mask", (n,), True),
+            ("hydrogen_mask", (n,), True),
+            ("chain_names", (n,), False),
+            ("residue_numbers", (n,), False),
+            ("insertion_codes", (n,), False),
+            ("ter_after_residue", (n,), False),
+            ("protonation_states", (n,), False),
+            ("is_chain_break_after", (n,), False),
+            ("heavy_b_factors", (n, 15), False),
+            ("hydrogen_b_factors", (n, 16), False),
+            ("heavy_occupancies", (n, 15), False),
+            ("box_vectors", (3, 3), False),
+        )
+        for field_name, expected, required in expected_shapes:
             arr = getattr(self, field_name)
-            if arr is not None and arr.shape != (n,):
-                raise ValueError(f"{field_name} must have shape ({n},), got {arr.shape}.")
-
-        if self.heavy_b_factors is not None and self.heavy_b_factors.shape != (n, 15):
-            raise ValueError(
-                f"heavy_b_factors must have shape ({n}, 15), got {self.heavy_b_factors.shape}."
-            )
-        if self.hydrogen_b_factors is not None and self.hydrogen_b_factors.shape != (n, 16):
-            raise ValueError(
-                f"hydrogen_b_factors must have shape ({n}, 16), got {self.hydrogen_b_factors.shape}."
-            )
-        if self.heavy_occupancies is not None and self.heavy_occupancies.shape != (n, 15):
-            raise ValueError(
-                f"heavy_occupancies must have shape ({n}, 15), got {self.heavy_occupancies.shape}."
-            )
-        if self.box_vectors is not None and self.box_vectors.shape != (3, 3):
-            raise ValueError(f"box_vectors must have shape (3, 3), got {self.box_vectors.shape}.")
+            if (required or arr is not None) and arr.shape != expected:
+                raise ValueError(f"{field_name} must have shape {expected}, got {arr.shape}.")
 
     def __len__(self) -> int:
         return len(self.residue_types)
@@ -166,7 +164,7 @@ class System:
     @property
     def ca_coordinates(self) -> NDArray[np.float32]:
         """View of C-alpha coordinates of shape (N, 3)."""
-        return self.heavy_coordinates[:, 1, :]
+        return self.heavy_coordinates[:, _CA_SLOT, :]
 
     @classmethod
     def from_ca_coords(
@@ -281,7 +279,7 @@ class System:
 
         loc_types = determine_loc_types(cids)
         heavy_coords = np.full((n, NUM_HEAVY_SLOTS, 3), np.nan, dtype=np.float32)
-        heavy_coords[:, 1, :] = ca
+        heavy_coords[:, _CA_SLOT, :] = ca
         hydrogen_coords = np.full((n, NUM_HYDROGEN_SLOTS, 3), np.nan, dtype=np.float32)
         heavy_mask = np.ones(n, dtype=bool)
         hydrogen_mask = np.ones(n, dtype=bool)
@@ -374,126 +372,60 @@ class System:
         )
 
     def clone(self) -> System:
-        return System(
-            chain_ids=self.chain_ids.copy(),
-            residue_types=self.residue_types.copy(),
-            loc_types=self.loc_types.copy(),
-            heavy_coordinates=self.heavy_coordinates.copy(),
-            hydrogen_coordinates=self.hydrogen_coordinates.copy(),
-            heavy_mask=self.heavy_mask.copy(),
-            hydrogen_mask=self.hydrogen_mask.copy(),
-            chain_names=self.chain_names.copy() if self.chain_names is not None else None,
-            residue_numbers=self.residue_numbers.copy() if self.residue_numbers is not None else None,
-            insertion_codes=self.insertion_codes.copy() if self.insertion_codes is not None else None,
-            ter_after_residue=(
-                self.ter_after_residue.copy() if self.ter_after_residue is not None else None
-            ),
-            cryst1=self.cryst1,
-            box_vectors=self.box_vectors.copy() if self.box_vectors is not None else None,
-            hetatm_records=(
-                [dataclasses.replace(rec) for rec in self.hetatm_records]
-                if self.hetatm_records is not None
-                else None
-            ),
-            hetatm_coordinates=(
-                self.hetatm_coordinates.copy() if self.hetatm_coordinates is not None else None
-            ),
-            protonation_states=(
-                self.protonation_states.copy() if self.protonation_states is not None else None
-            ),
-            heavy_b_factors=(
-                self.heavy_b_factors.copy() if self.heavy_b_factors is not None else None
-            ),
-            hydrogen_b_factors=(
-                self.hydrogen_b_factors.copy() if self.hydrogen_b_factors is not None else None
-            ),
-            heavy_occupancies=(
-                self.heavy_occupancies.copy() if self.heavy_occupancies is not None else None
-            ),
-            is_chain_break_after=(
-                self.is_chain_break_after.copy() if self.is_chain_break_after is not None else None
-            ),
+        return _build_derived_system(self)
+
+
+def _build_derived_system(system: System, idx: NDArray[np.intp] | None = None) -> System:
+    kwargs: dict[str, Any] = {
+        name: (
+            None
+            if (val := getattr(system, name)) is None
+            else (val.copy() if idx is None else val[idx])
         )
+        for name in _PER_RESIDUE_ARRAY_FIELDS
+    }
+    kwargs["cryst1"] = system.cryst1
+    kwargs["box_vectors"] = system.box_vectors.copy() if system.box_vectors is not None else None
+    kwargs["hetatm_records"] = (
+        [dataclasses.replace(rec) for rec in system.hetatm_records]
+        if system.hetatm_records is not None
+        else None
+    )
+    kwargs["hetatm_coordinates"] = (
+        system.hetatm_coordinates.copy() if system.hetatm_coordinates is not None else None
+    )
+    return System(**kwargs)
 
 
 def subsystem_from_indexes(system: System, indexes: Sequence[int] | NDArray[Any]) -> System:
-    idx = np.asarray(indexes, dtype=np.intp)
-    return System(
-        chain_ids=system.chain_ids[idx],
-        residue_types=system.residue_types[idx],
-        loc_types=system.loc_types[idx],
-        heavy_coordinates=system.heavy_coordinates[idx],
-        hydrogen_coordinates=system.hydrogen_coordinates[idx],
-        heavy_mask=system.heavy_mask[idx],
-        hydrogen_mask=system.hydrogen_mask[idx],
-        chain_names=system.chain_names[idx] if system.chain_names is not None else None,
-        residue_numbers=system.residue_numbers[idx] if system.residue_numbers is not None else None,
-        insertion_codes=system.insertion_codes[idx] if system.insertion_codes is not None else None,
-        ter_after_residue=(
-            system.ter_after_residue[idx] if system.ter_after_residue is not None else None
-        ),
-        cryst1=system.cryst1,
-        box_vectors=system.box_vectors.copy() if system.box_vectors is not None else None,
-        hetatm_records=(
-            [dataclasses.replace(rec) for rec in system.hetatm_records]
-            if system.hetatm_records is not None
-            else None
-        ),
-        hetatm_coordinates=(
-            system.hetatm_coordinates.copy() if system.hetatm_coordinates is not None else None
-        ),
-        protonation_states=(
-            system.protonation_states[idx] if system.protonation_states is not None else None
-        ),
-        heavy_b_factors=(
-            system.heavy_b_factors[idx] if system.heavy_b_factors is not None else None
-        ),
-        hydrogen_b_factors=(
-            system.hydrogen_b_factors[idx] if system.hydrogen_b_factors is not None else None
-        ),
-        heavy_occupancies=(
-            system.heavy_occupancies[idx] if system.heavy_occupancies is not None else None
-        ),
-        is_chain_break_after=(
-            system.is_chain_break_after[idx] if system.is_chain_break_after is not None else None
-        ),
-    )
+    return _build_derived_system(system, np.asarray(indexes, dtype=np.intp))
 
 
 def update_system_from_subsystem(
     system: System, subsystem: System, indexes: Sequence[int] | NDArray[Any]
 ) -> System:
     idx = np.asarray(indexes, dtype=np.intp)
-    system.chain_ids[idx] = subsystem.chain_ids
-    system.residue_types[idx] = subsystem.residue_types
-    system.loc_types[idx] = subsystem.loc_types
-    system.heavy_coordinates[idx] = subsystem.heavy_coordinates
-    system.hydrogen_coordinates[idx] = subsystem.hydrogen_coordinates
-    system.heavy_mask[idx] = subsystem.heavy_mask
-    system.hydrogen_mask[idx] = subsystem.hydrogen_mask
-
-    for field_name in (
-        "chain_names",
-        "residue_numbers",
-        "insertion_codes",
-        "ter_after_residue",
-        "protonation_states",
-        "heavy_b_factors",
-        "hydrogen_b_factors",
-        "heavy_occupancies",
-        "is_chain_break_after",
-    ):
+    for field_name in _PER_RESIDUE_ARRAY_FIELDS:
         dst = getattr(system, field_name)
         src = getattr(subsystem, field_name)
         if dst is not None and src is not None:
             dst[idx] = src
-
     return system
+
+
+def apply_ignore_existing(system: System) -> None:
+    """Wipe non-CA coordinates and mark all heavy/hydrogen atoms for regeneration."""
+    system.heavy_coordinates[:, :_CA_SLOT, :] = np.nan
+    system.heavy_coordinates[:, _CA_SLOT + 1 :, :] = np.nan
+    system.hydrogen_coordinates.fill(np.nan)
+    system.heavy_mask.fill(True)
+    system.hydrogen_mask.fill(True)
 
 
 __all__ = [
     "HetatmRecord",
     "System",
+    "apply_ignore_existing",
     "subsystem_from_indexes",
     "update_system_from_subsystem",
 ]

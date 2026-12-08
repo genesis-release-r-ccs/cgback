@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.metadata as metadata
 import logging
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import torch
-
-from cgback.backmapper import _UNSET, Backmapper, _resolve_backmap_config
 from cgback.config import (
+    _UNSET,
     BackmapConfig,
     CustomModelConfig,
     MinimizationConfig,
     RefinementConfig,
+    _resolve_backmap_config,
     is_positive_int,
     structure_format_from_path,
     validate_input_path,
@@ -35,18 +36,13 @@ from cgback.exceptions import (
     RefinementError,
     UnsupportedFormatError,
 )
-from cgback.parser import (
-    system_from_cif_path,
-    system_from_pdb_path,
-    systems_from_cif_path,
-    systems_from_pdb_path,
-    write_cif_from_system,
-    write_cif_models,
-    write_pdb_from_system,
-    write_pdb_models,
-)
-from cgback.refinement import BackmapReport, QualityReport, check_quality
-from cgback.system import HetatmRecord, System
+
+if TYPE_CHECKING:
+    import torch
+
+    from cgback.backmapper import Backmapper
+    from cgback.refinement import BackmapReport, QualityReport, check_quality
+    from cgback.system import HetatmRecord, System
 
 # Library-safe logging: never emit output unless configured by the caller or CLI
 logging.getLogger("cgback").addHandler(logging.NullHandler())
@@ -89,6 +85,29 @@ __all__ = [
     "write_models",
 ]
 
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "Backmapper": ("cgback.backmapper", "Backmapper"),
+    "BackmapReport": ("cgback.refinement", "BackmapReport"),
+    "QualityReport": ("cgback.refinement", "QualityReport"),
+    "check_quality": ("cgback.refinement", "check_quality"),
+    "System": ("cgback.system", "System"),
+    "HetatmRecord": ("cgback.system", "HetatmRecord"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    val = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 def load(
     path: str | Path,
@@ -97,6 +116,8 @@ def load(
     logger: logging.Logger | None = None,
 ) -> System:
     """Load a coarse-grained or all-atom protein structure from PDB/mmCIF (optionally .gz)."""
+    from cgback.parser import system_from_cif_path, system_from_pdb_path
+
     in_path = validate_input_path(path)
     if in_path.exists() and in_path.is_dir():
         raise InputFileError(f"Input path is a directory: '{in_path}'")
@@ -127,6 +148,8 @@ def load_models(
     logger: logging.Logger | None = None,
 ) -> list[System]:
     """Load all MODEL frames from a PDB/mmCIF (or .gz) file."""
+    from cgback.parser import systems_from_cif_path, systems_from_pdb_path
+
     in_path = validate_input_path(path)
     if in_path.exists() and in_path.is_dir():
         raise InputFileError(f"Input path is a directory: '{in_path}'")
@@ -152,6 +175,8 @@ def load_models(
 
 def write(system: System, path: str | Path) -> Path:
     """Write a System to a PDB or mmCIF file (supports .gz)."""
+    from cgback.parser import write_cif_from_system, write_pdb_from_system
+
     out_path = validate_output_path(path)
     fmt = structure_format_from_path(out_path)
     if fmt == "pdb":
@@ -163,6 +188,8 @@ def write(system: System, path: str | Path) -> Path:
 
 def write_models(systems: Sequence[System], path: str | Path) -> Path:
     """Write one or more System frames as a multi-MODEL PDB or mmCIF file."""
+    from cgback.parser import write_cif_models, write_pdb_models
+
     out_path = validate_output_path(path)
     fmt = structure_format_from_path(out_path)
     if fmt == "pdb":
@@ -223,17 +250,22 @@ def backmap(
     if isinstance(system_or_path, (str, Path)):
         system = load(system_or_path, chain_break_cutoff=cfg.chain_break_cutoff, logger=logger)
         effective_inplace = True
-    elif isinstance(system_or_path, System):
-        if len(system_or_path) == 0:
-            raise ConfigurationError("Input system contains no residues.")
-        system = system_or_path
-        effective_inplace = inplace
     else:
-        raise TypeError(
-            f"Expected a System or path to a PDB/CIF file, got {type(system_or_path).__name__}."
-        )
+        system_cls = globals()["System"] if "System" in globals() else __getattr__("System")
+        if isinstance(system_or_path, system_cls):
+            if len(system_or_path) == 0:
+                raise ConfigurationError("Input system contains no residues.")
+            system = system_or_path
+            effective_inplace = inplace
+        else:
+            raise TypeError(
+                f"Expected a System or path to a PDB/CIF file, got {type(system_or_path).__name__}."
+            )
 
-    engine = Backmapper(config=cfg, logger=logger)
+    backmapper_cls = (
+        globals()["Backmapper"] if "Backmapper" in globals() else __getattr__("Backmapper")
+    )
+    engine = backmapper_cls(config=cfg, logger=logger)
     return engine.backmap(system, inplace=effective_inplace, output_path=output_path)
 
 
@@ -289,7 +321,10 @@ def backmap_trajectory(
         minimization=minimization,
         custom_model=custom_model,
     )
-    engine = Backmapper(config=cfg, logger=logger)
+    backmapper_cls = (
+        globals()["Backmapper"] if "Backmapper" in globals() else __getattr__("Backmapper")
+    )
+    engine = backmapper_cls(config=cfg, logger=logger)
     return engine.backmap_trajectory(
         topology_path,
         output_path,

@@ -116,37 +116,25 @@ def detect_color_depth(
 def rgb_to_256(r: int, g: int, b: int) -> int:
     """Nearest xterm-256 index comparing both the 6x6x6 color cube and 24-step grayscale ramp."""
     levels = (0, 95, 135, 175, 215, 255)
-
-    def _nearest_idx(v: int) -> int:
-        return min(range(6), key=lambda i: abs(v - levels[i]))
-
-    ri, gi, bi = _nearest_idx(r), _nearest_idx(g), _nearest_idx(b)
-    cube_idx = 16 + 36 * ri + 6 * gi + bi
+    ri, gi, bi = (
+        min((abs(v - lv), idx) for idx, lv in enumerate(levels))[1] for v in (r, g, b)
+    )
     cr, cg, cb = levels[ri], levels[gi], levels[bi]
     cube_d2 = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
-
-    gray_avg = (r + g + b) / 3.0
-    gray_step = max(0, min(23, round((gray_avg - 8.0) / 10.0)))
+    gray_step = max(0, min(23, round(((r + g + b) / 3.0 - 8.0) / 10.0)))
     gv = 8 + 10 * gray_step
     gray_d2 = (r - gv) ** 2 + (g - gv) ** 2 + (b - gv) ** 2
-    if gray_d2 < cube_d2:
-        return 232 + gray_step
-    return cube_idx
+    return (232 + gray_step) if gray_d2 < cube_d2 else (16 + 36 * ri + 6 * gi + bi)
 
 
 def rgb_to_16(r: int, g: int, b: int) -> int:
     """Nearest theme-friendly standard ANSI foreground code (31-36 for chromatic colors)."""
     if max(r, g, b) - min(r, g, b) < 25:
-        avg = (r + g + b) // 3
-        return 90 if avg < 140 else 37
-    best_code = 36
-    best_d2 = 10**9
-    for code, (cr, cg, cb) in _ANSI16_CHROMATIC:
-        d2 = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2
-        if d2 < best_d2:
-            best_d2 = d2
-            best_code = code
-    return best_code
+        return 90 if (r + g + b) // 3 < 140 else 37
+    return min(
+        _ANSI16_CHROMATIC,
+        key=lambda item: (r - item[1][0]) ** 2 + (g - item[1][1]) ** 2 + (b - item[1][2]) ** 2,
+    )[0]
 
 
 def lerp_rgb(
@@ -282,19 +270,16 @@ def render_proportion_bar(
     unicode_mode: bool,
 ) -> str:
     """Render a solid 10-cell proportion bar (█/░ in Unicode, #/. in ASCII, zero sub-block holes)."""
-    if pct_int <= 0 or pct <= 0.0:
-        empty_char = "░" if unicode_mode else "."
-        return empty_char * bar_width if unicode_mode else paint(empty_char * bar_width, "2", color)
-
-    on = max(0, min(bar_width, round((pct / 100.0) * bar_width)))
-    if unicode_mode:
-        if on == 0:
-            return "░" * bar_width
-        return rgb("█" * on, color_rgb, depth) + ("░" * (bar_width - on))
-
-    if on == 0:
-        return paint("." * bar_width, "2", color)
-    return rgb("#" * on, color_rgb, depth) + paint("." * (bar_width - on), "2", color)
+    on = (
+        0
+        if (pct_int <= 0 or pct <= 0.0)
+        else max(0, min(bar_width, round((pct / 100.0) * bar_width)))
+    )
+    fill_ch, empty_ch = ("█", "░") if unicode_mode else ("#", ".")
+    empty_seg = empty_ch * (bar_width - on)
+    if not unicode_mode:
+        empty_seg = paint(empty_seg, "2", color)
+    return empty_seg if on == 0 else rgb(fill_ch * on, color_rgb, depth) + empty_seg
 
 
 @dataclass(frozen=True)
@@ -309,29 +294,13 @@ class Glyphs:
     dash: str
 
 
+# Strictly 1-cell non-emoji glyphs for Unicode (▲ U+25B2 has Emoji=No, avoiding 2-cell ⚠ drift)
+_UNICODE_GLYPHS = Glyphs("✓", "▲", "✗", "·", "→", "█", "░", "─")
+_ASCII_GLYPHS = Glyphs("+", "!", "x", "|", "->", "#", ".", "-")
+
+
 def get_glyphs(unicode_mode: bool) -> Glyphs:
-    if unicode_mode:
-        # Strictly 1-cell non-emoji glyphs (▲ U+25B2 has Emoji=No, avoiding 2-cell ⚠ box drift)
-        return Glyphs(
-            ok="✓",
-            warn="▲",
-            fail="✗",
-            dot="·",
-            arrow="→",
-            fill="█",
-            empty="░",
-            dash="─",
-        )
-    return Glyphs(
-        ok="+",
-        warn="!",
-        fail="x",
-        dot="|",
-        arrow="->",
-        fill="#",
-        empty=".",
-        dash="-",
-    )
+    return _UNICODE_GLYPHS if unicode_mode else _ASCII_GLYPHS
 
 
 def gradient_line(text: str, width: int, depth: ColorDepth) -> str:
@@ -415,16 +384,14 @@ def render_panel(
 
 def hjoin_panels(left: list[str], right: list[str], gap: int = 2) -> list[str]:
     height = max(len(left), len(right))
-    w_left = display_width(left[0]) if left else 0
+    pad_left = " " * (display_width(left[0]) if left else 0)
     spacer = " " * gap
-    joined: list[str] = []
-    for i in range(height):
-        la = left[i] if i < len(left) else " " * w_left
-        if i < len(right):
-            joined.append(f"{la}{spacer}{right[i]}")
-        else:
-            joined.append(la)
-    return joined
+    return [
+        f"{left[i] if i < len(left) else pad_left}{spacer}{right[i]}"
+        if i < len(right)
+        else left[i]
+        for i in range(height)
+    ]
 
 
 def _truncate_cells(text: str, max_cells: int, unicode_mode: bool) -> str:
@@ -650,6 +617,10 @@ class Reporter:
             self.stream.write(f"{text}\n")
             self.stream.flush()
 
+    def _emit_lines(self, lines: list[str], prefix: str = "  ") -> None:
+        for line in lines:
+            self._emit(f"{prefix}{line}")
+
     def _accent(self, text: str, *, bold: bool = False) -> str:
         return rgb(text, BORDER_ACCENT, self.depth, bold=bold)
 
@@ -666,26 +637,20 @@ class Reporter:
 
         if self.unicode_mode and term_w >= 2 + wm_width:
             show_side = term_w >= 2 + wm_width + 2 + max_side
+            side_cols = {
+                2: f"  {self._accent(ver_str, bold=True)}",
+                3: f"  {side_1}",
+                4: f"  {paint(side_2, '2', self.color)}",
+            }
             for i, line in enumerate(WORDMARK):
-                suffix = ""
-                if show_side:
-                    if i == 2:
-                        suffix = f"  {self._accent(ver_str, bold=True)}"
-                    elif i == 3:
-                        suffix = f"  {side_1}"
-                    elif i == 4:
-                        suffix = f"  {paint(side_2, '2', self.color)}"
+                suffix = side_cols.get(i, "") if show_side else ""
                 rendered = gradient_line(line, wm_width, self.depth)
-                if not suffix:
-                    rendered = rendered.rstrip(" ")
-                self._emit(f"  {rendered}{suffix}")
+                self._emit(f"  {rendered if suffix else rendered.rstrip(' ')}{suffix}")
             if not show_side:
-                tag = f"{side_1} {self.glyphs.dot} {ver_str}"
-                self._emit(f"  {paint(tag, '2', self.color)}")
-            self._emit()
+                self._emit(f"  {paint(f'{side_1} {self.glyphs.dot} {ver_str}', '2', self.color)}")
         else:
             self._emit(f"  {paint('cgback', '1', self.color)} {paint(ver_str, '2', self.color)}")
-            self._emit()
+        self._emit()
 
     def section(self, name: str, detail: str = "") -> None:
         if self.quiet:
@@ -693,10 +658,8 @@ class Reporter:
         if self._has_section:
             self._emit()
         self._has_section = True
-        if detail and detail != ".":
-            self._emit(f"  {paint(name, '1', self.color)}  {self._accent(detail)}")
-        else:
-            self._emit(f"  {paint(name, '1', self.color)}")
+        suffix = f"  {self._accent(detail)}" if (detail and detail != ".") else ""
+        self._emit(f"  {paint(name, '1', self.color)}{suffix}")
 
     def ok(self, label: str, detail: str) -> None:
         self.status(label, detail, ok=True)
@@ -704,16 +667,9 @@ class Reporter:
     def status(self, label: str, detail: str, *, ok: bool = True) -> None:
         if self.quiet:
             return
-        mark = (
-            paint(self.glyphs.ok, "32", self.color)
-            if ok
-            else paint(self.glyphs.warn, "33", self.color)
-        )
-        if not label:
-            self._emit(f"    {mark} {detail}")
-        else:
-            lab = paint(f"{label:<10}", "1", self.color)
-            self._emit(f"    {mark} {lab} {detail}")
+        mark = paint(self.glyphs.ok if ok else self.glyphs.warn, "32" if ok else "33", self.color)
+        prefix = f"{paint(f'{label:<10}', '1', self.color)} " if label else ""
+        self._emit(f"    {mark} {prefix}{detail}")
 
     def info_row(self, label: str, detail: str, *, force: bool = False) -> None:
         """Dim detail row shown in verbose (or forced debug) mode."""
@@ -775,16 +731,18 @@ class Reporter:
         if total_time <= 0.0:
             total_time = max(0.0, self._clock() - self._start_time)
 
+        is_clean = data.total_artifacts == 0 and data.unfixable_ca_clashes == 0
+        unfixable_txt = (
+            plural(data.unfixable_ca_clashes, "unfixable CA clash", "unfixable CA clashes")
+            if data.unfixable_ca_clashes > 0
+            else ""
+        )
         if self.quiet:
-            is_clean = data.total_artifacts == 0 and data.unfixable_ca_clashes == 0
-            if is_clean:
-                art_txt = "0 artifacts"
-            elif data.total_artifacts == 0:
-                art_txt = plural(
-                    data.unfixable_ca_clashes, "unfixable CA clash", "unfixable CA clashes"
-                )
-            else:
-                art_txt = plural(data.total_artifacts, "artifact")
+            art_txt = (
+                "0 artifacts"
+                if is_clean
+                else (unfixable_txt if data.total_artifacts == 0 else plural(data.total_artifacts, "artifact"))
+            )
             parts = [
                 data.output_label,
                 plural(data.residues, "residue"),
@@ -794,44 +752,39 @@ class Reporter:
             ]
             if data.num_frames > 1:
                 parts.insert(1, plural(data.num_frames, "frame"))
-            mark = (
-                paint(g.ok, "32", self.color)
-                if is_clean
-                else paint(g.warn, "33", self.color)
-            )
+            mark = paint(g.ok if is_clean else g.warn, "32" if is_clean else "33", self.color)
             self._emit(f"  {mark} " + f" {g.dot} ".join(parts))
             return
 
-        def key(k: str) -> str:
-            return paint(f"{k:<10}", "2", self.color)
+        def dim(text: str) -> str:
+            return paint(text, "2", self.color)
+
+        def row(k: str, val: str) -> str:
+            return f"{dim(f'{k:<10}')} {val}"
 
         # Left panel: structure body + divider + quality footer (mirrors timing's divider + total)
-        struct_body: list[str] = []
         chains_val = thousands(data.chains)
         if data.disulfides > 0:
-            ss_note = paint(f"({thousands(data.disulfides)} S-S)", "2", self.color)
-            chains_val = f"{chains_val} {ss_note}"
-        struct_body.append(f"{key('chains')} {chains_val}")
-
+            chains_val += f" {dim(f'({thousands(data.disulfides)} S-S)')}"
         res_val = thousands(data.residues)
         if data.num_frames > 1:
-            fr_note = paint(f"({plural(data.num_frames, 'frame')})", "2", self.color)
-            res_val = f"{res_val} {fr_note}"
-        struct_body.append(f"{key('residues')} {res_val}")
-
+            res_val += " " + dim(f"({plural(data.num_frames, 'frame')})")
         atom_parts = [f"{thousands(data.hydrogen_atoms)} H"]
         if data.hetatms > 0:
             atom_parts.append(f"{thousands(data.hetatms)} het")
-        h_note = paint(f"({f' {g.dot} '.join(atom_parts)})", "2", self.color)
-        struct_body.append(f"{key('atoms')} {thousands(total_atoms)} {h_note}")
+        atom_note = dim("(" + f" {g.dot} ".join(atom_parts) + ")")
+        struct_body = [
+            row("chains", chains_val),
+            row("residues", res_val),
+            row("atoms", f"{thousands(total_atoms)} {atom_note}"),
+        ]
 
         if not data.check_only and data.model is not None:
-            seed_txt = f"seed {data.seed}" if data.seed is not None else "unseeded"
-            model_meta = f"{data.model} {g.dot} {data.device}"
+            meta_parts = [data.model, data.device]
             if data.precision != "fp32":
-                model_meta += f" {g.dot} {data.precision}"
-            model_meta += f" {g.dot} {seed_txt}"
-            struct_body.append(f"{key('model')} {model_meta}")
+                meta_parts.append(data.precision)
+            meta_parts.append(f"seed {data.seed}" if data.seed is not None else "unseeded")
+            struct_body.append(row("model", f" {g.dot} ".join(meta_parts)))
 
         if (
             data.minimization_ran
@@ -839,28 +792,20 @@ class Reporter:
             and data.final_energy_kj is not None
         ):
             struct_body.append(
-                f"{key('energy')} {data.initial_energy_kj:,.0f} {g.arrow} "
-                f"{data.final_energy_kj:,.0f} kJ/mol"
+                row("energy", f"{data.initial_energy_kj:,.0f} {g.arrow} {data.final_energy_kj:,.0f} kJ/mol")
             )
 
         if not data.check_only:
             out_base = os.path.basename(data.output_label) or data.output_label
             if not self.unicode_mode:
                 out_base = sanitize_ascii(out_base)
-            out_disp = _truncate_cells(out_base, 26, self.unicode_mode)
-            struct_body.append(f"{key('output')} {out_disp}")
+            struct_body.append(row("output", _truncate_cells(out_base, 26, self.unicode_mode)))
 
         struct_footer: list[str] = ["__DIVIDER__"]
-        if data.total_artifacts == 0 and data.unfixable_ca_clashes == 0:
-            q_val = paint(f"{g.ok} 0 artifacts", "32", self.color)
-            struct_footer.append(f"{key('quality')} {q_val}")
-        elif data.total_artifacts == 0 and data.unfixable_ca_clashes > 0:
-            head = paint(
-                f"{g.warn} {plural(data.unfixable_ca_clashes, 'unfixable CA clash', 'unfixable CA clashes')}",
-                "33",
-                self.color,
-            )
-            struct_footer.append(f"{key('quality')} {head}")
+        if is_clean:
+            struct_footer.append(row("quality", paint(f"{g.ok} 0 artifacts", "32", self.color)))
+        elif data.total_artifacts == 0:
+            struct_footer.append(row("quality", paint(f"{g.warn} {unfixable_txt}", "33", self.color)))
         else:
             breakdown = [
                 f"{tag}:{thousands(val)}"
@@ -870,21 +815,18 @@ class Reporter:
                     ("X", data.chirality_errors),
                     ("P", data.peptide_errors),
                     ("B", data.bond_errors),
+                    ("CA", data.unfixable_ca_clashes),
                 )
                 if val > 0
             ]
-            if data.unfixable_ca_clashes > 0:
-                breakdown.append(f"CA:{thousands(data.unfixable_ca_clashes)}")
             head = paint(f"{g.warn} {thousands(data.total_artifacts)} unresolved", "33", self.color)
             detail_str = f"({' '.join(breakdown)})" if breakdown else ""
             if detail_str and display_width(f"{head} {detail_str}") <= 30:
-                struct_footer.append(f"{key('quality')} {head} {paint(detail_str, '2', self.color)}")
+                struct_footer.append(row("quality", f"{head} {dim(detail_str)}"))
             else:
-                struct_footer.append(f"{key('quality')} {head}")
+                struct_footer.append(row("quality", head))
                 if detail_str:
-                    struct_footer.append(f"{key('')} {paint(detail_str, '2', self.color)}")
-
-        struct_rows = [*struct_body, *struct_footer]
+                    struct_footer.append(row("", dim(detail_str)))
 
         # Right panel: dynamic stage timing rows with Hamilton 100% rounding & solid bars
         canonical_order: tuple[str, ...] = (
@@ -892,16 +834,12 @@ class Reporter:
             if data.check_only
             else ("setup", "sample", "hydrogens", "refine", "minimize", "write")
         )
-
-        stage_order: list[tuple[str, float]] = []
-        for s_name in canonical_order:
-            if s_name in data.timings_s:
-                val = float(data.timings_s[s_name])
-                if s_name == "minimize" and not data.minimization_ran and val == 0.0:
-                    continue
-                stage_order.append((s_name, val))
-        if not stage_order:
-            stage_order = [("total", total_time)]
+        stage_order = [
+            (s_name, float(data.timings_s[s_name]))
+            for s_name in canonical_order
+            if s_name in data.timings_s
+            and not (s_name == "minimize" and not data.minimization_ran and float(data.timings_s[s_name]) == 0.0)
+        ] or [("total", total_time)]
 
         pcts_int = hamilton_percentages([v for _, v in stage_order])
         time_w = max(5, len(f"{total_time:.2f}"), *(len(f"{v:.2f}") for _, v in stage_order))
@@ -920,48 +858,38 @@ class Reporter:
                 color=self.color,
                 unicode_mode=self.unicode_mode,
             )
-            stage_rows.append(f"{key(stage_name)} {elapsed:>{time_w}.2f}s  {bar} {pct_int:>3d}%")
+            stage_rows.append(row(stage_name, f"{elapsed:>{time_w}.2f}s  {bar} {pct_int:>3d}%"))
 
-        footer_rows = [
-            "__DIVIDER__",
-            f"{key('total')} {paint(f'{total_time:>{time_w}.2f}s', '1', self.color)}",
-        ]
+        footer_rows = ["__DIVIDER__", row("total", paint(f"{total_time:>{time_w}.2f}s", "1", self.color))]
         if not self.unicode_mode:
-            struct_body = [sanitize_ascii(r) for r in struct_body]
-            struct_footer = [r if r == "__DIVIDER__" else sanitize_ascii(r) for r in struct_footer]
-            stage_rows = [sanitize_ascii(r) for r in stage_rows]
-            footer_rows = [r if r == "__DIVIDER__" else sanitize_ascii(r) for r in footer_rows]
+            def _san(items: list[str]) -> list[str]:
+                return [r if r == "__DIVIDER__" else sanitize_ascii(r) for r in items]
+
+            struct_body, struct_footer = _san(struct_body), _san(struct_footer)
+            stage_rows, footer_rows = _san(stage_rows), _san(footer_rows)
+
+        def _inner_w(title: str, rows: list[str]) -> int:
+            return max(
+                max((display_width(r) for r in rows if r != "__DIVIDER__"), default=0),
+                display_width(title) + 2,
+            )
+
         struct_rows = [*struct_body, *struct_footer]
         timing_rows = [*stage_rows, *footer_rows]
-
-        # Decide side-by-side vs stacked BEFORE balancing heights/widths
-        left_inner = max(
-            (display_width(r) for r in struct_rows if r != "__DIVIDER__"), default=0
-        )
-        left_inner = max(left_inner, display_width("structure") + 2)
-        right_inner = max(
-            (display_width(r) for r in timing_rows if r != "__DIVIDER__"), default=0
-        )
-        right_inner = max(right_inner, display_width("timing") + 2)
+        left_inner = _inner_w("structure", struct_rows)
+        right_inner = _inner_w("timing", timing_rows)
         common_inner = max(left_inner, right_inner)
-        combined_w = 2 + (left_inner + 4) + 2 + (right_inner + 4)
         term_w = self._term_width()
-        side_by_side = term_w >= combined_w
+        side_by_side = term_w >= 2 + (left_inner + 4) + 2 + (right_inner + 4)
 
         if side_by_side:
             # Align horizontal dividers and bottom borders cleanly across both panels
-            body_diff = len(stage_rows) - len(struct_body)
-            if body_diff > 0:
-                struct_body.extend([""] * body_diff)
-            elif body_diff < 0:
-                stage_rows.extend([""] * (-body_diff))
-            foot_diff = len(footer_rows) - len(struct_footer)
-            if foot_diff > 0:
-                struct_footer.extend([""] * foot_diff)
-            elif foot_diff < 0:
-                footer_rows.extend([""] * (-foot_diff))
-            struct_rows = [*struct_body, *struct_footer]
-            timing_rows = [*stage_rows, *footer_rows]
+            for a, b in ((struct_body, stage_rows), (struct_footer, footer_rows)):
+                if len(a) < len(b):
+                    a.extend([""] * (len(b) - len(a)))
+                elif len(b) < len(a):
+                    b.extend([""] * (len(a) - len(b)))
+            struct_rows, timing_rows = [*struct_body, *struct_footer], [*stage_rows, *footer_rows]
             left_panel = render_panel(
                 "structure", struct_rows, unicode_mode=self.unicode_mode, depth=self.depth
             )
@@ -969,20 +897,13 @@ class Reporter:
                 "timing", timing_rows, unicode_mode=self.unicode_mode, depth=self.depth
             )
             self._emit()
-            for line in hjoin_panels(left_panel, right_panel, gap=2):
-                self._emit(f"  {line}")
+            self._emit_lines(hjoin_panels(left_panel, right_panel, gap=2))
         elif term_w < common_inner + 6:
             # Compact borderless key-value summary for narrow terminals
-            self._emit()
-            self._emit(f"  {rgb('structure', TITLE_ACCENT, self.depth, bold=True)}")
-            for row in struct_rows:
-                if row and row != "__DIVIDER__":
-                    self._emit(f"  {row}")
-            self._emit()
-            self._emit(f"  {rgb('timing', TITLE_ACCENT, self.depth, bold=True)}")
-            for row in timing_rows:
-                if row and row != "__DIVIDER__":
-                    self._emit(f"  {row}")
+            for title, rows in (("structure", struct_rows), ("timing", timing_rows)):
+                self._emit()
+                self._emit(f"  {rgb(title, TITLE_ACCENT, self.depth, bold=True)}")
+                self._emit_lines([r for r in rows if r and r != "__DIVIDER__"])
         else:
             # Stacked vertically: match inner widths and add a clean blank line between boxes
             left_panel = render_panel(
@@ -999,12 +920,9 @@ class Reporter:
                 depth=self.depth,
                 min_inner_width=common_inner,
             )
-            self._emit()
-            for line in left_panel:
-                self._emit(f"  {line}")
-            self._emit()
-            for line in right_panel:
-                self._emit(f"  {line}")
+            for panel in (left_panel, right_panel):
+                self._emit()
+                self._emit_lines(panel)
 
         if data.next_hint:
             self._emit()

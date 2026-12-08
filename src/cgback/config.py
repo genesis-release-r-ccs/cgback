@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import math
+import numbers
 import os
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
-import torch
+if TYPE_CHECKING:
+    import torch
 
 from cgback.exceptions import (
     ConfigurationError,
@@ -33,30 +35,62 @@ VALID_FORCE_FIELDS: frozenset[str] = frozenset({"amber14", "amber99sbildn"})
 VALID_SOLVENTS: frozenset[str] = frozenset({"gbn2", "obc", "vacuum"})
 
 
+_CA_FROZEN_ALIASES: frozenset[str] = frozenset(
+    {"frozen", "freeze", "pin", "pinned", "inf", "+inf", "infinity", "+infinity"}
+)
+_CA_FREE_ALIASES: frozenset[str] = frozenset({"free", "none", "off"})
+
+
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None and isinstance(value, np_mod.bool_):
+        return True
+    t = type(value)
+    return t.__name__ == "bool_" and t.__module__ == "numpy"
+
+
+def _is_int_ge(value: Any, minimum: int) -> bool:
+    return (
+        isinstance(value, numbers.Integral)
+        and not _is_bool_like(value)
+        and int(value) >= minimum
+    )
+
+
+def _is_real_ge(value: Any, minimum: float, *, strict: bool) -> bool:
+    if _is_bool_like(value) or not isinstance(value, numbers.Real):
+        return False
+    val = float(value)
+    return math.isfinite(val) and (val > minimum if strict else val >= minimum)
+
+
 def is_positive_int(value: Any) -> bool:
-    return isinstance(value, (int, np.integer)) and not isinstance(value, bool) and int(value) > 0
+    return _is_int_ge(value, 1)
 
 
 def is_non_negative_int(value: Any) -> bool:
-    return isinstance(value, (int, np.integer)) and not isinstance(value, bool) and int(value) >= 0
+    return _is_int_ge(value, 0)
 
 
 def is_positive_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float, np.number))
-        and not isinstance(value, bool)
-        and bool(np.isfinite(float(value)))
-        and float(value) > 0.0
-    )
+    return _is_real_ge(value, 0.0, strict=True)
 
 
 def is_non_negative_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float, np.number))
-        and not isinstance(value, bool)
-        and bool(np.isfinite(float(value)))
-        and float(value) >= 0.0
-    )
+    return _is_real_ge(value, 0.0, strict=False)
+
+
+def validate_seed(seed: int | None) -> int | None:
+    if seed is None:
+        return None
+    if _is_bool_like(seed) or not isinstance(seed, numbers.Integral):
+        raise ConfigurationError(f"seed must be an integer or None, got {seed!r}.")
+    seed_int = int(seed)
+    if not (-(2**63) <= seed_int < 2**64):
+        raise ConfigurationError(f"seed must be in [-2**63, 2**64 - 1], got {seed!r}.")
+    return seed_int
 
 
 def structure_format_from_path(path: Path) -> str | None:
@@ -75,17 +109,25 @@ def structure_format_from_path(path: Path) -> str | None:
     return None
 
 
-def validate_input_path(input_path: str | Path) -> Path:
-    if input_path is None or str(input_path).strip() == "":
-        raise InputFormatError(
-            f"Unsupported input file format: {input_path!r}. Expected '.pdb', '.cif', '.pdb.gz', or '.cif.gz'."
+def _validate_structure_path(
+    raw_path: str | Path,
+    kind: str,
+    exc_cls: type[InputFormatError] | type[OutputFormatError],
+) -> Path:
+    if raw_path is None or str(raw_path).strip() == "":
+        raise exc_cls(
+            f"Unsupported {kind} file format: {raw_path!r}. Expected '.pdb', '.cif', '.pdb.gz', or '.cif.gz'."
         )
-    path = Path(input_path)
+    path = Path(raw_path)
     if structure_format_from_path(path) is None:
-        raise InputFormatError(
-            f"Unsupported input file format: '{path}'. Expected '.pdb', '.cif', '.pdb.gz', or '.cif.gz'."
+        raise exc_cls(
+            f"Unsupported {kind} file format: '{path}'. Expected '.pdb', '.cif', '.pdb.gz', or '.cif.gz'."
         )
     return path
+
+
+def validate_input_path(input_path: str | Path) -> Path:
+    return _validate_structure_path(input_path, "input", InputFormatError)
 
 
 def validate_writable_file_path(path: Path, role: str) -> None:
@@ -108,17 +150,8 @@ def validate_writable_file_path(path: Path, role: str) -> None:
 
 
 def validate_output_path(output_path: str | Path) -> Path:
-    if output_path is None or str(output_path).strip() == "":
-        raise OutputFormatError(
-            f"Unsupported output file format: {output_path!r}. Expected '.pdb', '.cif', '.pdb.gz', or '.cif.gz'."
-        )
-    raw_str = str(output_path).strip()
-    path = Path(output_path)
-    if structure_format_from_path(path) is None:
-        raise OutputFormatError(
-            f"Unsupported output file format: '{path}'. Expected '.pdb', '.cif', '.pdb.gz', or '.cif.gz'."
-        )
-    if raw_str.endswith(("/", os.sep)):
+    path = _validate_structure_path(output_path, "output", OutputFormatError)
+    if str(output_path).strip().endswith(("/", os.sep)):
         raise ConfigurationError(f"Output path is a directory: '{output_path}'.")
     validate_writable_file_path(path, "Output")
     return path
@@ -141,6 +174,8 @@ def validate_report_path(report_path: str | Path) -> Path:
 
 def resolve_torch_device(device: str | torch.device | None) -> torch.device:
     """Resolve 'auto', 'cpu', 'cuda', 'cuda:N', 'mps', or torch.device."""
+    import torch
+
     if device is None:
         return torch.device("cpu")
 
@@ -197,15 +232,11 @@ def resolve_torch_device(device: str | torch.device | None) -> torch.device:
 
 def parse_ca_restraint(value: str | float | int) -> str | float:
     """Normalize ca_restraint to 'frozen', 'free', or positive float kJ/(mol*nm^2)."""
-    if isinstance(value, bool):
-        raise ConfigurationError(
-            f"ca_restraint must be 'frozen', 'free', or a non-negative number, got {value!r}."
-        )
     if isinstance(value, str):
         norm = value.strip().lower()
-        if norm in {"frozen", "freeze", "pin", "pinned", "inf", "+inf", "infinity", "+infinity"}:
+        if norm in _CA_FROZEN_ALIASES:
             return "frozen"
-        if norm in {"free", "none", "off"}:
+        if norm in _CA_FREE_ALIASES:
             return "free"
         try:
             num = float(norm)
@@ -213,25 +244,48 @@ def parse_ca_restraint(value: str | float | int) -> str | float:
             raise ConfigurationError(
                 f"ca_restraint must be 'frozen', 'free', or a non-negative number, got {value!r}."
             ) from exc
-        if math.isinf(num) and num > 0.0:
-            return "frozen"
-        if not math.isfinite(num) or num < 0.0:
-            raise ConfigurationError(
-                f"ca_restraint must be non-negative and finite (or +inf/'frozen'), got {value!r}."
-            )
-        return "free" if num == 0.0 else float(num)
-    if isinstance(value, (int, float, np.number)):
+    elif isinstance(value, numbers.Real) and not _is_bool_like(value):
         num = float(value)
-        if math.isinf(num) and num > 0.0:
-            return "frozen"
-        if not math.isfinite(num) or num < 0.0:
-            raise ConfigurationError(
-                f"ca_restraint must be non-negative and finite (or +inf/'frozen'), got {value!r}."
-            )
-        return "free" if num == 0.0 else num
-    raise ConfigurationError(
-        f"ca_restraint must be 'frozen', 'free', or a non-negative number, got {value!r}."
-    )
+    else:
+        raise ConfigurationError(
+            f"ca_restraint must be 'frozen', 'free', or a non-negative number, got {value!r}."
+        )
+    if math.isinf(num) and num > 0.0:
+        return "frozen"
+    if not math.isfinite(num) or num < 0.0:
+        raise ConfigurationError(
+            f"ca_restraint must be non-negative and finite (or +inf/'frozen'), got {value!r}."
+        )
+    return "free" if num == 0.0 else num
+
+
+def _require_int(value: Any, name: str, *, positive: bool) -> int:
+    ok = is_positive_int(value) if positive else is_non_negative_int(value)
+    if not ok:
+        desc = "a positive integer" if positive else ">= 0"
+        raise ConfigurationError(f"{name} must be {desc}, got {value!r}.")
+    return int(value)
+
+
+def _require_number(value: Any, name: str, *, positive: bool) -> float:
+    ok = is_positive_number(value) if positive else is_non_negative_number(value)
+    if not ok:
+        desc = "a positive number" if positive else ">= 0"
+        raise ConfigurationError(f"{name} must be {desc}, got {value!r}.")
+    return float(value)
+
+
+def _require_choice(value: Any, name: str, choices: frozenset[str]) -> str:
+    if not isinstance(value, str) or value.lower() not in choices:
+        raise ConfigurationError(
+            f"Unsupported {name} '{value}'. Expected one of {sorted(choices)}."
+        )
+    return value.lower()
+
+
+def _set_fields(obj: Any, **updates: Any) -> None:
+    for attr, val in updates.items():
+        object.__setattr__(obj, attr, val)
 
 
 @dataclass(frozen=True)
@@ -245,27 +299,16 @@ class CustomModelConfig:
     def __post_init__(self) -> None:
         if self.checkpoint_path is None or str(self.checkpoint_path).strip() in ("", "."):
             raise ConfigurationError("custom_model.checkpoint_path must be a non-empty path.")
-        object.__setattr__(self, "checkpoint_path", Path(self.checkpoint_path))
-        if not is_positive_int(self.num_timesteps):
-            raise ConfigurationError(
-                f"custom_model.num_timesteps must be a positive integer, got {self.num_timesteps!r}."
-            )
-        if not is_positive_int(self.num_layers):
-            raise ConfigurationError(
-                f"custom_model.num_layers must be a positive integer, got {self.num_layers!r}."
-            )
-        if not is_positive_int(self.dim_hidden):
-            raise ConfigurationError(
-                f"custom_model.dim_hidden must be a positive integer, got {self.dim_hidden!r}."
-            )
-        if not is_positive_number(self.cutoff):
-            raise ConfigurationError(
-                f"custom_model.cutoff must be a positive number, got {self.cutoff!r}."
-            )
-        object.__setattr__(self, "num_timesteps", int(self.num_timesteps))
-        object.__setattr__(self, "num_layers", int(self.num_layers))
-        object.__setattr__(self, "dim_hidden", int(self.dim_hidden))
-        object.__setattr__(self, "cutoff", float(self.cutoff))
+        _set_fields(
+            self,
+            checkpoint_path=Path(self.checkpoint_path),
+            num_timesteps=_require_int(
+                self.num_timesteps, "custom_model.num_timesteps", positive=True
+            ),
+            num_layers=_require_int(self.num_layers, "custom_model.num_layers", positive=True),
+            dim_hidden=_require_int(self.dim_hidden, "custom_model.dim_hidden", positive=True),
+            cutoff=_require_number(self.cutoff, "custom_model.cutoff", positive=True),
+        )
 
 
 @dataclass(frozen=True)
@@ -287,16 +330,15 @@ class RefinementConfig:
             raise ConfigurationError(
                 f"Unsupported refinement.model '{self.model}'. Expected None or one of 'S', 'M', 'L', or 'C'."
             )
-        if not is_non_negative_int(self.max_iterations):
-            raise ConfigurationError(
-                f"refinement.max_iterations must be >= 0, got {self.max_iterations!r}."
-            )
-        if not is_non_negative_number(self.guidance_strength):
-            raise ConfigurationError(
-                f"refinement.guidance_strength must be >= 0, got {self.guidance_strength!r}."
-            )
-        object.__setattr__(self, "max_iterations", int(self.max_iterations))
-        object.__setattr__(self, "guidance_strength", float(self.guidance_strength))
+        _set_fields(
+            self,
+            max_iterations=_require_int(
+                self.max_iterations, "refinement.max_iterations", positive=False
+            ),
+            guidance_strength=_require_number(
+                self.guidance_strength, "refinement.guidance_strength", positive=False
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -315,46 +357,23 @@ class MinimizationConfig:
     hetatm_obstacles: bool = True
 
     def __post_init__(self) -> None:
-        if not isinstance(self.device, str) or self.device.lower() not in VALID_MINIMIZATION_DEVICES:
-            raise ConfigurationError(
-                f"Unsupported minimization.device '{self.device}'. "
-                f"Expected one of {sorted(VALID_MINIMIZATION_DEVICES)}."
-            )
-        if not isinstance(self.force_field, str) or self.force_field.lower() not in VALID_FORCE_FIELDS:
-            raise ConfigurationError(
-                f"Unsupported minimization.force_field '{self.force_field}'. "
-                f"Expected one of {sorted(VALID_FORCE_FIELDS)}."
-            )
-        if not isinstance(self.solvent, str) or self.solvent.lower() not in VALID_SOLVENTS:
-            raise ConfigurationError(
-                f"Unsupported minimization.solvent '{self.solvent}'. "
-                f"Expected one of {sorted(VALID_SOLVENTS)}."
-            )
-        if not is_positive_number(self.cutoff):
-            raise ConfigurationError(
-                f"minimization.cutoff must be a positive number, got {self.cutoff!r}."
-            )
-        if not is_positive_number(self.tolerance):
-            raise ConfigurationError(
-                f"minimization.tolerance must be a positive number, got {self.tolerance!r}."
-            )
-        if not is_non_negative_int(self.max_iterations):
-            raise ConfigurationError(
-                f"minimization.max_iterations must be >= 0, got {self.max_iterations!r}."
-            )
-        if not is_non_negative_int(self.log_interval):
-            raise ConfigurationError(
-                f"minimization.log_interval must be >= 0, got {self.log_interval!r}."
-            )
-        parsed_ca = parse_ca_restraint(self.ca_restraint)
-        object.__setattr__(self, "device", self.device.lower())
-        object.__setattr__(self, "force_field", self.force_field.lower())
-        object.__setattr__(self, "solvent", self.solvent.lower())
-        object.__setattr__(self, "cutoff", float(self.cutoff))
-        object.__setattr__(self, "tolerance", float(self.tolerance))
-        object.__setattr__(self, "max_iterations", int(self.max_iterations))
-        object.__setattr__(self, "log_interval", int(self.log_interval))
-        object.__setattr__(self, "ca_restraint", parsed_ca)
+        _set_fields(
+            self,
+            device=_require_choice(self.device, "minimization.device", VALID_MINIMIZATION_DEVICES),
+            force_field=_require_choice(
+                self.force_field, "minimization.force_field", VALID_FORCE_FIELDS
+            ),
+            solvent=_require_choice(self.solvent, "minimization.solvent", VALID_SOLVENTS),
+            cutoff=_require_number(self.cutoff, "minimization.cutoff", positive=True),
+            tolerance=_require_number(self.tolerance, "minimization.tolerance", positive=True),
+            max_iterations=_require_int(
+                self.max_iterations, "minimization.max_iterations", positive=False
+            ),
+            log_interval=_require_int(
+                self.log_interval, "minimization.log_interval", positive=False
+            ),
+            ca_restraint=parse_ca_restraint(self.ca_restraint),
+        )
 
 
 @dataclass(frozen=True)
@@ -388,49 +407,75 @@ class BackmapConfig:
             raise ConfigurationError(
                 f"Unsupported model '{self.model}'. Expected one of 'S', 'M', 'L', or 'C'."
             )
-        if self.num_timesteps is not None and not is_positive_int(self.num_timesteps):
-            raise ConfigurationError(
-                f"num_timesteps must be a positive integer, got {self.num_timesteps!r}."
-            )
-        if not is_positive_int(self.batch_size):
-            raise ConfigurationError(
-                f"batch_size must be a positive integer, got {self.batch_size!r}."
-            )
-        if self.max_edges is not None and not is_positive_int(self.max_edges):
-            raise ConfigurationError(
-                f"max_edges must be a positive integer, got {self.max_edges!r}."
-            )
-        if not isinstance(self.precision, str) or self.precision.lower() not in VALID_PRECISIONS:
-            raise ConfigurationError(
-                f"Unsupported precision '{self.precision}'. Expected one of {sorted(VALID_PRECISIONS)}."
-            )
-        if self.seed is not None:
-            if isinstance(self.seed, bool) or not isinstance(self.seed, (int, np.integer)):
-                raise ConfigurationError(f"seed must be an integer or None, got {self.seed!r}.")
-            seed_int = int(self.seed)
-            if not (-(2**63) <= seed_int < 2**64):
-                raise ConfigurationError(
-                    f"seed must be in [-2**63, 2**64 - 1], got {self.seed!r}."
-                )
-        if not is_non_negative_number(self.chain_break_cutoff):
-            raise ConfigurationError(
-                f"chain_break_cutoff must be >= 0, got {self.chain_break_cutoff!r}."
-            )
+        num_timesteps = (
+            _require_int(self.num_timesteps, "num_timesteps", positive=True)
+            if self.num_timesteps is not None
+            else None
+        )
+        batch_size = _require_int(self.batch_size, "batch_size", positive=True)
+        max_edges = (
+            _require_int(self.max_edges, "max_edges", positive=True)
+            if self.max_edges is not None
+            else None
+        )
+        precision = _require_choice(self.precision, "precision", VALID_PRECISIONS)
+        seed = validate_seed(self.seed)
+        chain_break_cutoff = _require_number(
+            self.chain_break_cutoff, "chain_break_cutoff", positive=False
+        )
         if (self.model == "C" or self.refinement.model == "C") and self.custom_model is None:
             raise ConfigurationError("Model 'C' requires a valid CustomModelConfig.")
 
-        resolved_dev = resolve_torch_device(self.device)
-        object.__setattr__(self, "device", resolved_dev)
-        object.__setattr__(self, "batch_size", int(self.batch_size))
-        object.__setattr__(
-            self, "num_timesteps", int(self.num_timesteps) if self.num_timesteps is not None else None
+        _set_fields(
+            self,
+            device=resolve_torch_device(self.device),
+            batch_size=batch_size,
+            num_timesteps=num_timesteps,
+            max_edges=max_edges,
+            precision=precision,
+            seed=seed,
+            chain_break_cutoff=chain_break_cutoff,
         )
-        object.__setattr__(
-            self, "max_edges", int(self.max_edges) if self.max_edges is not None else None
+
+
+_UNSET: Any = object()
+
+
+def _resolve_backmap_config(
+    config: BackmapConfig | None,
+    *,
+    model: Any = _UNSET,
+    num_timesteps: Any = _UNSET,
+    device: Any = _UNSET,
+    batch_size: Any = _UNSET,
+    max_edges: Any = _UNSET,
+    precision: Any = _UNSET,
+    compile_model: Any = _UNSET,
+    seed: Any = _UNSET,
+    ignore_existing: Any = _UNSET,
+    skip_sampling: Any = _UNSET,
+    skip_add_hydrogen: Any = _UNSET,
+    keep_intermediate_files: Any = _UNSET,
+    chain_break_cutoff: Any = _UNSET,
+    refinement: Any = _UNSET,
+    minimization: Any = _UNSET,
+    custom_model: Any = _UNSET,
+) -> BackmapConfig:
+    params = locals()
+    overrides: dict[str, Any] = {
+        k: v
+        for k, v in params.items()
+        if k not in ("config", "refinement", "minimization") and v is not _UNSET
+    }
+    if refinement is not _UNSET:
+        overrides["refinement"] = refinement if refinement is not None else RefinementConfig()
+    if minimization is not _UNSET:
+        overrides["minimization"] = (
+            minimization if minimization is not None else MinimizationConfig()
         )
-        object.__setattr__(self, "precision", self.precision.lower())
-        object.__setattr__(self, "seed", int(self.seed) if self.seed is not None else None)
-        object.__setattr__(self, "chain_break_cutoff", float(self.chain_break_cutoff))
+    if config is None:
+        return BackmapConfig(**overrides)
+    return replace(config, **overrides) if overrides else config
 
 
 __all__ = [
@@ -455,5 +500,6 @@ __all__ = [
     "validate_input_path",
     "validate_output_path",
     "validate_report_path",
+    "validate_seed",
     "validate_writable_file_path",
 ]

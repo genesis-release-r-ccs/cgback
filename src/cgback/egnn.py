@@ -75,17 +75,19 @@ def _tiled_edge_chunk_fn(
     F.silu(hid, inplace=True)
     hid3 = hid.view(-1, 3, dim_h)
     hid3.mul_(eq_wu2)
-    coeffs = hid3.sum(dim=-1)
+    coeffs = hid3.sum(dim=-1, dtype=u1.dtype)
     if eq_bu2 is not None:
-        coeffs.add_(eq_bu2)
+        coeffs.add_(eq_bu2 if eq_bu2.dtype == u1.dtype else eq_bu2.to(u1.dtype))
 
-    coeffs_x = coeffs if coeffs.dtype == u1.dtype else coeffs.to(u1.dtype)
-    edge_vec = u1 * coeffs_x[:, 0:1] + u2 * coeffs_x[:, 1:2] + u3 * coeffs_x[:, 2:3]
+    edge_vec = u1 * coeffs[:, 0:1]
+    edge_vec.addcmul_(u2, coeffs[:, 1:2])
+    edge_vec.addcmul_(u3, coeffs[:, 2:3])
     agg_x.index_add_(
         0,
         ei,
         edge_vec if edge_vec.dtype == agg_x.dtype else edge_vec.to(agg_x.dtype),
     )
+    del hid, hid3, coeffs, edge_vec, m
 
     if (
         hi_inv is not None
@@ -106,6 +108,7 @@ def _tiled_edge_chunk_fn(
             ei,
             mi if mi.dtype == agg_h.dtype else mi.to(agg_h.dtype),
         )
+        del mi
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,7 @@ class _TiledEquWeights:
     bu0: Tensor | None
     wu2: Tensor
     bu2: Tensor | None
+    b_all: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -250,6 +254,82 @@ class EGNN(Module):
         return h, x
 
 
+def _fuse_phi_u(
+    eq: CompleteLocalFrameEquivariantUpdateLayer,
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
+) -> tuple[Tensor, Tensor | None, Tensor, Tensor | None]:
+    l1_0, l2_0, l3_0 = eq.phi_u1[0], eq.phi_u2[0], eq.phi_u3[0]
+    l1_2, l2_2, l3_2 = eq.phi_u1[2], eq.phi_u2[2], eq.phi_u3[2]
+    assert isinstance(l1_0, Linear) and isinstance(l2_0, Linear) and isinstance(l3_0, Linear)
+    assert isinstance(l1_2, Linear) and isinstance(l2_2, Linear) and isinstance(l3_2, Linear)
+
+    w0 = torch.cat((l1_0.weight, l2_0.weight, l3_0.weight), dim=0)
+    b0 = (
+        torch.cat((l1_0.bias, l2_0.bias, l3_0.bias), dim=0)
+        if (l1_0.bias is not None and l2_0.bias is not None and l3_0.bias is not None)
+        else None
+    )
+    w2 = torch.cat((l1_2.weight, l2_2.weight, l3_2.weight), dim=0)
+    b2 = (
+        torch.cat((l1_2.bias, l2_2.bias, l3_2.bias), dim=0)
+        if (l1_2.bias is not None and l2_2.bias is not None and l3_2.bias is not None)
+        else None
+    )
+    if device is not None and dtype is not None:
+        w0_c = _cast_opt(w0, device, dtype)
+        assert w0_c is not None
+        w2_c = _cast_opt(w2, device, dtype)
+        assert w2_c is not None
+        return w0_c, _cast_opt(b0, device, dtype), w2_c, _cast_opt(b2, device, dtype)
+    return w0, b0, w2, b2
+
+
+def _extract_tiled_modules(
+    layer: Module,
+) -> (
+    tuple[
+        CompleteLocalFrameEquivariantUpdateLayer,
+        Linear,
+        LayerNorm,
+        Linear,
+        tuple[Linear, LayerNorm, Linear, Linear, Linear] | None,
+    ]
+    | None
+):
+    if not isinstance(layer, CompleteLocalFrameEGCL) or layer.equ_layer is None:
+        return None
+    eq = layer.equ_layer
+    l0, ln, l3 = eq.message_layer.phi[0], eq.message_layer.phi[2], eq.message_layer.phi[3]
+    if not (
+        isinstance(l0, Linear)
+        and isinstance(ln, LayerNorm)
+        and isinstance(l3, Linear)
+        and isinstance(eq.phi_u1[0], Linear)
+        and isinstance(eq.phi_u2[0], Linear)
+        and isinstance(eq.phi_u3[0], Linear)
+        and isinstance(eq.phi_u1[2], Linear)
+        and isinstance(eq.phi_u2[2], Linear)
+        and isinstance(eq.phi_u3[2], Linear)
+    ):
+        return None
+    inv_mods: tuple[Linear, LayerNorm, Linear, Linear, Linear] | None = None
+    if layer.inv_layer is not None:
+        inv = layer.inv_layer
+        li0, lni, li3 = inv.message_layer.phi[0], inv.message_layer.phi[2], inv.message_layer.phi[3]
+        ip0, ip2 = inv.phi[0], inv.phi[2]
+        if not (
+            isinstance(li0, Linear)
+            and isinstance(lni, LayerNorm)
+            and isinstance(li3, Linear)
+            and isinstance(ip0, Linear)
+            and isinstance(ip2, Linear)
+        ):
+            return None
+        inv_mods = (li0, lni, li3, ip0, ip2)
+    return eq, l0, ln, l3, inv_mods
+
+
 class CompleteLocalFrameEquivariantUpdateLayer(Module):
     def __init__(self, dim_h: int) -> None:
         super().__init__()
@@ -288,22 +368,11 @@ class CompleteLocalFrameEquivariantUpdateLayer(Module):
         msg = self.message_layer.forward_hoisted(h, ei, ej, d2)
 
         # Fused evaluation of phi_u1, phi_u2, phi_u3 (preserves exact state_dict keys)
-        l1_0 = self.phi_u1[0]
-        l2_0 = self.phi_u2[0]
-        l3_0 = self.phi_u3[0]
-        l1_2 = self.phi_u1[2]
-        l2_2 = self.phi_u2[2]
-        l3_2 = self.phi_u3[2]
-        assert isinstance(l1_0, Linear) and isinstance(l2_0, Linear) and isinstance(l3_0, Linear)
-        assert isinstance(l1_2, Linear) and isinstance(l2_2, Linear) and isinstance(l3_2, Linear)
-
-        w0 = torch.cat((l1_0.weight, l2_0.weight, l3_0.weight), dim=0)
-        b0 = torch.cat((l1_0.bias, l2_0.bias, l3_0.bias), dim=0)
+        w0, b0, w2, b2 = _fuse_phi_u(self)
         hid = F.silu(F.linear(msg, w0, b0)).view(-1, 3, self.dim_h)
-
-        w2 = torch.cat((l1_2.weight, l2_2.weight, l3_2.weight), dim=0)  # (3, dim_h)
-        b2 = torch.cat((l1_2.bias, l2_2.bias, l3_2.bias), dim=0)  # (3,)
-        coeffs = torch.einsum("ekd,kd->ek", hid, w2) + b2
+        coeffs = torch.einsum("ekd,kd->ek", hid, w2)
+        if b2 is not None:
+            coeffs = coeffs + b2
 
         edge_vec = (
             u1 * coeffs[:, 0:1] + u2 * coeffs[:, 1:2] + u3 * coeffs[:, 2:3]
@@ -390,33 +459,7 @@ class CompleteLocalFrameEGNN(Module):
     def _can_use_tiled_inference(self) -> bool:
         if self.training or self.center_batch or torch.is_grad_enabled() or _is_compiling():
             return False
-        for layer in self.layers:
-            if not isinstance(layer, CompleteLocalFrameEGCL) or layer.equ_layer is None:
-                return False
-            eq = layer.equ_layer
-            if not (
-                isinstance(eq.message_layer.phi[0], Linear)
-                and isinstance(eq.message_layer.phi[2], LayerNorm)
-                and isinstance(eq.message_layer.phi[3], Linear)
-                and isinstance(eq.phi_u1[0], Linear)
-                and isinstance(eq.phi_u2[0], Linear)
-                and isinstance(eq.phi_u3[0], Linear)
-                and isinstance(eq.phi_u1[2], Linear)
-                and isinstance(eq.phi_u2[2], Linear)
-                and isinstance(eq.phi_u3[2], Linear)
-            ):
-                return False
-            if layer.inv_layer is not None:
-                inv = layer.inv_layer
-                if not (
-                    isinstance(inv.message_layer.phi[0], Linear)
-                    and isinstance(inv.message_layer.phi[2], LayerNorm)
-                    and isinstance(inv.message_layer.phi[3], Linear)
-                    and isinstance(inv.phi[0], Linear)
-                    and isinstance(inv.phi[2], Linear)
-                ):
-                    return False
-        return True
+        return all(_extract_tiled_modules(layer) is not None for layer in self.layers)
 
     def _get_tiled_weights(
         self, device: torch.device, compute_dtype: torch.dtype
@@ -429,60 +472,19 @@ class CompleteLocalFrameEGNN(Module):
 
         packed: list[tuple[_TiledEquWeights, _TiledInvWeights | None]] = []
         for layer in self.layers:
-            assert isinstance(layer, CompleteLocalFrameEGCL) and layer.equ_layer is not None
-            eq = layer.equ_layer
-            ml = eq.message_layer
-            dim_h = ml.dim_h
-            l0 = ml.phi[0]
-            ln = ml.phi[2]
-            l3 = ml.phi[3]
-            assert isinstance(l0, Linear) and isinstance(ln, LayerNorm) and isinstance(l3, Linear)
+            mods = _extract_tiled_modules(layer)
+            assert mods is not None
+            eq, l0, ln, l3, inv_mods = mods
+            dim_h = eq.message_layer.dim_h
             w = l0.weight
             eq_w_hi = w[:, :dim_h]
             eq_w_hj = w[:, dim_h : 2 * dim_h]
 
-            l1_0, l2_0, l3_0 = eq.phi_u1[0], eq.phi_u2[0], eq.phi_u3[0]
-            l1_2, l2_2, l3_2 = eq.phi_u1[2], eq.phi_u2[2], eq.phi_u3[2]
-            assert isinstance(l1_0, Linear) and isinstance(l2_0, Linear) and isinstance(l3_0, Linear)
-            assert isinstance(l1_2, Linear) and isinstance(l2_2, Linear) and isinstance(l3_2, Linear)
-
-            wu0 = torch.cat((l1_0.weight, l2_0.weight, l3_0.weight), dim=0).to(
-                device=device, dtype=compute_dtype
-            ).contiguous()
-            bu0 = (
-                torch.cat((l1_0.bias, l2_0.bias, l3_0.bias), dim=0)
-                .to(device=device, dtype=compute_dtype)
-                .contiguous()
-                if (l1_0.bias is not None and l2_0.bias is not None and l3_0.bias is not None)
-                else None
-            )
-            wu2 = torch.cat((l1_2.weight, l2_2.weight, l3_2.weight), dim=0).to(
-                device=device, dtype=compute_dtype
-            ).contiguous()
-            bu2 = (
-                torch.cat((l1_2.bias, l2_2.bias, l3_2.bias), dim=0)
-                .to(device=device, dtype=compute_dtype)
-                .contiguous()
-                if (l1_2.bias is not None and l2_2.bias is not None and l3_2.bias is not None)
-                else None
-            )
+            wu0, bu0, wu2, bu2 = _fuse_phi_u(eq, device, compute_dtype)
 
             inv_w: _TiledInvWeights | None = None
-            if layer.inv_layer is not None:
-                inv = layer.inv_layer
-                mli = inv.message_layer
-                li0 = mli.phi[0]
-                lni = mli.phi[2]
-                li3 = mli.phi[3]
-                ip0 = inv.phi[0]
-                ip2 = inv.phi[2]
-                assert (
-                    isinstance(li0, Linear)
-                    and isinstance(lni, LayerNorm)
-                    and isinstance(li3, Linear)
-                    and isinstance(ip0, Linear)
-                    and isinstance(ip2, Linear)
-                )
+            if inv_mods is not None:
+                li0, lni, li3, ip0, ip2 = inv_mods
                 wi = li0.weight
                 w_all = (
                     torch.cat((eq_w_hi, eq_w_hj, wi[:, :dim_h], wi[:, dim_h : 2 * dim_h]), dim=0)
@@ -510,10 +512,23 @@ class CompleteLocalFrameEGNN(Module):
                     .contiguous()
                 )
 
+            eq_b0 = _cast_opt(l0.bias, device, compute_dtype)
+            inv_b0 = inv_w.b0 if inv_w is not None else None
+            if eq_b0 is not None or inv_b0 is not None:
+                z = torch.zeros(dim_h, device=device, dtype=compute_dtype)
+                b_eq = eq_b0 if eq_b0 is not None else z
+                if inv_w is not None:
+                    b_inv = inv_b0 if inv_b0 is not None else z
+                    b_all: Tensor | None = torch.cat((b_eq, z, b_inv, z), dim=0).contiguous()
+                else:
+                    b_all = torch.cat((b_eq, z), dim=0).contiguous()
+            else:
+                b_all = None
+
             eq_w = _TiledEquWeights(
                 w_all=w_all,
                 w_d2=w[:, -1].to(device=device, dtype=compute_dtype).contiguous(),
-                b0=_cast_opt(l0.bias, device, compute_dtype),
+                b0=eq_b0,
                 ln_weight=_cast_opt(ln.weight, device, compute_dtype),
                 ln_bias=_cast_opt(ln.bias, device, compute_dtype),
                 ln_eps=float(ln.eps),
@@ -523,6 +538,7 @@ class CompleteLocalFrameEGNN(Module):
                 bu0=bu0,
                 wu2=wu2,
                 bu2=bu2,
+                b_all=b_all,
             )
             packed.append((eq_w, inv_w))
 
@@ -538,14 +554,16 @@ class CompleteLocalFrameEGNN(Module):
         target_mask: Tensor | None = None,
         e_last: Tensor | None = None,
         l0_proj: Tensor | None = None,
+        l0_t_shift: Tensor | None = None,
+        packed: list[tuple[_TiledEquWeights, _TiledInvWeights | None]] | None = None,
     ) -> tuple[Tensor, Tensor]:
         device = x.device
-        compute_dtype = (
-            torch.get_autocast_dtype(device.type)
-            if torch.is_autocast_enabled(device.type)
-            else h.dtype
-        )
-        packed = self._get_tiled_weights(device, compute_dtype)
+        if packed is None:
+            is_ac = device.type in ("cuda", "cpu") and torch.is_autocast_enabled(device.type)
+            compute_dtype = torch.get_autocast_dtype(device.type) if is_ac else h.dtype
+            packed = self._get_tiled_weights(device, compute_dtype)
+        else:
+            compute_dtype = packed[0][0].w_all.dtype
         dim_h = h.shape[1]
         last_idx = len(packed) - 1
         mlp_tile = _MLP_TILE_LOWP if compute_dtype.itemsize <= 2 else _MLP_TILE_FP32
@@ -567,28 +585,25 @@ class CompleteLocalFrameEGNN(Module):
             h_c = h if h.dtype == compute_dtype else h.to(compute_dtype)
             if idx == 0 and l0_proj is not None:
                 proj = l0_proj if l0_proj.dtype == compute_dtype else l0_proj.to(compute_dtype)
-                if inv_w is not None:
-                    hi_eq, hj_eq, hi_inv, hj_inv = proj.split(dim_h, dim=-1)
-                else:
-                    hi_eq, hj_eq = proj.split(dim_h, dim=-1)
-                    hi_inv = None
-                    hj_inv = None
             else:
-                proj = F.linear(h_c, eq_w.w_all)
-                if inv_w is not None:
-                    hi_eq, hj_eq, hi_inv, hj_inv = proj.split(dim_h, dim=-1)
-                else:
-                    hi_eq, hj_eq = proj.split(dim_h, dim=-1)
-                    hi_inv = None
-                    hj_inv = None
-                if eq_w.b0 is not None:
-                    hi_eq = hi_eq + eq_w.b0
-                if inv_w is not None and inv_w.b0 is not None:
-                    hi_inv = hi_inv + inv_w.b0
+                proj = F.linear(h_c, eq_w.w_all, eq_w.b_all)
+            if inv_w is not None:
+                hi_eq, hj_eq, hi_inv, hj_inv = proj.split(dim_h, dim=-1)
+            else:
+                hi_eq, hj_eq = proj.split(dim_h, dim=-1)
+                hi_inv = None
+                hj_inv = None
+            if idx == 0 and l0_proj is not None and l0_t_shift is not None:
+                shift = (
+                    l0_t_shift if l0_t_shift.dtype == compute_dtype else l0_t_shift.to(compute_dtype)
+                )
+                hi_eq = hi_eq + shift[..., :dim_h]
+                if hi_inv is not None:
+                    hi_inv = hi_inv + shift[..., 2 * dim_h : 3 * dim_h]
 
             agg_x = torch.zeros_like(x)
             agg_h = (
-                torch.zeros(h.shape, device=device, dtype=compute_dtype)
+                torch.zeros(h.shape, device=device, dtype=h.dtype)
                 if inv_w is not None
                 else None
             )
@@ -641,6 +656,7 @@ class CompleteLocalFrameEGNN(Module):
                         inv_w.b1 if inv_w is not None else None,
                         agg_h,
                     )
+                del xi, xj, dx, d2, u1, u2, u3, d2_c
 
             if idx == last_idx and not use_pruned and target_mask is not None:
                 agg_x = agg_x * (target_mask.reshape(-1, 1) != 0).to(agg_x.dtype)
@@ -648,11 +664,14 @@ class CompleteLocalFrameEGNN(Module):
 
             if inv_w is not None:
                 assert agg_h is not None
+                agg_h_c = agg_h if agg_h.dtype == compute_dtype else agg_h.to(compute_dtype)
                 z_inv = F.linear(h_c, inv_w.ip0_h, inv_w.ip0_b)
-                z_inv.add_(F.linear(agg_h, inv_w.ip0_a))
+                z_inv.add_(F.linear(agg_h_c, inv_w.ip0_a))
                 F.silu(z_inv, inplace=True)
                 dh = F.linear(z_inv, inv_w.ip2_w, inv_w.ip2_b)
                 h = h + (dh if dh.dtype == h.dtype else dh.to(h.dtype))
+
+            del proj, hi_eq, hj_eq, hi_inv, hj_inv, agg_x, agg_h, h_c
 
         return h, x
 
@@ -673,20 +692,11 @@ class CompleteLocalFrameEGNN(Module):
                 h, x, e, target_mask=target_mask, e_last=e_last, l0_proj=l0_proj
             )
         last_idx = len(self.layers) - 1
-        if self.center_batch:
-            m = torch.mean(x, dim=0, keepdim=True)
-            c = x - m
-            for idx, layer in enumerate(self.layers):
-                is_last = idx == last_idx
-                e_cur = e_last if (is_last and e_last is not None) else e
-                layer_mask = None if (is_last and e_last is not None) else (target_mask if is_last else None)
-                h, c = layer(h, c, e_cur, target_mask=layer_mask)
-            x = c + m
-            return h, x
-
+        m = torch.mean(x, dim=0, keepdim=True) if self.center_batch else None
+        c = x - m if m is not None else x
         for idx, layer in enumerate(self.layers):
             is_last = idx == last_idx
             e_cur = e_last if (is_last and e_last is not None) else e
             layer_mask = None if (is_last and e_last is not None) else (target_mask if is_last else None)
-            h, x = layer(h, x, e_cur, target_mask=layer_mask)
-        return h, x
+            h, c = layer(h, c, e_cur, target_mask=layer_mask)
+        return h, (c + m if m is not None else c)

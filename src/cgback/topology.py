@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.spatial import cKDTree
 
 from cgback.system import System
+
+if TYPE_CHECKING:
+    from scipy.spatial import cKDTree
 
 NUM_HEAVY_SLOTS: Final[int] = 15
 NUM_HYDROGEN_SLOTS: Final[int] = 16
@@ -186,29 +189,6 @@ CONNECTIVITY_DECODER: dict[int, str] = {
     3: "disconnected",
 }
 
-# Alternative residue and atom names (CHARMM/AMBER/GROMACS/RCSB variants)
-ALTERNATIVE_RESIDUE_NAME: OrderedDict[str, str] = OrderedDict([
-    ("HSD", "HIS"),
-    ("HSE", "HIS"),
-    ("HSP", "HIS"),
-    ("HID", "HIS"),
-    ("HIE", "HIS"),
-    ("HIP", "HIS"),
-    ("HISD", "HIS"),
-    ("HISE", "HIS"),
-    ("HISH", "HIS"),
-    ("CYX", "CYS"),
-    ("CYS2", "CYS"),
-    ("CYM", "CYS"),
-    ("ASH", "ASP"),
-    ("ASPP", "ASP"),
-    ("GLH", "GLU"),
-    ("GLUP", "GLU"),
-    ("LYN", "LYS"),
-    ("LSN", "LYS"),
-    ("MSE", "MET"),
-])
-
 # Canonical protonation state tags preserved when aliasing residue names
 PROTONATION_ALIAS_MAP: dict[str, str] = {
     "HSD": "HID",
@@ -231,6 +211,22 @@ PROTONATION_ALIAS_MAP: dict[str, str] = {
     "LSN": "LYN",
 }
 PROTONATION_OUTPUT_NAMES: frozenset[str] = frozenset(PROTONATION_ALIAS_MAP.values())
+
+_PROT_TO_CANON: dict[str, str] = {
+    "HID": "HIS",
+    "HIE": "HIS",
+    "HIP": "HIS",
+    "CYX": "CYS",
+    "CYM": "CYS",
+    "ASH": "ASP",
+    "GLH": "GLU",
+    "LYN": "LYS",
+}
+
+# Alternative residue and atom names (CHARMM/AMBER/GROMACS/RCSB variants)
+ALTERNATIVE_RESIDUE_NAME: OrderedDict[str, str] = OrderedDict(
+    [(k, _PROT_TO_CANON[v]) for k, v in PROTONATION_ALIAS_MAP.items()] + [("MSE", "MET")]
+)
 
 ALTERNATIVE_HEAVY_ATOM_NAME: OrderedDict[str, OrderedDict[str, str]] = OrderedDict(
     (
@@ -291,68 +287,43 @@ def normalize_hydrogen_atom_name(res_name: str, raw_name: str) -> str:
 
 
 # Covalent bond tables (heavy-heavy and heavy-hydrogen)
-RESIDUE_HEAVY_HEAVY_BOND_NAMES: dict[str, list[list[str]]] = {
-    "ALA": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["OXT", "C"],
-    ],
-    "ARG": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "NE"], ["NE", "CZ"], ["CZ", "NH1"], ["CZ", "NH2"], ["OXT", "C"],
-    ],
-    "ASN": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "OD1"], ["CG", "ND2"], ["OXT", "C"],
-    ],
-    "ASP": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "OD1"], ["CG", "OD2"], ["OXT", "C"],
-    ],
-    "CYS": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "SG"], ["OXT", "C"],
-    ],
-    "GLN": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "OE1"], ["CD", "NE2"], ["OXT", "C"],
-    ],
-    "GLU": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "OE1"], ["CD", "OE2"], ["OXT", "C"],
-    ],
-    "GLY": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["OXT", "C"],
-    ],
-    "HIS": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "ND1"], ["ND1", "CE1"], ["CE1", "NE2"], ["NE2", "CD2"], ["CD2", "CG"], ["OXT", "C"],
-    ],
-    "ILE": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG1"], ["CB", "CG2"], ["CG1", "CD1"], ["OXT", "C"],
-    ],
-    "LEU": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD1"], ["CG", "CD2"], ["OXT", "C"],
-    ],
-    "LYS": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "CE"], ["CE", "NZ"], ["OXT", "C"],
-    ],
-    "MET": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "SD"], ["SD", "CE"], ["OXT", "C"],
-    ],
-    "PHE": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD1"], ["CD1", "CE1"], ["CE1", "CZ"], ["CZ", "CE2"], ["CE2", "CD2"], ["CD2", "CG"], ["OXT", "C"],
-    ],
-    "PRO": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD"], ["CD", "N"], ["OXT", "C"],
-    ],
-    "SER": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "OG"], ["OXT", "C"],
-    ],
-    "THR": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "OG1"], ["CB", "CG2"], ["OXT", "C"],
-    ],
-    "TRP": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD2"], ["CD2", "CE3"], ["CE3", "CZ3"], ["CZ3", "CH2"], ["CH2", "CZ2"], ["CZ2", "CE2"], ["CE2", "CD2"], ["CE2", "NE1"], ["NE1", "CD1"], ["CD1", "CG"], ["OXT", "C"],
-    ],
-    "TYR": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG"], ["CG", "CD1"], ["CD1", "CE1"], ["CE1", "CZ"], ["CZ", "OH"], ["CZ", "CE2"], ["CE2", "CD2"], ["CD2", "CG"], ["OXT", "C"],
-    ],
-    "VAL": [
-        ["N", "CA"], ["CA", "C"], ["C", "O"], ["CA", "CB"], ["CB", "CG1"], ["CB", "CG2"], ["OXT", "C"],
-    ],
+_SIDECHAIN_HEAVY_BONDS: dict[str, str] = {
+    "ALA": "CA-CB",
+    "ARG": "CA-CB CB-CG CG-CD CD-NE NE-CZ CZ-NH1 CZ-NH2",
+    "ASN": "CA-CB CB-CG CG-OD1 CG-ND2",
+    "ASP": "CA-CB CB-CG CG-OD1 CG-OD2",
+    "CYS": "CA-CB CB-SG",
+    "GLN": "CA-CB CB-CG CG-CD CD-OE1 CD-NE2",
+    "GLU": "CA-CB CB-CG CG-CD CD-OE1 CD-OE2",
+    "GLY": "",
+    "HIS": "CA-CB CB-CG CG-ND1 ND1-CE1 CE1-NE2 NE2-CD2 CD2-CG",
+    "ILE": "CA-CB CB-CG1 CB-CG2 CG1-CD1",
+    "LEU": "CA-CB CB-CG CG-CD1 CG-CD2",
+    "LYS": "CA-CB CB-CG CG-CD CD-CE CE-NZ",
+    "MET": "CA-CB CB-CG CG-SD SD-CE",
+    "PHE": "CA-CB CB-CG CG-CD1 CD1-CE1 CE1-CZ CZ-CE2 CE2-CD2 CD2-CG",
+    "PRO": "CA-CB CB-CG CG-CD CD-N",
+    "SER": "CA-CB CB-OG",
+    "THR": "CA-CB CB-OG1 CB-CG2",
+    "TRP": "CA-CB CB-CG CG-CD2 CD2-CE3 CE3-CZ3 CZ3-CH2 CH2-CZ2 CZ2-CE2 CE2-CD2 CE2-NE1 NE1-CD1 CD1-CG",
+    "TYR": "CA-CB CB-CG CG-CD1 CD1-CE1 CE1-CZ CZ-OH CZ-CE2 CE2-CD2 CD2-CG",
+    "VAL": "CA-CB CB-CG1 CB-CG2",
 }
+
+
+def _build_heavy_heavy_bond_names() -> dict[str, list[list[str]]]:
+    backbone = (("N", "CA"), ("CA", "C"), ("C", "O"))
+    return {
+        res: [
+            *[list(b) for b in backbone],
+            *[pair.split("-") for pair in spec.split()],
+            ["OXT", "C"],
+        ]
+        for res, spec in _SIDECHAIN_HEAVY_BONDS.items()
+    }
+
+
+RESIDUE_HEAVY_HEAVY_BOND_NAMES: dict[str, list[list[str]]] = _build_heavy_heavy_bond_names()
 
 RESIDUE_HEAVY_HEAVY_BOND_INDEXES: dict[str, list[list[int]]] = {
     res_name: [
@@ -362,158 +333,48 @@ RESIDUE_HEAVY_HEAVY_BOND_INDEXES: dict[str, list[list[int]]] = {
     for res_name, bonds in RESIDUE_HEAVY_HEAVY_BOND_NAMES.items()
 }
 
-RESIDUE_HEAVY_HYDROGEN_BOND_NAMES: dict[str, list[list[str]]] = {
-    "ALA": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB1"], ["CB", "HB2"], ["CB", "HB3"],
-    ],
-    "ARG": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CG", "HG2"], ["CG", "HG3"],
-        ["CD", "HD2"], ["CD", "HD3"],
-        ["NE", "HE"],
-        ["NH1", "HH11"], ["NH1", "HH12"],
-        ["NH2", "HH21"], ["NH2", "HH22"],
-    ],
-    "ASN": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["ND2", "HD21"], ["ND2", "HD22"],
-    ],
-    "ASP": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["OD2", "HD2"],
-    ],
-    "CYS": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["SG", "HG"],
-    ],
-    "GLN": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CG", "HG2"], ["CG", "HG3"],
-        ["NE2", "HE21"], ["NE2", "HE22"],
-    ],
-    "GLU": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CG", "HG2"], ["CG", "HG3"],
-        ["OE2", "HE2"],
-    ],
-    "GLY": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA2"], ["CA", "HA3"],
-    ],
-    "HIS": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["ND1", "HD1"],
-        ["CE1", "HE1"],
-        ["CD2", "HD2"],
-        ["NE2", "HE2"],
-    ],
-    "ILE": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB"],
-        ["CG1", "HG12"], ["CG1", "HG13"],
-        ["CD1", "HD11"], ["CD1", "HD12"], ["CD1", "HD13"],
-        ["CG2", "HG21"], ["CG2", "HG22"], ["CG2", "HG23"],
-    ],
-    "LEU": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CG", "HG"],
-        ["CD1", "HD11"], ["CD1", "HD12"], ["CD1", "HD13"],
-        ["CD2", "HD21"], ["CD2", "HD22"], ["CD2", "HD23"],
-    ],
-    "LYS": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CG", "HG2"], ["CG", "HG3"],
-        ["CD", "HD2"], ["CD", "HD3"],
-        ["CE", "HE2"], ["CE", "HE3"],
-        ["NZ", "HZ1"], ["NZ", "HZ2"], ["NZ", "HZ3"],
-    ],
-    "MET": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CG", "HG2"], ["CG", "HG3"],
-        ["CE", "HE1"], ["CE", "HE2"], ["CE", "HE3"],
-    ],
-    "PHE": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CD1", "HD1"],
-        ["CE1", "HE1"],
-        ["CD2", "HD2"],
-        ["CE2", "HE2"],
-        ["CZ", "HZ"],
-    ],
-    "PRO": [
-        ["N", "H1"], ["N", "H2"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CG", "HG2"], ["CG", "HG3"],
-        ["CD", "HD2"], ["CD", "HD3"],
-    ],
-    "SER": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["OG", "HG"],
-    ],
-    "THR": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB"],
-        ["OG1", "HG1"],
-        ["CG2", "HG21"], ["CG2", "HG22"], ["CG2", "HG23"],
-    ],
-    "TRP": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CD1", "HD1"],
-        ["NE1", "HE1"],
-        ["CZ2", "HZ2"],
-        ["CH2", "HH2"],
-        ["CZ3", "HZ3"],
-        ["CE3", "HE3"],
-    ],
-    "TYR": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB2"], ["CB", "HB3"],
-        ["CD1", "HD1"],
-        ["CE1", "HE1"],
-        ["CD2", "HD2"],
-        ["CE2", "HE2"],
-        ["OH", "HH"],
-    ],
-    "VAL": [
-        ["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"],
-        ["CA", "HA"],
-        ["CB", "HB"],
-        ["CG1", "HG11"], ["CG1", "HG12"], ["CG1", "HG13"],
-        ["CG2", "HG21"], ["CG2", "HG22"], ["CG2", "HG23"],
-    ],
+_SIDECHAIN_HYDROGEN_BONDS: dict[str, str] = {
+    "ALA": "CB:HB1,HB2,HB3",
+    "ARG": "CB:HB2,HB3 CG:HG2,HG3 CD:HD2,HD3 NE:HE NH1:HH11,HH12 NH2:HH21,HH22",
+    "ASN": "CB:HB2,HB3 ND2:HD21,HD22",
+    "ASP": "CB:HB2,HB3 OD2:HD2",
+    "CYS": "CB:HB2,HB3 SG:HG",
+    "GLN": "CB:HB2,HB3 CG:HG2,HG3 NE2:HE21,HE22",
+    "GLU": "CB:HB2,HB3 CG:HG2,HG3 OE2:HE2",
+    "GLY": "",
+    "HIS": "CB:HB2,HB3 ND1:HD1 CE1:HE1 CD2:HD2 NE2:HE2",
+    "ILE": "CB:HB CG1:HG12,HG13 CD1:HD11,HD12,HD13 CG2:HG21,HG22,HG23",
+    "LEU": "CB:HB2,HB3 CG:HG CD1:HD11,HD12,HD13 CD2:HD21,HD22,HD23",
+    "LYS": "CB:HB2,HB3 CG:HG2,HG3 CD:HD2,HD3 CE:HE2,HE3 NZ:HZ1,HZ2,HZ3",
+    "MET": "CB:HB2,HB3 CG:HG2,HG3 CE:HE1,HE2,HE3",
+    "PHE": "CB:HB2,HB3 CD1:HD1 CE1:HE1 CD2:HD2 CE2:HE2 CZ:HZ",
+    "PRO": "CB:HB2,HB3 CG:HG2,HG3 CD:HD2,HD3",
+    "SER": "CB:HB2,HB3 OG:HG",
+    "THR": "CB:HB OG1:HG1 CG2:HG21,HG22,HG23",
+    "TRP": "CB:HB2,HB3 CD1:HD1 NE1:HE1 CZ2:HZ2 CH2:HH2 CZ3:HZ3 CE3:HE3",
+    "TYR": "CB:HB2,HB3 CD1:HD1 CE1:HE1 CD2:HD2 CE2:HE2 OH:HH",
+    "VAL": "CB:HB CG1:HG11,HG12,HG13 CG2:HG21,HG22,HG23",
 }
+
+
+def _build_heavy_hydrogen_bond_names() -> dict[str, list[list[str]]]:
+    out: dict[str, list[list[str]]] = {}
+    for res, spec in _SIDECHAIN_HYDROGEN_BONDS.items():
+        if res == "PRO":
+            bonds = [["N", "H1"], ["N", "H2"], ["CA", "HA"]]
+        elif res == "GLY":
+            bonds = [["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"], ["CA", "HA2"], ["CA", "HA3"]]
+        else:
+            bonds = [["N", "H"], ["N", "H1"], ["N", "H2"], ["N", "H3"], ["CA", "HA"]]
+        for group in spec.split():
+            heavy, hs = group.split(":")
+            for h in hs.split(","):
+                bonds.append([heavy, h])
+        out[res] = bonds
+    return out
+
+
+RESIDUE_HEAVY_HYDROGEN_BOND_NAMES: dict[str, list[list[str]]] = _build_heavy_hydrogen_bond_names()
 
 RESIDUE_HEAVY_HYDROGEN_BOND_INDEXES: dict[str, list[list[int]]] = {
     res_name: [
@@ -560,9 +421,7 @@ def _build_intra_bonded_masks() -> tuple[NDArray[np.bool_], NDArray[np.bool_], N
 INTRA_BONDED_HH, INTRA_BONDED_HY, INTRA_BONDED_YY = _build_intra_bonded_masks()
 
 
-def _build_cross_peptide_masks() -> tuple[
-    NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_]
-]:
+def _build_cross_peptide_masks() -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
     """Exact 1-2 and 1-3 cross-peptide exclusion masks for prev residue i -> next residue i+1.
 
     Returns masks indexed by next residue type (for PRO CD / non-PRO H differences):
@@ -572,8 +431,6 @@ def _build_cross_peptide_masks() -> tuple[
     n_res = len(RESIDUE_TYPE_DECODER)
     hh = np.zeros((n_res, NUM_HEAVY_SLOTS, NUM_HEAVY_SLOTS), dtype=bool)
     hy = np.zeros((n_res, NUM_HEAVY_SLOTS, NUM_HYDROGEN_SLOTS), dtype=bool)
-    yh = np.zeros((n_res, NUM_HYDROGEN_SLOTS, NUM_HEAVY_SLOTS), dtype=bool)
-    yy = np.zeros((n_res, NUM_HYDROGEN_SLOTS, NUM_HYDROGEN_SLOTS), dtype=bool)
 
     ca = BACKBONE_ATOM_TYPE_ENCODER["CA"]
     c = BACKBONE_ATOM_TYPE_ENCODER["C"]
@@ -596,15 +453,10 @@ def _build_cross_peptide_masks() -> tuple[
             h_slot = HYDROGEN_ATOM_TYPE_ENCODER[next_name]["H"]
             hy[next_idx, c, h_slot] = True
 
-    return hh, hy, yh, yy
+    return hh, hy
 
 
-(
-    CROSS_PEPTIDE_HH,
-    CROSS_PEPTIDE_HY,
-    CROSS_PEPTIDE_YH,
-    CROSS_PEPTIDE_YY,
-) = _build_cross_peptide_masks()
+CROSS_PEPTIDE_HH, CROSS_PEPTIDE_HY = _build_cross_peptide_masks()
 
 # Aromatic and proline rings in explicit cyclic polygon vertex order (NO sorted())
 RESIDUE_RING_ATOM_NAMES: dict[str, list[list[str]]] = {
@@ -715,15 +567,17 @@ HYDROGEN_ATOM_ELEMENTS: list[list[str]] = [
     for atom_names in HYDROGEN_ATOM_TYPE_DECODER
 ]
 
-HEAVY_ATOM_ELEMENT_DICT: dict[str, dict[str, str]] = {
-    res_name: {atom_name: atom_name[0] for atom_name in atom_names}
-    for res_name, atom_names in HEAVY_ATOM_TYPE_ENCODER.items()
-}
 
-HYDROGEN_ATOM_ELEMENT_DICT: dict[str, dict[str, str]] = {
-    res_name: dict.fromkeys(atom_names, "H")
-    for res_name, atom_names in HYDROGEN_ATOM_TYPE_ENCODER.items()
-}
+def _snap_angle_cos(deg: float) -> tuple[float, float]:
+    """Return (cos(deg), sin(deg)), snapping 60/90/120 degrees cleanly to exact values."""
+    if abs(deg - 90.0) < 1e-6:
+        return 0.0, 1.0
+    if abs(deg - 60.0) < 1e-6:
+        return 0.5, math.sqrt(0.75)
+    if abs(deg - 120.0) < 1e-6:
+        return -0.5, math.sqrt(0.75)
+    rad = math.radians(deg)
+    return math.cos(rad), math.sin(rad)
 
 
 def cell_params_to_box_vectors(
@@ -742,41 +596,11 @@ def cell_params_to_box_vectors(
     if not (0.0 < alpha_deg < 180.0 and 0.0 < beta_deg < 180.0 and 0.0 < gamma_deg < 180.0):
         return None
 
-    alpha = math.radians(alpha_deg)
-    beta = math.radians(beta_deg)
-    gamma = math.radians(gamma_deg)
-
-    cos_a = math.cos(alpha)
-    cos_b = math.cos(beta)
-    cos_g = math.cos(gamma)
-    sin_g = math.sin(gamma)
+    cos_a, _ = _snap_angle_cos(alpha_deg)
+    cos_b, _ = _snap_angle_cos(beta_deg)
+    cos_g, sin_g = _snap_angle_cos(gamma_deg)
     if abs(sin_g) < 1e-12:
         return None
-
-    # Snap 60, 90, and 120 degree cosines cleanly to exact values
-    if abs(alpha_deg - 90.0) < 1e-6:
-        cos_a = 0.0
-    elif abs(alpha_deg - 60.0) < 1e-6:
-        cos_a = 0.5
-    elif abs(alpha_deg - 120.0) < 1e-6:
-        cos_a = -0.5
-
-    if abs(beta_deg - 90.0) < 1e-6:
-        cos_b = 0.0
-    elif abs(beta_deg - 60.0) < 1e-6:
-        cos_b = 0.5
-    elif abs(beta_deg - 120.0) < 1e-6:
-        cos_b = -0.5
-
-    if abs(gamma_deg - 90.0) < 1e-6:
-        cos_g = 0.0
-        sin_g = 1.0
-    elif abs(gamma_deg - 60.0) < 1e-6:
-        cos_g = 0.5
-        sin_g = math.sqrt(0.75)
-    elif abs(gamma_deg - 120.0) < 1e-6:
-        cos_g = -0.5
-        sin_g = math.sqrt(0.75)
 
     ax, ay, az = a, 0.0, 0.0
     bx, by, bz = b * cos_g, b * sin_g, 0.0
@@ -1008,8 +832,13 @@ def detect_terminal_caps(system: System) -> TerminalCaps:
     c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
     chain_names = system.chain_names
 
+    cap_specs = {
+        "ACE": ("C", 0, nter_flag, n_slot, ace_by_res, ace_c_idx),
+        "NME": ("N", -1, cter_flag, c_slot, nme_by_res, nme_n_idx),
+    }
+
     for cap_type, group_idxs in groups:
-        anchor_name = "C" if cap_type == "ACE" else "N"
+        anchor_name, res_offset, loc_flag, prot_slot, target_by_res, target_anchor_idx = cap_specs[cap_type]
         anchor_idx: int | None = None
         for k in group_idxs:
             if hetatms[k].atom_name.strip().upper() == anchor_name:
@@ -1018,90 +847,50 @@ def detect_terminal_caps(system: System) -> TerminalCaps:
 
         matched_r: int | None = None
         group_chain = hetatms[group_idxs[0]].chain_name.strip()
-        before_vals: set[int] = set()
-        for k in group_idxs:
-            b_idx = hetatms[k].before_residue_idx
-            if b_idx is not None:
-                before_vals.add(b_idx)
+        before_vals = {
+            b_idx for k in group_idxs if (b_idx := hetatms[k].before_residue_idx) is not None
+        }
+        any_ter = any(
+            hetatms[k].ter_after if cap_type == "ACE" else hetatms[k].ter_before
+            for k in group_idxs
+        )
+        if not any_ter and len(before_vals) == 1:
+            cand_r = next(iter(before_vals)) + res_offset
+            if (
+                0 <= cand_r < n_res
+                and (int(system.loc_types[cand_r]) & loc_flag) != 0
+                and (chain_names is None or group_chain == str(chain_names[cand_r]).strip())
+            ):
+                matched_r = cand_r
 
-        if cap_type == "ACE":
-            any_ter_after = any(hetatms[k].ter_after for k in group_idxs)
-            if not any_ter_after and len(before_vals) == 1:
-                cand_r = next(iter(before_vals))
-                if (
-                    0 <= cand_r < n_res
-                    and (int(system.loc_types[cand_r]) & nter_flag) != 0
-                    and (chain_names is None or group_chain == str(chain_names[cand_r]).strip())
-                ):
-                    matched_r = cand_r
-
-            if matched_r is None and anchor_idx is not None:
-                c_rec = hetatms[anchor_idx]
-                if math.isfinite(c_rec.x) and math.isfinite(c_rec.y) and math.isfinite(c_rec.z):
-                    c_pos = np.array([c_rec.x, c_rec.y, c_rec.z], dtype=np.float64)
-                    best_dist = float("inf")
-                    for r_idx in range(n_res):
-                        if (int(system.loc_types[r_idx]) & nter_flag) == 0:
-                            continue
-                        if chain_names is not None and group_chain != str(chain_names[r_idx]).strip():
-                            continue
-                        prot_n = system.heavy_coordinates[r_idx, n_slot]
-                        if np.isfinite(prot_n).all():
-                            dist = float(np.linalg.norm(c_pos - prot_n.astype(np.float64)))
-                            if dist <= 1.8 and dist < best_dist:
+        if matched_r is None and anchor_idx is not None:
+            anc_rec = hetatms[anchor_idx]
+            if math.isfinite(anc_rec.x) and math.isfinite(anc_rec.y) and math.isfinite(anc_rec.z):
+                anc_pos = np.array([anc_rec.x, anc_rec.y, anc_rec.z], dtype=np.float64)
+                best_dist = float("inf")
+                for r_idx in range(n_res):
+                    if (int(system.loc_types[r_idx]) & loc_flag) == 0:
+                        continue
+                    if chain_names is not None and group_chain != str(chain_names[r_idx]).strip():
+                        continue
+                    prot_atom = system.heavy_coordinates[r_idx, prot_slot]
+                    if np.isfinite(prot_atom).all():
+                        dist = float(np.linalg.norm(anc_pos - prot_atom.astype(np.float64)))
+                        if dist <= 1.8 and dist < best_dist:
+                            best_dist = dist
+                            matched_r = r_idx
+                    else:
+                        prot_ca = system.heavy_coordinates[r_idx, ca_slot]
+                        if np.isfinite(prot_ca).all():
+                            dist = float(np.linalg.norm(anc_pos - prot_ca.astype(np.float64)))
+                            if dist <= 3.0 and dist < best_dist:
                                 best_dist = dist
                                 matched_r = r_idx
-                        else:
-                            prot_ca = system.heavy_coordinates[r_idx, ca_slot]
-                            if np.isfinite(prot_ca).all():
-                                dist = float(np.linalg.norm(c_pos - prot_ca.astype(np.float64)))
-                                if dist <= 3.0 and dist < best_dist:
-                                    best_dist = dist
-                                    matched_r = r_idx
 
-            if matched_r is not None:
-                ace_by_res.setdefault(matched_r, []).extend(group_idxs)
-                if anchor_idx is not None and matched_r not in ace_c_idx:
-                    ace_c_idx[matched_r] = anchor_idx
-        else:
-            any_ter_before = any(hetatms[k].ter_before for k in group_idxs)
-            if not any_ter_before and len(before_vals) == 1:
-                cand_r = next(iter(before_vals)) - 1
-                if (
-                    0 <= cand_r < n_res
-                    and (int(system.loc_types[cand_r]) & cter_flag) != 0
-                    and (chain_names is None or group_chain == str(chain_names[cand_r]).strip())
-                ):
-                    matched_r = cand_r
-
-            if matched_r is None and anchor_idx is not None:
-                n_rec = hetatms[anchor_idx]
-                if math.isfinite(n_rec.x) and math.isfinite(n_rec.y) and math.isfinite(n_rec.z):
-                    n_pos = np.array([n_rec.x, n_rec.y, n_rec.z], dtype=np.float64)
-                    best_dist = float("inf")
-                    for r_idx in range(n_res):
-                        if (int(system.loc_types[r_idx]) & cter_flag) == 0:
-                            continue
-                        if chain_names is not None and group_chain != str(chain_names[r_idx]).strip():
-                            continue
-                        prot_c = system.heavy_coordinates[r_idx, c_slot]
-                        if np.isfinite(prot_c).all():
-                            dist = float(np.linalg.norm(n_pos - prot_c.astype(np.float64)))
-                            if dist <= 1.8 and dist < best_dist:
-                                best_dist = dist
-                                matched_r = r_idx
-                        else:
-                            prot_ca = system.heavy_coordinates[r_idx, ca_slot]
-                            if np.isfinite(prot_ca).all():
-                                dist = float(np.linalg.norm(n_pos - prot_ca.astype(np.float64)))
-                                if dist <= 3.0 and dist < best_dist:
-                                    best_dist = dist
-                                    matched_r = r_idx
-
-            if matched_r is not None:
-                nme_by_res.setdefault(matched_r, []).extend(group_idxs)
-                if anchor_idx is not None and matched_r not in nme_n_idx:
-                    nme_n_idx[matched_r] = anchor_idx
+        if matched_r is not None:
+            target_by_res.setdefault(matched_r, []).extend(group_idxs)
+            if anchor_idx is not None and matched_r not in target_anchor_idx:
+                target_anchor_idx[matched_r] = anchor_idx
 
     return TerminalCaps(
         ace_by_res=ace_by_res,
@@ -1109,6 +898,105 @@ def detect_terminal_caps(system: System) -> TerminalCaps:
         ace_c_idx=ace_c_idx,
         nme_n_idx=nme_n_idx,
     )
+
+
+def peptide_linked_mask(system: System) -> NDArray[np.bool_]:
+    """Return boolean mask of length max(0, N - 1) where residue i is peptide-linked to i+1."""
+    if len(system) < 2:
+        return np.empty(0, dtype=bool)
+    cter_flag = LOC_TYPE_ENCODER["CTER"]
+    nter_flag = LOC_TYPE_ENCODER["NTER"]
+    return np.asarray(
+        (system.chain_ids[:-1] == system.chain_ids[1:])
+        & ((system.loc_types[:-1] & cter_flag) == 0)
+        & ((system.loc_types[1:] & nter_flag) == 0),
+        dtype=bool,
+    )
+
+
+def iter_cap_exclusions(
+    system: System,
+    terminal_caps: TerminalCaps | None = None,
+) -> Iterator[tuple[int, int, tuple[int, ...], tuple[int, ...]]]:
+    """Yield (res_idx, het_rec_idx, heavy_slots, hydro_slots) for bonded ACE/NME cap atoms."""
+    hetatms = system.hetatm_records
+    if not hetatms:
+        return
+    caps = terminal_caps if terminal_caps is not None else detect_terminal_caps(system)
+
+    n_slot = BACKBONE_ATOM_TYPE_ENCODER["N"]
+    ca_slot = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    c_slot = BACKBONE_ATOM_TYPE_ENCODER["C"]
+    o_slot = BACKBONE_ATOM_TYPE_ENCODER["O"]
+    pro_cd_slot = HEAVY_ATOM_TYPE_ENCODER["PRO"]["CD"]
+    amide_h_slot = 3
+
+    for r_idx in caps.ace_c_idx:
+        is_pro = RESIDUE_TYPE_DECODER[int(system.residue_types[r_idx])] == "PRO"
+        for het_idx in caps.ace_by_res.get(r_idx, ()):
+            aname = hetatms[het_idx].atom_name.strip().upper()
+            if aname == "C":
+                if is_pro:
+                    yield r_idx, het_idx, (n_slot, ca_slot, pro_cd_slot), ()
+                else:
+                    yield r_idx, het_idx, (n_slot, ca_slot), (amide_h_slot,)
+            elif aname in ("CH3", "O"):
+                yield r_idx, het_idx, (n_slot,), ()
+
+    for r_idx in caps.nme_n_idx:
+        for het_idx in caps.nme_by_res.get(r_idx, ()):
+            aname = hetatms[het_idx].atom_name.strip().upper()
+            if aname == "N":
+                yield r_idx, het_idx, (c_slot, ca_slot, o_slot), ()
+            elif aname in ("C", "CH3", "H", "HN"):
+                yield r_idx, het_idx, (c_slot,), ()
+
+
+def find_isolated_single_residues(
+    system: System,
+    cutoff: float,
+    ca_tree: cKDTree | None,
+    mask: NDArray[np.bool_] | None = None,
+    *,
+    include_nonfinite_ca: bool = False,
+) -> list[int]:
+    """Return sorted indices of single-residue (NTER|CTER) fragments with no CA neighbors within cutoff."""
+    if len(system) == 0:
+        return []
+    cond = (system.loc_types & 0b11) == 0b11
+    if mask is not None:
+        cond = cond & mask
+    single_idxs = np.flatnonzero(cond)
+    if len(single_idxs) == 0:
+        return []
+
+    ca_slot = BACKBONE_ATOM_TYPE_ENCODER["CA"]
+    ca_all = system.heavy_coordinates[:, ca_slot, :]
+    finite_ca: NDArray[np.bool_] = np.asarray(np.isfinite(ca_all).all(axis=1), dtype=bool)
+    single_finite = finite_ca[single_idxs]
+
+    isolated: list[int] = []
+    if include_nonfinite_ca:
+        isolated.extend(int(i) for i in single_idxs[~single_finite])
+
+    valid_singles = single_idxs[single_finite]
+    if len(valid_singles) > 0:
+        if ca_tree is not None:
+            nbr_lists = ca_tree.query_ball_point(ca_all[valid_singles], r=cutoff)
+            for r_i, nbrs in zip(valid_singles.tolist(), nbr_lists, strict=True):
+                if all(int(nb) == r_i for nb in nbrs):
+                    isolated.append(r_i)
+        else:
+            cutoff_sq = cutoff * cutoff
+            for r_i in valid_singles.tolist():
+                diff = ca_all - ca_all[r_i]
+                d2 = np.sum(diff * diff, axis=-1)
+                valid_d2 = finite_ca.copy()
+                valid_d2[r_i] = False
+                if not np.any(d2[valid_d2] <= cutoff_sq):
+                    isolated.append(r_i)
+    isolated.sort()
+    return isolated
 
 
 def detect_disulfide_bonds_from_arrays(
@@ -1148,10 +1036,21 @@ def detect_disulfide_bonds_from_arrays(
         return []
 
     valid_sg_coords = sg_coords[valid_mask]
-    tree = cKDTree(valid_sg_coords)
-    raw_pairs = tree.query_pairs(r=max_distance, output_type="ndarray")
-    if len(raw_pairs) == 0:
-        return []
+    if len(valid_sg_coords) <= 64:
+        diff = valid_sg_coords[:, None, :] - valid_sg_coords[None, :, :]
+        d2 = np.sum(diff * diff, axis=-1)
+        upper_i, upper_j = np.triu_indices(len(valid_sg_coords), k=1)
+        within = d2[upper_i, upper_j] <= (max_distance * max_distance + 1e-6)
+        if not np.any(within):
+            return []
+        raw_pairs = np.column_stack((upper_i[within], upper_j[within]))
+    else:
+        from scipy.spatial import cKDTree
+
+        tree = cKDTree(valid_sg_coords)
+        raw_pairs = tree.query_pairs(r=max_distance, output_type="ndarray")
+        if len(raw_pairs) == 0:
+            return []
 
     diffs = valid_sg_coords[raw_pairs[:, 0]] - valid_sg_coords[raw_pairs[:, 1]]
     dists = np.linalg.norm(diffs, axis=-1)
