@@ -34,7 +34,7 @@ Authoritative package metadata lives in `pyproject.toml`:
 
 ## Repository Layout
 
-- `src/cgback/__init__.py` — public Python library API (`Backmapper`, `BackmapConfig`, `RefinementConfig`, `MinimizationConfig`, `CustomModelConfig`, `QualityReport`, `BackmapReport`, `System`, `load`, `load_models`, `backmap`, `backmap_trajectory`, `write`, `write_models`, `check_quality`, `__version__`, typed `CGBackError` exceptions, `NullHandler` logging).
+- `src/cgback/__init__.py` — public Python library API (PEP 562 lazy exports deferring `torch`/`scipy`; `Backmapper`, `BackmapConfig`, `RefinementConfig`, `MinimizationConfig`, `CustomModelConfig`, `QualityReport`, `BackmapReport`, `System`, `load`, `load_models`, `backmap`, `backmap_trajectory`, `write`, `write_models`, `check_quality`, `__version__`, typed `CGBackError` exceptions, `NullHandler` logging).
 - `src/cgback/exceptions.py` — canonical `CGBackError` exception hierarchy (`InputFileError` inherits directly from `CGBackError`, unified `MinimizationError = EnergyMinimizationError`, `RefinementError`).
 - `src/cgback/config.py` — frozen validated configuration dataclasses, device resolution, and `.gz`-aware path validators.
 - `src/cgback/topology.py` — single source of truth for encoders, bond tables, exact 1–2/1–3 intra & cross-peptide masks, cyclic ring groups, X–H lengths, VDW radii, aliases, box/CRYST1 helpers, and disulfide detection.

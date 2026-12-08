@@ -1,5 +1,25 @@
 # Changes
 
+## 1.3.3 - 2026-12-08
+
+Changes since version 1.3.2:
+
+### Performance
+
+- **Faster pure-PyTorch inference & lower memory**: Reworked tiled `CompleteLocalFrameEGNN` inference with hoisted weight packing, algebraic Layer-0 static projection, `autocast`-free mixed precision with `fp32` invariant accumulation, and trimmed intermediate tensor lifetimes — accelerating both CPU and CUDA denoising while lowering peak VRAM without custom kernels.
+- **Lazy startup & lightweight imports**: Deferred `torch` and `scipy` imports via PEP 562 lazy exports in `cgback` and deferred CLI sub-imports, dramatically cutting startup latency and RSS memory for `--help`, `--version`, and I/O-only calls.
+- **Cross-sample & trajectory batching**: Batched `--num-samples` ensembles and non-coherent multi-model/trajectory frames through diffusion simultaneously while preserving exact per-frame seed parity.
+- **Faster I/O & OpenMM minimization**: Vectorized PDB/mmCIF writers and mmCIF row parsing, padded ring-penetration pre-filtering, cached HETATM/cap clash exclusions, and added OpenMM `ForceField` caching and trajectory `Context` reuse.
+
+### Refinement & fixes
+
+- **Guided refinement & candidate search**: Added H-protrusion-aware obstacle guidance (`2.5 Å`), stagnant pocket neighbor expansion, and a unified device-agnostic refinement policy (`K=1` greedy rollback with stagnation escape plus `K=2..4` candidate batching with fast short-circuit scoring).
+- **Compatibility & stability fixes**: Fixed `bf16` capability detection via `is_bf16_supported()`, restored `--compile` compatibility with tiled inference and read-only cache environments, guarded PyTorch 2.4 MPS `fp16` reductions, capped `_complete_graph_edges` cache growth, and fixed incremental disulfide and `seed=None` RNG edge cases.
+
+### Packaging & maintenance
+
+- **Smaller codebase & cleaner sdist**: Consolidated parser, refinement, and backmapper internals (~14.5% fewer lines of source code), updated the package `Repository` URL to the public mirror, pinned `ruff` in dev dependencies, and excluded lockfiles (`uv.lock`, `pylock.toml`) from source distributions.
+
 ## 1.3.2 - 2026-12-06
 
 Changes since version 1.3.1:
